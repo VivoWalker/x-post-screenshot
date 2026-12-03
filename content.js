@@ -1,21 +1,43 @@
+function xShotStatusId(href) {
+  if (!href) return null;
+  try {
+    const url = new URL(href, location.href);
+    if (!/^(?:www\.)?(?:x\.com|twitter\.com)$/.test(url.hostname)) return null;
+    return url.pathname.match(/^\/(?:[^/]+|i\/web)\/status\/(\d+)\/?$/)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function xShotPostLink(article) {
+  const parent = article.parentElement;
+  if (!parent?.matches('[role="link"][data-href]:not([data-slot="embedded-tweet-frame"])')) return null;
+  return xShotStatusId(parent.getAttribute("data-href")) ? parent : null;
+}
+
 function getStatusId(article) {
+  const postLink = xShotPostLink(article);
+  if (postLink) return xShotStatusId(postLink.getAttribute("data-href"));
+
   const ids = new Set();
   const timestamps = new Set();
+  const hiddenPermalinks = new Set();
   for (const link of article.querySelectorAll('a[href*="/status/"]')) {
+    const embedded = link.parentElement?.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="link"]');
     if (link.closest("article") !== article ||
-        link.parentElement?.closest('[data-testid="quoteTweet"], [role="link"]') ||
-        link.closest('[data-testid="tweetText"]')) continue;
-    const url = new URL(link.href, location.href);
-    if (!["x.com", "twitter.com", "www.x.com", "www.twitter.com"].includes(url.hostname)) continue;
-    const match = url.pathname.match(/^\/[^/]+\/status\/(\d+)\/?$/);
-    if (!match) continue;
+        (embedded && article.contains(embedded)) ||
+        link.closest('[data-testid="tweetText"], [dir="auto"].whitespace-pre-wrap')) continue;
+    const id = xShotStatusId(link.getAttribute("href"));
+    if (!id) continue;
     if (link.querySelector("time")) {
-      if (link.closest('[data-testid="User-Name"]')) return match[1];
-      timestamps.add(match[1]);
+      if (link.closest('[data-testid="User-Name"]')) return id;
+      timestamps.add(id);
     }
-    ids.add(match[1]);
+    if (link.getAttribute("aria-hidden") === "true") hiddenPermalinks.add(id);
+    ids.add(id);
   }
   if (timestamps.size === 1) return [...timestamps][0];
+  if (hiddenPermalinks.size === 1) return [...hiddenPermalinks][0];
   return ids.size === 1 ? [...ids][0] : null;
 }
 
@@ -127,8 +149,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   globalThis.__xShotLoaded = true;
   const runtime = (globalThis.browser ?? chrome).runtime;
 
-  const ARTICLE_SELECTOR = 'article[data-testid="tweet"], article';
+  const ARTICLE_SELECTOR = "article";
   const PRIMARY_SELECTOR = '[data-testid="primaryColumn"]';
+  const POST_HIT_SURFACE = '[data-testid="cellInnerDiv"], [role="link"][data-href], .px-horizontal.py-vertical';
   const state = {
     selecting: false,
     pointer: null,
@@ -201,7 +224,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     state.hoverBox = makeSelectionBox("x-shot-hover-box");
     state.selectionObserver = new MutationObserver(scheduleSelectionPaint);
     state.selectionObserver.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ["style", "class", "href"] });
+      attributeFilter: ["style", "class", "href", "data-href", "hidden"] });
     window.addEventListener("scroll", scheduleSelectionPaint, true);
     window.addEventListener("resize", scheduleSelectionPaint);
     window.addEventListener("pagehide", exitSelection);
@@ -233,18 +256,43 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     document.removeEventListener("keydown", onKeyDown, true);
   }
 
+  function postColumn(article) {
+    return article?.closest(PRIMARY_SELECTOR) || document.querySelector(PRIMARY_SELECTOR) ||
+      article?.closest("main") || document.querySelector("main") || document;
+  }
+
+  function postBox(article) {
+    const postLink = xShotPostLink(article);
+    if (postLink) return postLink;
+    // The redesigned detail page puts a standalone post inside a padding wrapper.
+    const parent = article.parentElement;
+    if (parent?.matches(".px-horizontal.py-vertical") && parent.children.length === 1) return parent;
+    return article;
+  }
+
+  function isSelectablePost(article) {
+    if (!article || article.parentElement?.closest(ARTICLE_SELECTOR) ||
+        !postColumn(article).contains(article) || !isVisible(article)) return false;
+    return article.matches('[data-testid="tweet"]') ||
+      Boolean(article.querySelector('[data-post-avatar="true"]') || getStatusId(article));
+  }
+
+  function selectablePosts(root) {
+    return Array.from(root.querySelectorAll(ARTICLE_SELECTOR)).filter(isSelectablePost);
+  }
+
   function articleAtPoint(x, y) {
     const target = document.elementFromPoint(x, y);
-    let article = target?.closest(ARTICLE_SELECTOR);
-    // Timeline cells can have a hit surface beside (rather than inside) their article.
-    if (!article) {
-      const cell = target?.closest('[data-testid="cellInnerDiv"]');
-      article = cell?.querySelector(ARTICLE_SELECTOR);
-      const rect = article?.getBoundingClientRect();
-      if (!rect || x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return null;
+    let article = target?.closest(ARTICLE_SELECTOR) ||
+      target?.closest(POST_HIT_SURFACE)?.querySelector(ARTICLE_SELECTOR);
+    let outer = article?.parentElement?.closest(ARTICLE_SELECTOR);
+    while (outer) {
+      article = outer;
+      outer = article.parentElement?.closest(ARTICLE_SELECTOR);
     }
-    while (article.parentElement?.closest("article")) article = article.parentElement.closest("article");
-    return article;
+    if (!isSelectablePost(article)) return null;
+    const rect = postBox(article).getBoundingClientRect();
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom ? article : null;
   }
 
   function makeSelectionBox(className) {
@@ -259,7 +307,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function positionBox(box, article) {
     box.hidden = !article;
     if (!article) return;
-    const rect = article.getBoundingClientRect();
+    const rect = postBox(article).getBoundingClientRect();
     Object.assign(box.style, { left: rect.left + "px", top: rect.top + "px",
       width: rect.width + "px", height: rect.height + "px" });
   }
@@ -267,8 +315,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function refreshPicks() {
     let articles;
     for (const [key, pick] of state.picks) {
-      if (!pick.article?.isConnected || (typeof key === "string" && getStatusId(pick.article) !== key)) {
-        articles ??= Array.from(document.querySelectorAll(ARTICLE_SELECTOR)).filter(isVisible);
+      if (!pick.article?.isConnected || !isSelectablePost(pick.article) ||
+          (typeof key === "string" && getStatusId(pick.article) !== key)) {
+        articles ??= selectablePosts(document);
         pick.article = typeof key === "string" ? articles.find((article) => getStatusId(article) === key) : null;
       }
       positionBox(pick.box, pick.article);
@@ -344,7 +393,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function startCapture(selection) {
     exitSelection();
     showToast("正在准备帖子内容…", "progress");
-    const job = { id: crypto.randomUUID(), controller: new AbortController() };
+    const job = { id: crypto.randomUUID(), controller: new AbortController(), selection };
     state.job = job;
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("pagehide", cancelPageJob);
@@ -375,9 +424,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function describeSelection(selected) {
-    const primary = selected.closest(PRIMARY_SELECTOR) || document.querySelector(PRIMARY_SELECTOR);
-    const articles = Array.from((primary || document).querySelectorAll(ARTICLE_SELECTOR))
-      .filter(isVisible);
+    const articles = selectablePosts(postColumn(selected));
     const selectedIndex = articles.indexOf(selected);
     const selectedId = getStatusId(selected);
     const pageId = location.pathname.match(/\/status\/(\d+)/)?.[1] || null;
@@ -398,8 +445,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   async function prepareCapture(selection, stillOnly, signal) {
     stillOnly ||= selection.multi;
-    const primary = selection.multi ? document : document.querySelector(PRIMARY_SELECTOR) || document;
-    const all = Array.from(primary.querySelectorAll(ARTICLE_SELECTOR)).filter(isVisible);
+    const selected = state.selectedArticles.at(-1);
+    const root = selection.multi ? document : postColumn(selected?.isConnected ? selected : null);
+    const all = selectablePosts(root);
     const targets = selection.ids.map((id, i) => {
       const original = state.selectedArticles[i];
       if (all.includes(original) && getStatusId(original) === id) return original;
@@ -444,7 +492,6 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     await animationFrames(2, signal);
     signal.throwIfAborted();
 
-    if (selection.multi) state.job.multiIds = selection.ids;
     state.bounds = captureBounds();
     return { ok: true, hasVideo: Boolean(state.recordingVideo), capture: {
       ...state.bounds, scrollY: window.scrollY, viewportWidth: innerWidth,
@@ -454,18 +501,19 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function captureBounds() {
     const targets = state.selectedArticles;
-    if (targets.some((article) => !article.isConnected)) throw new Error("所选帖子已经变化，请重试");
-    if (!state.job.multiIds) return measureBounds(targets, state.expandedMedia);
-    const regions = targets.map((article, index) => {
-      if (getStatusId(article) !== state.job.multiIds[index]) throw new Error("所选帖子已经变化，请重试");
-      return measureBounds([article], state.expandedMedia.filter(({ gallery }) => article.contains(gallery)));
-    });
+    const { ids, multi } = state.job.selection;
+    if (targets.some((article, index) => !article.isConnected || getStatusId(article) !== ids[index])) {
+      throw new Error("所选帖子已经变化，请重试");
+    }
+    if (!multi) return measureBounds(targets, state.expandedMedia);
+    const regions = targets.map((article) =>
+      measureBounds([article], state.expandedMedia.filter(({ gallery }) => article.contains(gallery))));
     return { top: 0, left: 0, width: Math.max(...regions.map((region) => region.width)),
       height: regions.reduce((sum, region) => sum + region.height, 0), regions };
   }
 
   function measureBounds(targets, galleries) {
-    const rects = targets.map((article) => article.getBoundingClientRect());
+    const rects = targets.map((article) => postBox(article).getBoundingClientRect());
     const all = rects.concat(galleries.map(({ gallery }) => gallery.getBoundingClientRect()));
     const top = Math.min(...all.map((rect) => rect.top));
     const bottom = Math.max(...all.map((rect) => rect.bottom));
@@ -895,7 +943,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function isVisible(element) {
     const rect = element.getBoundingClientRect();
-    return !element.parentElement.closest("article") && rect.width > 0 && rect.height > 0;
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
   }
 
   function waitForImages(visibleOnly, signal) {

@@ -16,6 +16,46 @@ body{min-height:2000px}img{width:30px;height:30px}</style>
 <article id="reply"><div data-testid="quoteTweet"><a href="/q/status/55"><time>quote</time></a></div>
 <a href="/b/status/2"><time>2</time></a><a href="/b/status/2/photo/1">photo</a></article></main>"""
 
+REDESIGNED_PAGE = """<meta charset="utf-8"><style>
+main {width: 420px; margin: 16px auto}
+.px-horizontal {padding-inline: 24px}
+.py-vertical {padding-block: 16px}
+main article {min-height: 90px}
+li {list-style: none}
+ul {margin: 0; padding: 0}
+aside {position: absolute; width: 140px; right: 0; top: 0}
+[data-slot="embedded-tweet-frame"] {padding: 10px; border: 1px solid gray}
+</style>
+<aside><article id="sidebar"><a href="/other/status/99"><time>11:00</time></a></article></aside>
+<main>
+  <section>
+    <div id="focused-card" class="px-horizontal py-vertical">
+      <article id="focal">
+        <div data-post-avatar="true">作者</div>
+        <div dir="auto" class="whitespace-pre-wrap"><a href="/other/status/78">正文链接</a></div>
+        <div role="link" data-href="/quoted/status/79" data-slot="embedded-tweet-frame">
+          <a aria-hidden="true" href="/quoted/status/79"></a>
+          <article id="embedded"><a href="/quoted/status/79">引用帖</a></article>
+        </div>
+        <a href="/author/status/21">12:00</a>
+      </article>
+    </div>
+    <ul>
+      <li><div id="reply-card" role="link" data-href="/reply/status/22" class="px-horizontal py-vertical">
+        <a aria-hidden="true" href="/reply/status/22" tabindex="-1"></a>
+        <article id="modern-reply">
+          <div data-post-avatar="true">回复作者</div>
+          <div dir="auto" class="whitespace-pre-wrap"><a href="/other/status/80">回复正文</a></div>
+        </article>
+      </div></li>
+      <li><div id="next-card" role="link" data-href="/other/status/23" class="px-horizontal py-vertical">
+        <a aria-hidden="true" href="/other/status/23" tabindex="-1"></a>
+        <article id="modern-next"><div data-post-avatar="true">另一位作者</div>独立卡片</article>
+      </div></li>
+    </ul>
+  </section>
+</main>"""
+
 
 class BrowserSmoke(unittest.TestCase):
     @classmethod
@@ -61,6 +101,72 @@ class BrowserSmoke(unittest.TestCase):
         self.page.locator("#reply").hover()
         self.page.locator("#reply").click()
         self.assertEqual(self.page.evaluate("selection.selection.ids"), ["1", "2"])
+
+    def select_redesigned_layout(self, pathname="/author/status/21"):
+        self.page.set_content(REDESIGNED_PAGE)
+        self.page.evaluate("pathname => history.replaceState(null, '', pathname)", pathname)
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER'})")
+
+    def test_redesigned_timeline_padding_selects_the_complete_card(self):
+        self.select_redesigned_layout("/home")
+        # The clickable wrapper owns padding and interactions outside the article's box.
+        card = self.page.locator("#reply-card")
+        card.hover(position={"x": 8, "y": 8})
+        mark = self.page.locator(".x-shot-hover-box")
+        mark.wait_for(state="visible", timeout=1500)
+        self.assertEqual(mark.bounding_box(), card.bounding_box())
+        card.click(position={"x": 8, "y": 8})
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["22"])
+        # X can replace the selected DOM node between the click and capture preparation.
+        card.evaluate("(card) => card.replaceWith(card.cloneNode(true))")
+        result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(result["ok"], result)
+        bounds = card.bounding_box()
+        self.assertEqual([result["capture"][axis] for axis in ("left", "top", "width", "height")],
+                         [bounds[axis] for axis in ("x", "y", "width", "height")])
+
+    def test_redesigned_quote_hover_resolves_to_owning_post(self):
+        self.select_redesigned_layout()
+        self.page.locator("#embedded").hover()
+        mark = self.page.locator(".x-shot-hover-box")
+        mark.wait_for(state="visible", timeout=1500)
+        self.assertEqual(mark.bounding_box(), self.page.locator("#focused-card").bounding_box())
+        self.page.locator("#embedded").click()
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["21"])
+
+    def test_redesigned_reply_keeps_focal_post_and_excludes_sidebar(self):
+        self.select_redesigned_layout()
+        self.page.locator("#modern-reply").click()
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["21", "22"])
+        result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(result["ok"], result)
+        first = self.page.locator("#focused-card").bounding_box()
+        last = self.page.locator("#reply-card").bounding_box()
+        self.assertEqual(result["capture"]["top"], first["y"])
+        self.assertEqual(result["capture"]["height"], last["y"] + last["height"] - first["y"])
+
+    def test_redesigned_multiselect_tracks_replaced_cards_by_permalink(self):
+        self.select_redesigned_layout("/home")
+        self.page.locator("#modern-next").click(modifiers=["Shift"])
+        self.page.locator("#modern-reply").click()
+        self.page.locator("#next-card").evaluate("(card) => card.replaceWith(card.cloneNode(true))")
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("window.selection?.selection.ids"), ["22", "23"])
+        result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([region["width"] for region in result["capture"]["regions"]], [420, 420])
+
+    def test_redesigned_capture_rejects_a_dom_node_reused_for_another_post(self):
+        self.select_redesigned_layout("/home")
+        self.page.locator("#modern-reply").click()
+        prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(prepared["ok"], prepared)
+        position = self.page.evaluate("request('X_SHOT_SCROLL',{y:0})")
+        self.page.locator("#reply-card").evaluate("card => card.dataset.href='/different/status/24'")
+        response = self.page.evaluate("position => request('X_SHOT_VERIFY',{position})", position)
+        self.assertFalse(response["ok"])
 
     def test_hover_across_cells_and_replaced_article(self):
         self.page.add_style_tag(path=str(ROOT / "content.css"))
