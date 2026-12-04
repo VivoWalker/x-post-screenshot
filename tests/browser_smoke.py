@@ -450,6 +450,68 @@ class BrowserSmoke(unittest.TestCase):
         }""")
         self.assertEqual(result, [13, 7])
 
+    def test_all_toast_kinds_animate_and_progress_updates_stay_still(self):
+        self.page.emulate_media(reduced_motion="no-preference")
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.script("content.js")
+        result = self.page.evaluate("""async () => {
+          const entering = toast => toast.getAnimations().find(item => item instanceof CSSAnimation);
+          const send = (kind, text) => respond({type:"X_SHOT_NOTICE", kind, text});
+          const animations = {};
+          let stableProgress = false;
+          for (const kind of ["selection", "progress", "error", "info", "success"]) {
+            await send(kind, kind);
+            const toast = document.querySelector("#x-shot-toast");
+            const motion = entering(toast);
+            animations[kind] = motion?.playState === "running";
+            await motion?.finished;
+            if (kind === "progress") {
+              await send(kind, "Frame 2");
+              stableProgress = entering(toast) === motion && motion?.playState === "finished" &&
+                toast.textContent === "Frame 2";
+            }
+          }
+          return {animations, stableProgress};
+        }""")
+        self.assertEqual(result, {
+            "animations": {"selection": True, "progress": True, "error": True, "info": True, "success": True},
+            "stableProgress": True
+        })
+
+    def test_selection_toast_fades_out_when_selection_is_closed(self):
+        self.page.emulate_media(reduced_motion="no-preference")
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.script("content.js")
+        result = self.page.evaluate("""async () => {
+          const toggle = () => respond({type:"X_SHOT_ENTER"});
+          await toggle();
+          const toast = document.querySelector("#x-shot-toast");
+          const animation = () => toast.getAnimations().find(item => item instanceof CSSAnimation);
+          const enter = animation();
+          await enter?.finished;
+          await toggle();
+          const leave = animation();
+          await leave?.finished;
+          return [enter?.effect.getTiming().duration || 0, leave?.effect.getTiming().duration || 0,
+            getComputedStyle(toast).opacity];
+        }""")
+        self.assertGreater(result[0], 0)
+        self.assertEqual(result[0], result[1])
+        self.assertEqual(result[2], "0")
+
+    def test_progress_toast_stays_hidden_when_capture_is_restored(self):
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.select()
+        self.assertTrue(self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")["ok"])
+        result = self.page.evaluate("""async () => {
+          await respond({type:"X_SHOT_NOTICE", kind:"progress", text:"Frame 1"});
+          const toast = document.querySelector("#x-shot-toast");
+          const wasHidden = getComputedStyle(toast).visibility === "hidden";
+          await request("X_SHOT_RESTORE");
+          return [wasHidden, getComputedStyle(toast).opacity, toast.getAnimations().length];
+        }""")
+        self.assertEqual(result, [True, "0", 0])
+
     def test_success_toast_animates_after_page_restore(self):
         self.page.emulate_media(reduced_motion="no-preference")
         self.page.add_style_tag(path=str(ROOT / "content.css"))
@@ -544,6 +606,16 @@ class BrowserSmoke(unittest.TestCase):
           return [getComputedStyle(toast).opacity, toast.getAnimations({subtree:true}).length];
         }""")
         self.assertEqual(hidden, ["0", 0])
+        other_notices = self.page.evaluate("""async () => {
+          const toast = document.querySelector("#x-shot-toast");
+          const results = [];
+          for (const kind of ["selection", "progress", "error", "info"]) {
+            await respond({type:"X_SHOT_NOTICE", kind, text:kind});
+            results.push([getComputedStyle(toast).opacity, toast.getAnimations().length]);
+          }
+          return results;
+        }""")
+        self.assertEqual(other_notices, [["1", 0]] * 4)
 
     def test_real_mp4_audio_video(self):
         self.script("png-stitch.js")

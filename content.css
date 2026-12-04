@@ -31,7 +31,7 @@ html.x-shot-selecting::after {
   left: 50%;
   bottom: 28px;
   z-index: 2147483647;
-  transform: translate(-50%, 16px);
+  transform: translate(-50%, 5px) scale(0.98);
   padding: 10px 16px;
   border-radius: 999px;
   color: #fff;
@@ -40,7 +40,6 @@ html.x-shot-selecting::after {
   font: 600 14px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 140ms ease, transform 140ms ease;
 }
 
 #x-shot-toast.visible {
@@ -60,7 +59,6 @@ html.x-shot-selecting::after {
   overflow-wrap: anywhere;
   background: #136747;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24), inset 0 0 0 1px rgba(230, 255, 240, 0.16);
-  transition: none;
 }
 
 #x-shot-toast[data-kind="success"]::before,
@@ -91,30 +89,30 @@ html.x-shot-selecting::after {
 
 @media (prefers-reduced-motion: no-preference) {
   /* PNG success can arrive while the toast is still hidden for capture. */
-  html:not(.x-shot-capturing) #x-shot-toast.visible[data-kind="success"] {
-    animation: x-shot-success-arrive 240ms ease-out both;
+  html:not(.x-shot-capturing) #x-shot-toast.visible {
+    animation: x-shot-toast-arrive 240ms ease-out both;
   }
 
   html:not(.x-shot-capturing) #x-shot-toast.visible[data-kind="success"]::after {
     animation: x-shot-success-check 145ms ease-out 85ms both;
   }
 
-  html:not(.x-shot-capturing) #x-shot-toast[data-kind="success"]:not(.visible) {
-    animation: x-shot-success-leave 240ms ease-in both;
+  html:not(.x-shot-capturing) #x-shot-toast.x-shot-toast-leaving {
+    animation: x-shot-toast-leave 240ms ease-in both;
   }
 
-  html:not(.x-shot-capturing) #x-shot-toast[data-kind="success"]:not(.visible)::after {
+  html:not(.x-shot-capturing) #x-shot-toast.x-shot-toast-leaving[data-kind="success"]::after {
     animation: x-shot-success-check-hide 145ms ease-in 10ms both;
   }
 }
 
-@keyframes x-shot-success-arrive {
+@keyframes x-shot-toast-arrive {
   from { opacity: 0; transform: translate(-50%, 5px) scale(0.98); }
   62% { opacity: 1; transform: translate(-50%, -1px) scale(1.02); }
   to { opacity: 1; transform: translate(-50%, 0) scale(1); }
 }
 
-@keyframes x-shot-success-leave {
+@keyframes x-shot-toast-leave {
   from { opacity: 1; transform: translate(-50%, 0) scale(1); }
   38% { opacity: 1; transform: translate(-50%, -1px) scale(1.02); }
   to { opacity: 0; transform: translate(-50%, 5px) scale(0.98); }

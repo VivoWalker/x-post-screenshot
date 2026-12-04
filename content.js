@@ -254,7 +254,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     window.removeEventListener("pagehide", exitSelection);
     window.removeEventListener("blur", resetShiftTap);
     document.removeEventListener("mouseleave", onMouseLeave);
-    document.getElementById("x-shot-toast")?.classList.remove("visible");
+    hideToast(document.getElementById("x-shot-toast"));
     document.documentElement.classList.remove("x-shot-selecting");
     document.removeEventListener("mousemove", onMouseMove, true);
     document.removeEventListener("pointerdown", resetShiftTap, true);
@@ -630,7 +630,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     document.removeEventListener("visibilitychange", onVisibilityChange);
     document.removeEventListener("keydown", onKeyDown, true);
     const toast = document.getElementById("x-shot-toast");
-    if (toast?.dataset.kind === "progress") toast.classList.remove("visible");
+    if (toast?.dataset.kind === "progress") hideToast(toast);
     removeCalibrationMarkers();
     clearInterval(state.unmuteTimer);
     state.unmuteTimer = null;
@@ -1057,6 +1057,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     });
   }
 
+  function hideToast(toast) {
+    if (!toast?.classList.contains("visible")) return;
+    toast.classList.remove("visible");
+    // A notice hidden during capture should not flash when the page is restored.
+    toast.classList.toggle("x-shot-toast-leaving",
+      !document.documentElement.classList.contains("x-shot-capturing"));
+  }
+
   function showToast(text, kind = "info") {
     let toast = document.getElementById("x-shot-toast");
     if (!toast) {
@@ -1064,13 +1072,23 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       toast.id = "x-shot-toast";
       document.documentElement.appendChild(toast);
     }
+    const changedKind = toast.dataset.kind !== kind;
     toast.dataset.kind = kind;
     toast.textContent = text;
+    toast.classList.remove("x-shot-toast-leaving");
     toast.classList.add("visible");
+    // Reuse the animation when a new kind replaces the current notice in place.
+    if (changedKind) {
+      const entrance = toast.getAnimations().find((animation) => animation.animationName === "x-shot-toast-arrive");
+      if (entrance) {
+        entrance.currentTime = 0;
+        entrance.play();
+      }
+    }
     clearTimeout(state.toastTimer);
     if (kind !== "progress" && kind !== "selection") {
       state.toastTimer = setTimeout(
-        () => toast.classList.remove("visible"),
+        () => hideToast(toast),
         kind === "error" ? 12000 : 2600
       );
     }
