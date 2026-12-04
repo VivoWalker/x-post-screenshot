@@ -412,6 +412,66 @@ class BrowserSmoke(unittest.TestCase):
         }""")
         self.assertEqual(result, [13, 7])
 
+    def test_success_toast_animates_after_page_restore(self):
+        self.page.emulate_media(reduced_motion="no-preference")
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.select()
+        prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(prepared["ok"], prepared)
+        result = self.page.evaluate("""async () => {
+          await respond({type:"X_SHOT_NOTICE",kind:"success",text:"已复制到剪贴板"});
+          const toast = document.querySelector("#x-shot-toast");
+          const hidden = getComputedStyle(toast).visibility === "hidden";
+          const animation = () => toast.getAnimations().find(item => item instanceof CSSAnimation);
+          const animatedWhileHidden = Boolean(animation());
+          await request("X_SHOT_RESTORE");
+          const entrance = animation();
+          const checkDelay = parseFloat(getComputedStyle(toast, "::after").animationDelay);
+          await entrance?.finished;
+          const style = getComputedStyle(toast);
+          const [red, green, blue] = style.backgroundColor.match(/\\d+/g).map(Number);
+          return {
+            hidden, animatedWhileHidden, checkDelay,
+            duration: entrance?.effect.getTiming().duration || 0,
+            green: green > red && green > blue,
+            visible: style.visibility === "visible" && style.opacity === "1",
+            text: toast.textContent
+          };
+        }""")
+        self.assertTrue(result["hidden"])
+        self.assertFalse(result["animatedWhileHidden"])
+        self.assertTrue(result["green"])
+        self.assertTrue(result["visible"])
+        self.assertGreater(result["duration"], 0)
+        self.assertLessEqual(result["duration"], 300)
+        self.assertGreater(result["checkDelay"], 0)
+        self.assertEqual(result["text"], "已复制到剪贴板")
+
+    def test_success_toast_reduced_motion_preserves_green_and_checkmark(self):
+        self.page.set_viewport_size({"width": 320, "height": 480})
+        self.page.emulate_media(reduced_motion="reduce")
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.script("content.js")
+        result = self.page.evaluate("""async () => {
+          await respond({type:"X_SHOT_NOTICE",kind:"success",
+            text:"MP4 已保存至下载目录/X-Post-Video/x-post-1790518104794.mp4，请在文件管理器按 Ctrl+C"});
+          const toast = document.querySelector("#x-shot-toast");
+          const style = getComputedStyle(toast);
+          const [red, green, blue] = style.backgroundColor.match(/\\d+/g).map(Number);
+          const box = toast.getBoundingClientRect();
+          const check = getComputedStyle(toast, "::after");
+          return {
+            green: green > red && green > blue,
+            checkVisible: parseFloat(check.borderRightWidth) > 0 && check.opacity === "1",
+            visible: style.opacity === "1",
+            fits: box.left >= 0 && box.right <= innerWidth && toast.scrollWidth <= toast.clientWidth,
+            animations: toast.getAnimations({subtree:true}).length
+          };
+        }""")
+        self.assertEqual(result, {
+            "green": True, "checkVisible": True, "visible": True, "fits": True, "animations": 0
+        })
+
     def test_real_mp4_audio_video(self):
         self.script("png-stitch.js")
         self.script("offscreen.js")

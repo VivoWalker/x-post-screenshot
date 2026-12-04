@@ -52,6 +52,71 @@ html.x-shot-selecting::after {
   background: rgba(200, 30, 45, 0.96);
 }
 
+#x-shot-toast[data-kind="success"] {
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(540px, calc(100vw - 24px));
+  padding-inline-start: 42px;
+  overflow-wrap: anywhere;
+  background: #136747;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24), inset 0 0 0 1px rgba(230, 255, 240, 0.16);
+}
+
+#x-shot-toast[data-kind="success"]::before,
+#x-shot-toast[data-kind="success"]::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+}
+
+#x-shot-toast[data-kind="success"]::before {
+  inset-inline-start: 11px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #def8ea;
+  transform: translateY(-50%);
+}
+
+#x-shot-toast[data-kind="success"]::after {
+  inset-inline-start: 17px;
+  box-sizing: content-box;
+  width: 5px;
+  height: 9px;
+  border: solid #135438;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-62%) rotate(45deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* PNG success can arrive while the toast is still hidden for capture. */
+  html:not(.x-shot-capturing) #x-shot-toast.visible[data-kind="success"] {
+    animation: x-shot-success-arrive 240ms ease-out both;
+    transition: none;
+  }
+
+  html:not(.x-shot-capturing) #x-shot-toast.visible[data-kind="success"]::after {
+    animation: x-shot-success-check 145ms ease-out 85ms both;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #x-shot-toast[data-kind="success"] {
+    transition: none;
+  }
+}
+
+@keyframes x-shot-success-arrive {
+  from { opacity: 0; transform: translate(-50%, 5px) scale(0.98); }
+  62% { opacity: 1; transform: translate(-50%, -1px) scale(1.02); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+@keyframes x-shot-success-check {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 html.x-shot-capturing #x-shot-toast,
 html.x-shot-capturing header[role="banner"],
 html.x-shot-capturing [data-testid="BottomBar"],
