@@ -485,6 +485,35 @@ class BrowserSmoke(unittest.TestCase):
         self.assertGreater(result["checkDelay"], 0)
         self.assertEqual(result["text"], "已复制到剪贴板")
 
+    def test_success_toast_exits_with_mirrored_motion(self):
+        self.page.emulate_media(reduced_motion="no-preference")
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.script("content.js")
+        self.page.evaluate('respond({type:"X_SHOT_NOTICE",kind:"success",text:"已复制到剪贴板"})')
+        read_motion = """async wait => {
+          const toast = document.querySelector("#x-shot-toast");
+          const motion = toast.getAnimations().find(item => item instanceof CSSAnimation);
+          const duration = motion?.effect.getTiming().duration || 0;
+          const frames = motion?.effect.getKeyframes().map(
+            frame => [frame.computedOffset, frame.opacity, frame.transform]) || [];
+          if (wait) await motion?.finished;
+          return {duration, frames, opacity: getComputedStyle(toast).opacity,
+            checkOpacity: getComputedStyle(toast, "::after").opacity};
+        }"""
+        entering = self.page.evaluate(read_motion, False)
+        self.page.wait_for_function(
+            "!document.querySelector('#x-shot-toast').classList.contains('visible')", timeout=4500
+        )
+        exiting = self.page.evaluate(read_motion, True)
+        self.assertGreater(entering["duration"], 0)
+        self.assertEqual(exiting["duration"], entering["duration"])
+        self.assertEqual(len(exiting["frames"]), len(entering["frames"]))
+        for incoming, outgoing in zip(reversed(entering["frames"]), exiting["frames"]):
+            self.assertAlmostEqual(outgoing[0], 1 - incoming[0])
+            self.assertEqual(outgoing[1:], incoming[1:])
+        self.assertEqual(exiting["opacity"], "0")
+        self.assertEqual(exiting["checkOpacity"], "0")
+
     def test_success_toast_reduced_motion_preserves_green_and_checkmark(self):
         self.page.set_viewport_size({"width": 320, "height": 480})
         self.page.emulate_media(reduced_motion="reduce")
@@ -509,6 +538,12 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(result, {
             "green": True, "checkVisible": True, "visible": True, "fits": True, "animations": 0
         })
+        hidden = self.page.evaluate("""() => {
+          const toast = document.querySelector("#x-shot-toast");
+          toast.classList.remove("visible");
+          return [getComputedStyle(toast).opacity, toast.getAnimations({subtree:true}).length];
+        }""")
+        self.assertEqual(hidden, ["0", 0])
 
     def test_real_mp4_audio_video(self):
         self.script("png-stitch.js")

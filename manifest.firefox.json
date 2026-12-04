@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "X 帖子截图",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "用快捷键截取 X/Twitter 帖子，并将完整 PNG 复制到剪贴板。",
   "permissions": [
     "activeTab",
