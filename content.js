@@ -50,56 +50,26 @@ function xShotFooterTop(article, mediaBottom, scrollY, captureTop) {
   return actionTops.length ? Math.max(...actionTops) : mediaBottom;
 }
 
-function xShotVideoMediaSources(article, video, expandedMedia) {
+function xShotVideoMediaSources(article, expandedMedia) {
   const mainStatusId = article && getStatusId(article);
-  const quoteCards = new Set();
-  let preservePostLayout = (article?.querySelectorAll('[data-testid="tweetText"]')?.length || 0) > 1;
-  if (mainStatusId) {
-    preservePostLayout ||= Array.from(article.querySelectorAll('a[href*="/status/"]'))
-      .some((link) => {
+  const preserve = { photoImages: [], preservePostLayout: true };
+  if (article?.querySelectorAll('[data-testid="tweetText"]').length > 1 ||
+      (mainStatusId && Array.from(article.querySelectorAll('a[href*="/status/"]')).some((link) => {
         const linkedId = link.getAttribute('href')?.match(/\/status\/(\d+)/)?.[1];
         return linkedId && linkedId !== mainStatusId;
-      });
-  }
-  const classifyMedia = (element) => {
-    const markedCard = element.closest('[data-testid="quoteTweet"]');
-    if (markedCard) return { owner: 'quote', card: markedCard };
+      }))) return preserve;
+
+  const isMainPhoto = (element) => {
+    if (element.closest('[data-testid="quoteTweet"]')) return false;
     const mediaLink = element.closest('a[href*="/status/"]') || element.querySelector?.('a[href*="/status/"]');
-    const mediaStatusId = mediaLink?.getAttribute('href')?.match(/\/status\/(\d+)/)?.[1];
-    if (!mainStatusId || !mediaStatusId) return { owner: 'unknown' };
-    if (mainStatusId === mediaStatusId) return { owner: 'main' };
-    let card = element;
-    while (card.parentElement && card.parentElement !== article && !card.parentElement.contains(video)) {
-      card = card.parentElement;
-    }
-    return { owner: 'quote', card };
+    return mainStatusId && mediaLink?.getAttribute('href')?.match(/\/status\/(\d+)/)?.[1] === mainStatusId;
   };
   const galleries = expandedMedia.filter(({ gallery }) => article?.contains(gallery));
-  const mainGalleryImages = galleries.flatMap(({ original, gallery }) => {
-    const classification = classifyMedia(original);
-    if (classification.owner === 'main') return Array.from(gallery.querySelectorAll('img'));
-    preservePostLayout = true;
-    if (classification.card) quoteCards.add(classification.card);
-    return [];
-  });
-  const directPhotos = Array.from(article?.querySelectorAll('a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"]') || [])
-    .filter((image) => {
-      const classification = classifyMedia(image);
-      if (classification.owner === 'main') return true;
-      preservePostLayout = true;
-      if (classification.card) quoteCards.add(classification.card);
-      return false;
-    });
-  return { photoImages: mainGalleryImages.length ? mainGalleryImages : directPhotos,
-    quoteCards: Array.from(quoteCards), preservePostLayout };
-}
-
-function xShotVideoFooterTop(article, quoteCards, mediaBottom, scrollY, captureTop) {
-  const actionTop = xShotFooterTop(article, mediaBottom, scrollY, captureTop);
-  const quoteTops = quoteCards
-    .map((card) => card.getBoundingClientRect().top + scrollY - captureTop)
-    .filter((top) => Number.isFinite(top) && top >= mediaBottom);
-  return quoteTops.length ? Math.min(actionTop, ...quoteTops) : actionTop;
+  const directPhotos = Array.from(article?.querySelectorAll('a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"]') || []);
+  if (galleries.some(({ original }) => !isMainPhoto(original)) ||
+      directPhotos.some((image) => !isMainPhoto(image))) return preserve;
+  const galleryPhotos = galleries.flatMap(({ gallery }) => Array.from(gallery.querySelectorAll('img')));
+  return { photoImages: galleryPhotos.length ? galleryPhotos : directPhotos, preservePostLayout: false };
 }
 
 function xShotHideProfilePreviews(root, hiddenTransient) {
@@ -300,6 +270,20 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     return Array.from(root.querySelectorAll(ARTICLE_SELECTOR)).filter(isSelectablePost);
   }
 
+  function createPostFinder(articles) {
+    const firstById = new Map();
+    const remaining = articles.values();
+    return (id) => {
+      while (!firstById.has(id)) {
+        const { value: article, done } = remaining.next();
+        if (done) return undefined;
+        const candidateId = getStatusId(article);
+        if (candidateId && !firstById.has(candidateId)) firstById.set(candidateId, article);
+      }
+      return firstById.get(id);
+    };
+  }
+
   function articleAtPoint(x, y) {
     const target = document.elementFromPoint(x, y);
     let article = target?.closest(ARTICLE_SELECTOR) ||
@@ -332,12 +316,12 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function refreshPicks() {
-    let articles;
+    let findPost;
     for (const [key, pick] of state.picks) {
       if (!pick.article?.isConnected || !isSelectablePost(pick.article) ||
           (typeof key === "string" && getStatusId(pick.article) !== key)) {
-        articles ??= selectablePosts(document);
-        pick.article = typeof key === "string" ? articles.find((article) => getStatusId(article) === key) : null;
+        pick.article = typeof key === "string"
+          ? (findPost ??= createPostFinder(selectablePosts(document)))(key) : null;
       }
       positionBox(pick.box, pick.article);
     }
@@ -490,11 +474,12 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     stillOnly ||= selection.multi;
     const selected = state.selectedArticles.at(-1);
     const root = selection.multi ? document : postColumn(selected?.isConnected ? selected : null);
-    const all = selectablePosts(root);
+    const all = new Set(selectablePosts(root));
+    let findPost;
     const targets = selection.ids.map((id, i) => {
       const original = state.selectedArticles[i];
-      if (all.includes(original) && getStatusId(original) === id) return original;
-      return id && all.find((article) => getStatusId(article) === id);
+      if (all.has(original) && getStatusId(original) === id) return original;
+      return id && (findPost ??= createPostFinder(all))(id);
     });
     if (!targets.length || targets.some((target) => !target)) {
       throw new Error("所选帖子已经变化，请重新选择");
@@ -637,9 +622,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     for (const snapshot of state.videos) xShotRestoreVideo(snapshot);
     document.documentElement.classList.remove("x-shot-capturing");
     state.selectedArticles.forEach((article) => article.classList.remove("x-shot-target"));
-    state.expandedMedia.forEach(({ original, scroller, gallery, scrollLeft }) => {
+    state.expandedMedia.forEach(({ original, gallery }) => {
       original.classList.remove("x-shot-original-media-hidden");
-      scroller.scrollLeft = scrollLeft;
       gallery.remove();
     });
     state.originalMediaScrolls.reverse().forEach(({ element, left }) => { element.scrollLeft = left; });
@@ -675,7 +659,16 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       return { ok: false, error: "视频无法完整显示在当前窗口；请扩大窗口后重试" };
     }
     const selected = state.selectedArticles.at(-1);
-    const { photoImages, quoteCards, preservePostLayout } = xShotVideoMediaSources(selected, video, state.expandedMedia);
+    const { photoImages, preservePostLayout } = xShotVideoMediaSources(selected, state.expandedMedia);
+    const layout = {
+      ok: true,
+      viewport: { width: innerWidth, height: innerHeight },
+      videoRect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      documentVideoRect: { left: rect.left + scrollX - capture.left, top: rect.top + scrollY - capture.top, width: rect.width, height: rect.height },
+      preservePostLayout,
+      backgroundColor: getComputedStyle(document.body).backgroundColor || "#000"
+    };
+    if (preservePostLayout) return layout;
     const photoRects = photoImages
       .map((image) => image.getBoundingClientRect())
       .filter((box) => box.width > 0 && box.height > 0)
@@ -687,16 +680,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const mediaTop = Math.min(videoTop, ...photoRects.map((photo) => photo.top));
     const mediaBottom = Math.max(videoTop + rect.height, ...photoRects.map((photo) => photo.top + photo.height));
     return {
-      ok: true,
-      viewport: { width: innerWidth, height: innerHeight },
-      videoRect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
-      documentVideoRect: { left: rect.left + scrollX - capture.left, top: rect.top + scrollY - capture.top, width: rect.width, height: rect.height },
+      ...layout,
       photoRects,
-      preservePostLayout,
       contentArea: { left: contentLeft + scrollX - capture.left, width: contentRight - contentLeft },
       mediaTop,
-      footerTop: xShotVideoFooterTop(selected, quoteCards, mediaBottom, scrollY, capture.top),
-      backgroundColor: getComputedStyle(document.body).backgroundColor || "#000"
+      footerTop: xShotFooterTop(selected, mediaBottom, scrollY, capture.top)
     };
   }
 
@@ -883,12 +871,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         // Mixed carousels must keep the playable video visible in the post.
         if (!mediaBlock.querySelector("video")) mediaBlock.classList.add("x-shot-original-media-hidden");
         mediaBlock.insertAdjacentElement("afterend", gallery);
-        state.expandedMedia.push({
-          original: mediaBlock,
-          scroller,
-          gallery,
-          scrollLeft: originalScrollLeft
-        });
+        state.expandedMedia.push({ original: mediaBlock, gallery });
         await waitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal);
         signal.throwIfAborted();
       }

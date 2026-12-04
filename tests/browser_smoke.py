@@ -159,6 +159,57 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual([region["width"] for region in result["capture"]["regions"]], [420, 420])
 
+    def test_generated_post_identity_survives_quote_and_dom_replacement(self):
+        self.select_redesigned_layout("/home")
+        prefixes = ["/author/status/", "https://x.com/author/status/", "https://twitter.com/i/web/status/"]
+        for batch, prefix in enumerate(prefixes):
+            with self.subTest(prefix=prefix):
+                ids = [str(1900000000000000000 + batch * 10 + index) for index in range(4)]
+                self.page.evaluate("""({ids, prefix}) => {
+                  const href = id => prefix + id + '?s=20';
+                  document.querySelector('#duplicate-card')?.remove();
+                  const focused = document.querySelector('#focused-card');
+                  const quote = focused.querySelector('[data-slot="embedded-tweet-frame"]');
+                  quote.dataset.href = href(ids[3]);
+                  for (const link of quote.querySelectorAll('a')) link.href = href(ids[3]);
+                  focused.querySelector('#focal > a').href = href(ids[0]);
+                  focused.querySelector('.whitespace-pre-wrap a').href = href(ids[2]);
+                  const reply = document.querySelector('#reply-card');
+                  reply.dataset.href = href(ids[1]);
+                  reply.querySelector('a[aria-hidden]').href = href(ids[1]);
+                  const duplicate = reply.cloneNode(true);
+                  duplicate.id = 'duplicate-card';
+                  duplicate.querySelector('article').removeAttribute('id');
+                  reply.after(duplicate);
+                  document.querySelector('#next-card').dataset.href = href(ids[2]);
+                }""", {"ids": ids, "prefix": prefix})
+                self.page.keyboard.press("Shift")
+                self.page.locator("#modern-next").click()
+                self.page.locator("#modern-reply").click()
+                self.page.locator("#duplicate-card").click(position={"x": 8, "y": 8})
+                self.assertEqual(self.page.locator(".x-shot-picked-box").count(), 1)
+                self.page.locator("#embedded").click()
+                self.page.locator("#modern-reply").click()
+                self.page.locator("#next-card").evaluate("card => card.replaceWith(card.cloneNode(true))")
+                self.page.keyboard.press("Enter")
+                self.assertEqual(self.page.evaluate("selection.selection.ids"), ids[:3])
+                prepared = self.page.evaluate("request('X_SHOT_PREPARE', {selection:selection.selection})")
+                self.assertTrue(prepared["ok"], prepared)
+                regions = prepared["capture"]["regions"]
+                boxes = [self.page.locator(selector).bounding_box() for selector in
+                         ("#focused-card", "#reply-card", "#next-card")]
+                self.assertEqual(
+                    [[region[axis] for axis in ("left", "top", "width", "height")] for region in regions],
+                    [[box["x"], box["y"], box["width"], box["height"]] for box in boxes])
+                position = self.page.evaluate("request('X_SHOT_SCROLL', {y:0})")
+                self.page.locator("#next-card").evaluate("(card, id) => { card.dataset.href = '/other/status/' + id; }", ids[3])
+                result = self.page.evaluate("position => request('X_SHOT_VERIFY', {position})", position)
+                self.assertFalse(result["ok"], result)
+                self.page.evaluate("request('X_SHOT_RESTORE')")
+                self.page.evaluate("complete({ok:true})")
+                if batch + 1 < len(prefixes):
+                    self.page.evaluate("respond({type:'X_SHOT_ENTER'})")
+
     def test_multiselect_capture_hides_card_focus_outline_only_during_capture(self):
         self.select_redesigned_layout("/home")
         card = self.page.locator("#next-card")
@@ -391,6 +442,76 @@ class BrowserSmoke(unittest.TestCase):
         self.page.wait_for_function("!document.documentElement.classList.contains('x-shot-capturing')")
         self.assertEqual(self.page.evaluate("scrollY"), 0)
 
+    def test_generated_transient_overlays_are_hidden_and_restored(self):
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.script("content.js")
+        labels = ["Show 9 new posts", "查看新帖子", "新しいポスト", "Nouveaux posts", "Nuevas publicaciones"]
+        self.page.evaluate("""labels => {
+          const layer = document.body.appendChild(document.createElement('div'));
+          layer.style.cssText = 'position:fixed;top:0;left:0;pointer-events:none';
+          const templates = labels.flatMap(label => [
+            ['button', {}, label],
+            ['div', {role:'button', 'aria-label':label}, ''],
+            ['button', {title:label}, '']
+          ]);
+          templates.push(
+            ['div', {'data-testid':'toast'}, 'Site notification'],
+            ['div', {id:'immersive-translate-popup'}, 'Translation toolbar'],
+            ['div', {'data-testid':'UserHoverCard'}, 'Floating profile'],
+            ['div', {role:'tooltip'}, 'Action tooltip']
+          );
+          const append = ([tag, attrs, text], parent) => {
+            const node = document.createElement(tag);
+            for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+            node.textContent = text;
+            return parent.appendChild(node);
+          };
+          const author = append(['div', {'data-testid':'User-Name'}, 'Post author'], reply);
+          const action = append(['button', {}, 'Show 9 replies'], reply);
+          const preHidden = append(['div', {role:'tooltip', class:'x-shot-transient-hidden'}, 'Hidden'], document.body);
+          const hidden = node => getComputedStyle(node).display === 'none';
+          let active;
+          let previous;
+          window.mountOverlayCases = () => {
+            previous = active;
+            layer.replaceChildren();
+            active = templates.map(template => append(template, layer));
+          };
+          window.overlayCases = () => ({
+            overlays: active.map(hidden),
+            author: hidden(author),
+            action: hidden(action),
+            preHidden: hidden(preHidden),
+            formerClasses: previous ? previous.map(node => node.className) : []
+          });
+        }""", labels)
+        overlay_count = len(labels) * 3 + 4
+        for finish in ("restore", "cancel"):
+            with self.subTest(finish=finish):
+                self.page.evaluate("mountOverlayCases()")
+                self.page.evaluate("respond({type:'X_SHOT_ENTER'})")
+                self.page.locator("#reply").click()
+                before = self.page.evaluate("overlayCases()")
+                self.assertEqual(before["overlays"], [False] * overlay_count)
+                prepared = self.page.evaluate("request('X_SHOT_PREPARE', {selection:selection.selection})")
+                self.assertTrue(prepared["ok"], prepared)
+                self.assertEqual(self.page.evaluate("overlayCases().overlays"), [True] * overlay_count)
+                self.page.evaluate("addEventListener('scroll', mountOverlayCases, {once:true})")
+                position = self.page.evaluate("request('X_SHOT_SCROLL', {y:150})")
+                self.assertEqual(position["scrollY"], 150)
+                during = self.page.evaluate("overlayCases()")
+                self.assertEqual(during, {"overlays": [True] * overlay_count, "author": False,
+                    "action": False, "preHidden": True, "formerClasses": ["x-shot-transient-hidden"] * overlay_count})
+                if finish == "cancel":
+                    self.page.keyboard.press("Escape")
+                else:
+                    self.assertTrue(self.page.evaluate("request('X_SHOT_RESTORE')")["ok"])
+                self.page.evaluate("complete({ok:true})")
+                restored = self.page.evaluate("overlayCases()")
+                self.assertEqual(restored, {"overlays": [False] * overlay_count, "author": False,
+                    "action": False, "preHidden": True, "formerClasses": [""] * overlay_count})
+                self.assertEqual(self.page.evaluate("scrollY"), 0)
+
     def test_fractional_png_pixel_rows(self):
         self.script("png-stitch.js")
         for scale in [1, 1.25, 1.5, 2]:
@@ -415,25 +536,137 @@ class BrowserSmoke(unittest.TestCase):
                 }""", scale)
                 self.assertEqual(result, [True, 40*scale, 120*scale, 0])
 
+    def test_generated_media_ownership_and_footer_boundaries(self):
+        self.script("content.js")
+        cases = [(count, quote, quote_top) for count in (0, 1, 2, 4)
+                 for quote in ("none", "marked", "foreign", "unknown") for quote_top in (200, 520)]
+        outputs = self.page.evaluate("""async cases => {
+          const results = [];
+          const svg = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"/>');
+          const addPhoto = (parent, href, top) => {
+            const image = document.createElement('img');
+            image.src = href ? svg : svg + '#pbs.twimg.com/media/unknown';
+            image.style.cssText = 'position:absolute;left:36px;top:' + top + 'px';
+            const container = href ? parent.appendChild(document.createElement('a')) : parent;
+            if (href) container.href = href;
+            container.append(image);
+          };
+          reply.style.cssText = 'position:relative;height:700px';
+          for (const [count, quoteMode, quoteTop] of cases) {
+            reply.innerHTML = '<a href="/b/status/2"><time>Own timestamp</time></a>' +
+              '<video style="position:absolute;left:28px;top:160px;width:140px;height:120px"></video>';
+            for (const top of [20, 620]) {
+              const actions = document.createElement('div');
+              actions.setAttribute('role', 'group');
+              actions.style.cssText = 'position:absolute;top:' + top + 'px';
+              actions.innerHTML = '<button data-testid="reply">Reply</button>';
+              reply.append(actions);
+            }
+            for (let i = 0; i < count; i++) addPhoto(reply, '/b/status/2/photo/' + (i + 1), 300 + i * 20);
+            if (quoteMode !== 'none') {
+              const quote = document.createElement('section');
+              quote.style.cssText = 'position:absolute;top:' + quoteTop + 'px';
+              if (quoteMode === 'marked') quote.dataset.testid = 'quoteTweet';
+              reply.append(quote);
+              const href = {marked:'/b/status/2/photo/9', foreign:'/other/status/98/photo/1', unknown:null}[quoteMode];
+              addPhoto(quote, href, 0);
+            }
+            const video = reply.querySelector('video');
+            const rect = video.getBoundingClientRect();
+            await respond({type:'X_SHOT_ENTER'});
+            video.dispatchEvent(new MouseEvent('click', {bubbles:true, clientX:rect.left + 5, clientY:rect.top + 5}));
+            const prepared = await request('X_SHOT_PREPARE', {selection:selection.selection, stillOnly:true});
+            if (!prepared.ok) throw Error(prepared.error);
+            const {capture} = prepared;
+            const layout = await request('X_SHOT_VIDEO_POSITION', {capture});
+            if (!layout.ok) throw Error(layout.error);
+            const offset = reply.getBoundingClientRect().top + scrollY - capture.top;
+            const {left, top, width, height} = layout.documentVideoRect;
+            const reflow = layout.preservePostLayout ? null : {
+              photos: layout.photoRects.map(photo => [photo.left, photo.top - offset, photo.width, photo.height]),
+              footer: layout.footerTop - offset
+            };
+            results.push([layout.preservePostLayout, [left, top - offset, width, height], reflow]);
+            await request('X_SHOT_RESTORE');
+            complete({ok:true});
+          }
+          return results;
+        }""", cases)
+        for (count, quote, quote_top), actual in zip(cases, outputs):
+            with self.subTest(count=count, quote=quote, quote_top=quote_top):
+                reflow = None if quote != "none" else {
+                    "photos": [[36, 300 + index * 20, 30, 30] for index in range(count)], "footer": 620
+                }
+                self.assertEqual(actual, [quote != "none", [28, 160, 140, 120], reflow])
+
+    def test_generated_video_snapshot_is_reversible(self):
+        self.script("content.js")
+        states = [[bool(mask & (1 << flag)) for flag in range(5)] for mask in range(32)]
+        failures = self.page.evaluate("""states => states.flatMap(([stillOnly, paused, muted, loop, connected], index) => {
+          // A media double makes the restore contract independent of the codec installed on this machine.
+          const time = index / 2;
+          const volume = index / (states.length - 1);
+          const video = { paused, muted, loop, currentTime:time, volume, isConnected:connected,
+            pause() { this.paused = true; },
+            play() { this.paused = false; return Promise.resolve(); }
+          };
+          const snapshot = xShotPrepareVideo(video, stillOnly);
+          const preparedCorrectly = video.paused && video.muted === (stillOnly ? muted : true) &&
+            video.volume === volume && video.currentTime === time;
+          Object.assign(video, { muted:!muted, loop:!loop, currentTime:time + 40, volume:1 - volume });
+          xShotRestoreVideo(snapshot);
+          const restored = video.paused === (paused || !connected) && video.muted === muted &&
+            video.loop === loop && video.currentTime === time && video.volume === volume;
+          return preparedCorrectly && restored ? [] : [{index, preparedCorrectly, restored}];
+        })""", states)
+        self.assertEqual(failures, [])
+
     def test_media_restore(self):
         self.script("content.js")
         result = self.page.evaluate("""async () => {
-          const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');
-          const stream=canvas.captureStream(24), rec=new MediaRecorder(stream);
-          const chunks=[];
-          rec.ondataavailable=e=>chunks.push(e.data);
-          const stopped=new Promise(r=>rec.onstop=r);
-          rec.start(); for(let i=0;i<10;i++){ctx.fillRect(i,i,5,5); await new Promise(r=>setTimeout(r,50));}
-          rec.stop(); await stopped; stream.getTracks().forEach(t=>t.stop());
-          const v=document.createElement('video'); document.body.append(v); v.muted=true; v.volume=.35; v.loop=true;
-          v.src=URL.createObjectURL(new Blob(chunks,{type:rec.mimeType}));
-          await v.play(); await new Promise(r=>setTimeout(r,120));
-          const snapshot=xShotPrepareVideo(v,false); v.loop=false; v.volume=1; v.muted=false; v.currentTime=0;
-          xShotRestoreVideo(snapshot);
-          const playing=!v.paused && v.loop && v.muted && v.volume===.35 && Math.abs(v.currentTime-snapshot.time)<.06;
-          v.pause(); const paused=xShotPrepareVideo(v,true); xShotRestoreVideo(paused);
-          v.remove(); xShotRestoreVideo(snapshot); URL.revokeObjectURL(v.src);
-          return [playing,v.paused];
+          // Seekable, silent PCM tests an HTMLVideoElement without depending on MediaRecorder.
+          const rate = 8000;
+          const samples = rate * 2;
+          const bytes = new Uint8Array(44 + samples);
+          for (const [offset, name] of [[0, 'RIFF'], [8, 'WAVE'], [12, 'fmt '], [36, 'data']]) {
+            bytes.set(new TextEncoder().encode(name), offset);
+          }
+          const header = new DataView(bytes.buffer);
+          header.setUint32(4, 36 + samples, true);
+          header.setUint32(16, 16, true);
+          header.setUint16(20, 1, true); // PCM
+          header.setUint16(22, 1, true); // Mono
+          header.setUint32(24, rate, true);
+          header.setUint32(28, rate, true);
+          header.setUint16(32, 1, true); // One byte per sample
+          header.setUint16(34, 8, true);
+          header.setUint32(40, samples, true);
+          bytes.fill(128, 44);
+          const v = document.body.appendChild(document.createElement('video'));
+          const url = URL.createObjectURL(new Blob([bytes], {type:'audio/wav'}));
+          const seeked = () => new Promise(resolve => v.addEventListener('seeked', resolve, {once:true}));
+          const seek = async time => { const done = seeked(); v.currentTime = time; await done; };
+          Object.assign(v, { src:url, muted:true, volume:.35, loop:true });
+          try {
+            await v.play();
+            await seek(.5);
+            const snapshot = xShotPrepareVideo(v,false);
+            Object.assign(v, { loop:false, volume:1, muted:false });
+            await seek(0);
+            const restored = seeked();
+            xShotRestoreVideo(snapshot);
+            await restored;
+            const playing = !v.paused && v.loop && v.muted && v.volume === .35 &&
+              snapshot.time >= .5 && Math.abs(v.currentTime - snapshot.time) < .06;
+            v.pause();
+            xShotRestoreVideo(xShotPrepareVideo(v,true));
+            v.remove();
+            xShotRestoreVideo(snapshot);
+            return [playing, v.paused];
+          } finally {
+            v.remove();
+            URL.revokeObjectURL(url);
+          }
         }""")
         self.assertEqual(result, [True, True])
 
@@ -651,7 +884,10 @@ class BrowserSmoke(unittest.TestCase):
         }""")
         data = base64.b64decode(output.split(",", 1)[1])
         self.assertIn(b"ftyp", data[:32])
-        probe = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_packets", "-of", "json", "pipe:0"],
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe:
+            self.skipTest("Recording produced MP4. ffprobe is required for stream and sync assertions.")
+        probe = subprocess.run([ffprobe, "-v", "error", "-show_streams", "-show_packets", "-of", "json", "pipe:0"],
             input=data, capture_output=True, check=True)
         media = json.loads(probe.stdout)
         streams = media["streams"]

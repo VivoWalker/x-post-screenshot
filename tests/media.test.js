@@ -33,14 +33,35 @@ test("late image decode cannot allocate into a replacement stitch job", async ()
 
 test("size threshold requests one stop; oversized final flush cannot produce a download", () => {
   const ctx = context();
-  vm.runInContext(`recording = { chunks: [], bytes: 0, recorder: {
-    state: "recording", stop() { this.state = "inactive"; }
-  } };
-  appendChunk(recording, { size: 38_000_000 });
-  appendChunk(recording, { size: 500 });
-  appendChunk(recording, { size: 2_000_000 });`, ctx);
-  assert.deepEqual(ctx.messages.map((m) => m.type), ["X_SHOT_RECORD_LIMIT", "X_SHOT_RECORD_ERROR"]);
-  assert.equal(vm.runInContext("recording.chunks.length", ctx), 0);
+  const threshold = 38_000_000;
+  const limit = 40_000_000;
+  const nearLimit = (size) => size >= threshold && size <= limit;
+  for (const total of [0, 1, threshold - 1, threshold, threshold + 1, limit - 1, limit, limit + 1]) {
+    for (const prefix of new Set([0, Math.floor(total / 2), Math.min(threshold, total), total])) {
+      for (const finishing of [false, true]) {
+        Object.assign(ctx, { chunkSizes: [prefix, 0, total - prefix], finishing });
+        ctx.messages.length = 0;
+        const result = vm.runInContext(`recording = { chunks: [], bytes: 0, finishing, recorder: {
+          state: "recording", stops: 0, stop() { this.stops++; this.state = "inactive"; }
+        } };
+        for (const size of chunkSizes) appendChunk(recording, { size });
+        ({
+          accepted: recording.chunks.reduce((sum, chunk) => sum + chunk.size, 0),
+          stopped: recording.recorder.stops,
+          failed: Boolean(recording.error)
+        });`, ctx);
+        const oversized = total > limit;
+        const shouldWarn = !finishing && (nearLimit(prefix) || nearLimit(total));
+        const expected = [];
+        if (shouldWarn) expected.push("X_SHOT_RECORD_LIMIT");
+        if (oversized) expected.push("X_SHOT_RECORD_ERROR");
+        assert.deepEqual(ctx.messages.map((message) => message.type), expected);
+        assert.equal(result.failed, oversized);
+        assert.equal(result.accepted, oversized ? 0 : total);
+        assert.equal(result.stopped, Number(shouldWarn || oversized));
+      }
+    }
+  }
 });
 
 test("encoder probe accepts delayed flush and rejects empty or failed encoders", async (t) => {
@@ -106,9 +127,17 @@ test("Firefox package is self-contained and both manifests reference shipped fil
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "x-shot-build-"));
   try {
     execFileSync(process.execPath, [path.join(root, "build-firefox.js"), dir]);
-    for (const [where, manifest] of [[dir, "manifest.firefox.json"], [root, "manifest.json"]]) {
-      const config = JSON.parse(source(manifest));
-      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(where, "manifest.json"))), config);
+    const chrome = JSON.parse(source("manifest.json"));
+    const firefox = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+    const { background, permissions, description, browser_specific_settings, ...common } = firefox;
+    assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
+    assert.deepEqual(Object.keys(firefox).sort(), [...Object.keys(chrome), "browser_specific_settings"].sort());
+    assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "firefox-background.js"]);
+    assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting"]);
+    assert.match(description, /PNG/);
+    assert.equal(browser_specific_settings.gecko.id, "x-post-screenshot@vivowalker.github.io");
+    assert.deepEqual(browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);
+    for (const [where, config] of [[dir, firefox], [root, chrome]]) {
       const files = [...(config.background.scripts || [config.background.service_worker]), config.options_ui.page,
         ...config.content_scripts.flatMap((c) => [...c.js, ...c.css])];
       for (const file of files) assert.equal(fs.readFileSync(path.join(where, file), "utf8"), source(file));

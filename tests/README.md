@@ -7,9 +7,11 @@ node --test tests/*.test.js
 node build-firefox.js
 ```
 
-浏览器测试需要 Python 3、Python Playwright、Chromium 和 ffprobe。运行 `python tests/browser_smoke.py`。若 Chromium 不在 PATH，可设置 `CHROMIUM` 为浏览器可执行文件的路径。
+浏览器测试需要 Python 3、Python Playwright 和 Chromium。运行 `python tests/browser_smoke.py`。若 Chromium 不在 PATH，可设置 `CHROMIUM` 为浏览器可执行文件的路径。MP4 音视频流及同步检查需要 PATH 中的 ffprobe。缺少该工具时，浏览器仍运行录制和容器检查，音视频流用例标为跳过。
 
 浏览器用例使用本地拦截的 X 页面、真实 Canvas、Async Clipboard、MediaRecorder 和音视频轨道。扩展消息通过测试适配器传递，录屏输入来自 Canvas 与 Web Audio。ffprobe 检查 MP4 中的两种流、输出尺寸与末端包时间差。Node 用例模拟标签页切换、后台消息、下载与编码异常。
+
+[性能、历史回归与不变量审计](audit.md)包含选帖基准命令、属性测试覆盖和已复现的反例。
 
 ## 桌面浏览器验收
 
