@@ -133,6 +133,13 @@ html.x-shot-capturing {
   scroll-behavior: auto !important;
 }
 
+/* Enter can make X's focused post draw a ring inside the captured card. */
+html.x-shot-capturing .x-shot-target:focus-visible,
+html.x-shot-capturing .x-shot-target :focus-visible,
+html.x-shot-capturing [role="link"][data-href]:focus-visible:has(> .x-shot-target) {
+  outline: none !important;
+}
+
 .x-shot-transient-hidden,
 .x-shot-original-media-hidden {
   display: none !important;

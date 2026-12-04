@@ -159,6 +159,44 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual([region["width"] for region in result["capture"]["regions"]], [420, 420])
 
+    def test_multiselect_capture_hides_card_focus_outline_only_during_capture(self):
+        self.select_redesigned_layout("/home")
+        card = self.page.locator("#next-card")
+        card.evaluate("(card) => { card.tabIndex = 0; }")
+        self.page.add_style_tag(content="""
+            #next-card { background: #101820; border: 1px solid #536471; }
+            #next-card:focus-visible { outline: 2px solid white; outline-offset: -2px; }
+        """)
+        self.page.keyboard.press("Shift")
+        self.page.locator("#modern-reply").click()
+        self.page.locator("#modern-next").click()
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["22", "23"])
+        self.assertTrue(card.evaluate("(card) => card.matches(':focus-visible')"))
+        self.assertEqual(card.evaluate("(card) => getComputedStyle(card).outlineWidth"), "2px")
+
+        prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(prepared["ok"], prepared)
+        self.assertTrue(card.evaluate("(card) => document.activeElement === card"))
+        region = prepared["capture"]["regions"][1]
+        frame = self.page.screenshot(clip={
+            "x": region["left"], "y": region["top"], "width": region["width"], "height": region["height"]
+        })
+        colors = self.page.evaluate("""async url => {
+          const image = await createImageBitmap(await (await fetch(url)).blob());
+          const canvas = document.createElement("canvas");
+          canvas.width = image.width;
+          canvas.height = image.height;
+          const context = canvas.getContext("2d");
+          context.drawImage(image, 0, 0);
+          const x = Math.floor(image.width / 2);
+          return [0, 1].map(y => [...context.getImageData(x, y, 1, 1).data].slice(0, 3));
+        }""", "data:image/png;base64," + base64.b64encode(frame).decode())
+        self.page.evaluate("request('X_SHOT_RESTORE')")
+        self.assertTrue(card.evaluate("(card) => card.matches(':focus-visible')"))
+        self.assertEqual(card.evaluate("(card) => getComputedStyle(card).outlineWidth"), "2px")
+        self.assertEqual(colors, [[83, 100, 113], [16, 24, 32]])
+
     def test_redesigned_capture_rejects_a_dom_node_reused_for_another_post(self):
         self.select_redesigned_layout("/home")
         self.page.locator("#modern-reply").click()
