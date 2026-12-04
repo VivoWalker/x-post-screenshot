@@ -22,5 +22,17 @@ fs.mkdirSync(destination, { recursive: true });
 for (const file of files) {
   fs.copyFileSync(path.join(root, file), path.join(destination, file));
 }
-fs.copyFileSync(path.join(root, "manifest.firefox.json"), path.join(destination, "manifest.json"));
+const firefoxManifest = {
+  ...JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8")),
+  description: "用快捷键截取 X/Twitter 帖子，并将完整 PNG 复制到剪贴板。",
+  permissions: ["activeTab", "clipboardWrite", "scripting"],
+  background: { scripts: ["capture-controller.js", "png-stitch.js", "firefox-background.js"] },
+  browser_specific_settings: {
+    gecko: {
+      id: "x-post-screenshot@vivowalker.github.io",
+      data_collection_permissions: { required: ["none"] }
+    }
+  }
+};
+fs.writeFileSync(path.join(destination, "manifest.json"), JSON.stringify(firefoxManifest, null, 2) + "\n");
 process.stdout.write(`Firefox 扩展目录：${destination}\n`);

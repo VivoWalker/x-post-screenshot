@@ -106,10 +106,10 @@ async function ensureSelectedTab(job) {
 
 async function captureVisibleFrame(job) {
   for (let attempt = 0; ; attempt++) {
-    const wait = lastCaptureCallAt + 550 - Date.now();
-    if (wait > 0) await job.step(() => delay(wait));
+    const wait = lastCaptureCallAt + 550 - performance.now();
+    if (wait > 0) await job.step(() => delay(Math.ceil(wait)));
     await ensureSelectedTab(job);
-    lastCaptureCallAt = Date.now();
+    lastCaptureCallAt = performance.now();
     try {
       const url = await job.step(() => extensionApi.tabs.captureVisibleTab(job.windowId, { format: "png" }));
       await ensureSelectedTab(job);

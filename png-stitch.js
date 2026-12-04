@@ -61,21 +61,33 @@ class XShotPngStitcher {
 
   initializeCanvas(image, frame) {
     const job = this.job;
+    const maxSide = 16_000;
+    const maxPixels = 100_000_000;
     const sourceScale = image.naturalWidth / frame.viewportWidth;
     const rawWidth = job.capture.width * sourceScale;
     const rawHeight = job.capture.height * sourceScale;
     const limitScale = Math.min(
       1,
-      16000 / rawWidth,
-      16000 / rawHeight,
-      Math.sqrt(100000000 / (rawWidth * rawHeight))
+      maxSide / rawWidth,
+      maxSide / rawHeight,
+      Math.sqrt(maxPixels / (rawWidth * rawHeight))
     );
     job.sourceScale = sourceScale;
     job.sourceScaleY = image.naturalHeight / frame.viewportHeight;
     job.outputScale = sourceScale * limitScale;
+    let width = Math.max(1, Math.ceil(job.capture.width * job.outputScale));
+    let height = Math.max(1, Math.ceil(job.capture.height * job.outputScale));
+    // Scaling the real-valued area is not enough after rounding up to whole pixels.
+    if (width > maxSide || height > maxSide || width * height > maxPixels) {
+      const widthLimit = Math.min(width, maxSide);
+      const heightLimit = Math.min(height, maxSide, Math.floor(maxPixels / widthLimit));
+      job.outputScale = Math.min(job.outputScale, widthLimit / job.capture.width, heightLimit / job.capture.height);
+      width = Math.min(widthLimit, Math.max(1, Math.ceil(job.capture.width * job.outputScale)));
+      height = Math.min(heightLimit, Math.max(1, Math.ceil(job.capture.height * job.outputScale)));
+    }
     job.canvas = document.createElement("canvas");
-    job.canvas.width = Math.max(1, Math.ceil(job.capture.width * job.outputScale));
-    job.canvas.height = Math.max(1, Math.ceil(job.capture.height * job.outputScale));
+    job.canvas.width = width;
+    job.canvas.height = height;
     job.context = job.canvas.getContext("2d", { alpha: false });
     job.context.fillStyle = "#ffffff";
     job.context.fillRect(0, 0, job.canvas.width, job.canvas.height);

@@ -29,19 +29,98 @@ function fixture() {
         if (message.type === "X_SHOT_SCROLL") return { ok: true, viewportWidth: 200, viewportHeight: 120, scrollY: message.y };
         return { ok: true };
       } },
-    offscreen: {
+    offscreen: { open: false,
       createDocument: async () => { chrome.offscreen.open = true; },
       closeDocument: async () => { chrome.offscreen.open = false; } },
     runtime: { onMessage: event(), getContexts: async () => chrome.offscreen.open ? [{}] : [], getURL: (name) => 'chrome-extension://test/' + name,
       sendMessage: async (message) => { trace.push(message); return { ok: true, dataUrl: "png" }; } }
   };
-  const context = vm.createContext({ chrome, AbortController, setTimeout, clearTimeout,
+  const context = vm.createContext({ chrome, AbortController, performance, setTimeout, clearTimeout,
     importScripts: (name) => vm.runInContext(source(name), context) });
   vm.runInContext(source("background.js"), context);
   const send = (type, jobId = "one", fields = {}, sender = { tab: { id: 3, windowId: 8 } }) =>
     new Promise((resolve) => chrome.runtime.onMessage.fire({ type, jobId, ...fields }, sender, resolve));
   return { chrome, trace, context, send, start: (jobId) => send("X_SHOT_SELECTION", jobId, { selection: {} }) };
 }
+
+test("capture pacing and quota retry budget survive wall clock changes", async () => {
+  for (const wallJump of [-60_000, 0, 60_000]) {
+    for (const quotaFailures of [0, 1, 2, 3]) {
+      const starts = [];
+      let elapsed = 0;
+      let wallOffset = 0;
+      let failures = 0;
+      const context = vm.createContext({
+        chrome: { tabs: {
+          query: async () => [{ id: 3 }],
+          captureVisibleTab: async () => {
+            starts.push(elapsed);
+            wallOffset += wallJump;
+            if (failures++ < quotaFailures) throw new Error("MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND");
+            return "frame";
+          }
+        } },
+        Date: { now: () => elapsed + wallOffset },
+        performance: { now: () => elapsed },
+        setTimeout: (callback, wait) => { elapsed += wait; callback(); }
+      });
+      vm.runInContext(source("capture-controller.js"), context);
+      const grab = () => context.captureVisibleFrame({ tabId: 3, windowId: 8, step: (fn) => fn(),
+        controller: new AbortController() });
+      if (quotaFailures === 3) {
+        await assert.rejects(grab, /MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND/);
+        assert.equal(starts.length, 3);
+      } else {
+        for (let frame = 0; frame < 4; frame += 1) assert.equal(await grab(), "frame");
+        assert.equal(starts.length, 4 + quotaFailures);
+      }
+      for (let index = 1; index < starts.length; index += 1) {
+        const gap = starts[index] - starts[index - 1];
+        assert.ok(gap >= 550 && gap <= 1100, JSON.stringify({ wallJump, quotaFailures, starts }));
+      }
+    }
+  }
+});
+
+test("scroll frame intervals cover each generated region once and preserve region order", async () => {
+  const { context } = fixture();
+  let tick = 0;
+  const clock = { now: () => tick += 600 };
+  Object.assign(context, { performance: clock, Date: clock });
+  for (const viewportHeight of [64, 127, 300]) {
+    for (const height of [1.25, viewportHeight, viewportHeight * 2.75]) {
+      for (const offset of [0, 0.25, viewportHeight + 3]) {
+        const regions = [{ top: offset, height }, { top: 5 * viewportHeight + 0.5, height: height + 0.5 }];
+        const capture = { regions, viewportHeight, viewportWidth: 200,
+          documentHeight: regions.at(-1).top + regions.at(-1).height,
+          scrollY: offset };
+        const frames = [];
+        const job = { tabId: 3, windowId: 8, controller: new AbortController(), step: (fn) => fn(),
+          page: async (type, { y }) => {
+            if (type === "X_SHOT_SCROLL") {
+              assert.ok(y >= 0 && y <= capture.documentHeight - viewportHeight);
+              return { scrollY: y, viewportHeight, viewportWidth: 200 };
+            }
+            assert.equal(type, "X_SHOT_VERIFY");
+          } };
+        await context.captureFrames(job, capture, (_, frame) => frames.push(frame));
+        let next = offset;
+        let regionIndex = 0;
+        for (const frame of frames) {
+          const region = regions[regionIndex];
+          assert.equal(frame.regionIndex, regionIndex);
+          assert.equal(frame.outputTop, regionIndex === 0 ? 0 : height);
+          assert.equal(frame.contentTop, next);
+          assert.ok(frame.contentBottom > next && frame.contentBottom <= region.top + region.height);
+          assert.ok(frame.scrollY <= next + 0.5 && frame.contentBottom <= frame.scrollY + viewportHeight + 0.5);
+          next = frame.contentBottom;
+          if (next === region.top + region.height) next = regions[++regionIndex]?.top;
+        }
+        assert.equal(regionIndex, regions.length);
+      }
+    }
+  }
+});
 
 test("frame boundaries are contiguous and page is restored after repeated captures", async () => {
   const f = fixture();
@@ -65,12 +144,25 @@ for (const [name, invalidate] of Object.entries({
   "query sees another active tab": (f) => { f.chrome.tabs.query = async () => [{ id: 5 }]; }
 })) {
   test(name + " during capture discards the pending frame", async () => {
-    const f = fixture();
-    f.chrome.tabs.captureVisibleTab = async () => { invalidate(f); return "wrong"; };
-    assert.equal((await f.start()).ok, false);
-    assert.ok(!f.trace.some((m) => ["X_SHOT_FRAME", "X_SHOT_COPY"].includes(m.type)));
-    assert.equal(f.trace.at(-1).type, "X_SHOT_RESTORE");
-    assert.equal(f.chrome.offscreen.open, false);
+    const phases = name === "query sees another active tab"
+      ? ["snapshot"] : ["X_SHOT_PREPARE", "X_SHOT_SCROLL", "snapshot", "X_SHOT_VERIFY"];
+    for (const phase of phases) {
+      const f = fixture();
+      const page = f.chrome.tabs.sendMessage;
+      f.chrome.tabs.sendMessage = async (id, message) => {
+        if (message.type === phase) invalidate(f);
+        return page(id, message);
+      };
+      f.chrome.tabs.captureVisibleTab = async () => {
+        if (phase === "snapshot") invalidate(f);
+        return "frame";
+      };
+      const response = await f.start();
+      assert.equal(response.ok, false, `${phase} response ${JSON.stringify(response)}`);
+      assert.ok(!f.trace.some((m) => ["X_SHOT_FRAME", "X_SHOT_COPY"].includes(m.type)), phase);
+      assert.equal(f.trace.at(-1).type, "X_SHOT_RESTORE", phase);
+      assert.equal(f.chrome.offscreen.open, false, phase);
+    }
   });
 }
 
