@@ -159,6 +159,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     selectionObserver: null,
     selectionFrame: 0,
     multiSelect: false,
+    shiftTap: false,
     picks: new Map(),
     selectedArticles: [],
     expandedMedia: [],
@@ -228,11 +229,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     window.addEventListener("scroll", scheduleSelectionPaint, true);
     window.addEventListener("resize", scheduleSelectionPaint);
     window.addEventListener("pagehide", exitSelection);
+    window.addEventListener("blur", resetShiftTap);
     document.addEventListener("mouseleave", onMouseLeave);
     document.addEventListener("mousemove", onMouseMove, true);
+    document.addEventListener("pointerdown", resetShiftTap, true);
     document.addEventListener("click", onClick, true);
     document.addEventListener("keydown", onKeyDown, true);
-    showToast("单击截图 · Shift + 单击多选 · Esc 取消", "selection");
+    document.addEventListener("keyup", onKeyUp, true);
+    showSelectionHint();
   }
 
   function exitSelection() {
@@ -242,18 +246,33 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     state.selectionFrame = 0;
     state.pointer = null;
     state.hoverBox.remove();
-    for (const pick of state.picks.values()) pick.box.remove();
-    state.picks.clear();
+    clearPicks();
     state.multiSelect = false;
+    resetShiftTap();
     window.removeEventListener("scroll", scheduleSelectionPaint, true);
     window.removeEventListener("resize", scheduleSelectionPaint);
     window.removeEventListener("pagehide", exitSelection);
+    window.removeEventListener("blur", resetShiftTap);
     document.removeEventListener("mouseleave", onMouseLeave);
     document.getElementById("x-shot-toast")?.classList.remove("visible");
     document.documentElement.classList.remove("x-shot-selecting");
     document.removeEventListener("mousemove", onMouseMove, true);
+    document.removeEventListener("pointerdown", resetShiftTap, true);
     document.removeEventListener("click", onClick, true);
     document.removeEventListener("keydown", onKeyDown, true);
+    document.removeEventListener("keyup", onKeyUp, true);
+  }
+
+  function clearPicks() {
+    for (const pick of state.picks.values()) pick.box.remove();
+    state.picks.clear();
+  }
+
+  function showSelectionHint() {
+    const hint = state.multiSelect
+      ? `多选模式 · 已选 ${state.picks.size} 条 · 单击增减 · Enter 截图 · Shift 切回单选 · Esc 取消`
+      : "单选模式 · 单击截图 · Shift 切换多选 · Esc 取消";
+    showToast(hint, "selection");
   }
 
   function postColumn(article) {
@@ -343,7 +362,32 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     scheduleSelectionPaint();
   }
 
+  function resetShiftTap() {
+    state.shiftTap = false;
+  }
+
+  function onKeyUp(event) {
+    if (event.key !== "Shift") return;
+    const wasTap = state.shiftTap;
+    resetShiftTap();
+    if (!wasTap || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    state.multiSelect = !state.multiSelect;
+    if (!state.multiSelect) clearPicks();
+    showSelectionHint();
+  }
+
   function onKeyDown(event) {
+    if (state.selecting) {
+      if (event.key === "Shift") {
+        // Toggle on release only after a standalone press, outside shortcut chords.
+        if (!event.repeat) state.shiftTap = !event.altKey && !event.ctrlKey && !event.metaKey;
+        return;
+      }
+      resetShiftTap();
+    }
     if (event.key === "Enter" && state.multiSelect) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -372,8 +416,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     event.preventDefault();
     event.stopImmediatePropagation();
 
-    if (state.multiSelect || event.shiftKey) {
-      state.multiSelect = true;
+    if (state.multiSelect) {
       const key = getStatusId(article) || article;
       const pick = state.picks.get(key);
       if (pick) {
@@ -384,7 +427,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         positionBox(box, article);
         state.picks.set(key, { article, box });
       }
-      showToast(`已选 ${state.picks.size} 条 · 单击切换 · Enter 截图 · Esc 取消`, "selection");
+      showSelectionHint();
       return;
     }
     startCapture(describeSelection(article));
