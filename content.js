@@ -15,6 +15,32 @@ function xShotPostLink(article) {
   return xShotStatusId(parent.getAttribute("data-href")) ? parent : null;
 }
 
+function xShotReplyComposer(article) {
+  let composer = Array.from(article?.querySelectorAll("form") || []).find((form) =>
+    form.closest("article") === article &&
+    !form.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]') &&
+    form.querySelector('textarea, [data-testid^="tweetTextarea_"], [role="textbox"][contenteditable="true"]'));
+  if (!composer) return null;
+
+  while (composer.parentElement !== article) {
+    const parent = composer.parentElement;
+    const divider = composer.previousElementSibling;
+    // The detail view groups the editor with its own separator.
+    const withDivider = parent.children.length === 2 && divider?.matches(".-mx-horizontal") &&
+      divider.querySelector(".border-divider.border-t");
+    if (parent.children.length !== 1 && !withDivider) break;
+    composer = parent;
+  }
+  return composer;
+}
+
+function xShotPostMediaElements(article, selector) {
+  const nodes = Array.from(article?.querySelectorAll(selector) || []);
+  if (!nodes.length) return nodes;
+  const composer = xShotReplyComposer(article);
+  return composer ? nodes.filter((node) => !composer.contains(node)) : nodes;
+}
+
 function getStatusId(article) {
   const postLink = xShotPostLink(article);
   if (postLink) return xShotStatusId(postLink.getAttribute("data-href"));
@@ -65,7 +91,7 @@ function xShotVideoMediaSources(article, expandedMedia) {
     return mainStatusId && mediaLink?.getAttribute('href')?.match(/\/status\/(\d+)/)?.[1] === mainStatusId;
   };
   const galleries = expandedMedia.filter(({ gallery }) => article?.contains(gallery));
-  const directPhotos = Array.from(article?.querySelectorAll('a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"]') || []);
+  const directPhotos = xShotPostMediaElements(article, 'a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"]');
   if (galleries.some(({ original }) => !isMainPhoto(original)) ||
       directPhotos.some((image) => !isMainPhoto(image))) return preserve;
   const galleryPhotos = galleries.flatMap(({ gallery }) => Array.from(gallery.querySelectorAll('img')));
@@ -285,6 +311,15 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     return article;
   }
 
+  function postSelectionRect(article) {
+    const rect = postBox(article).getBoundingClientRect();
+    const composerRect = xShotReplyComposer(article)?.getBoundingClientRect();
+    if (composerRect?.height && composerRect.top > rect.top && composerRect.top < rect.bottom) {
+      return new DOMRect(rect.left, rect.top, rect.width, composerRect.top - rect.top);
+    }
+    return rect;
+  }
+
   function isSelectablePost(article) {
     if (!article || article.parentElement?.closest(ARTICLE_SELECTOR) ||
         !postColumn(article).contains(article) || !isVisible(article)) return false;
@@ -320,7 +355,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       outer = article.parentElement?.closest(ARTICLE_SELECTOR);
     }
     if (!isSelectablePost(article)) return null;
-    const rect = postBox(article).getBoundingClientRect();
+    const rect = postSelectionRect(article);
     return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom ? article : null;
   }
 
@@ -336,7 +371,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function positionBox(box, article) {
     box.hidden = !article;
     if (!article) return;
-    const rect = postBox(article).getBoundingClientRect();
+    const rect = postSelectionRect(article);
     Object.assign(box.style, { left: rect.left + "px", top: rect.top + "px",
       width: rect.width + "px", height: rect.height + "px" });
   }
@@ -445,8 +480,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function startCapture(selection) {
     const needsVideoRecording = state.captureOptions?.recordMp4 && !selection.multi &&
-      state.selectedArticles.at(-1)?.querySelector(
-        'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"], a[href*="/video/"]');
+      xShotPostMediaElements(state.selectedArticles.at(-1),
+        'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"], a[href*="/video/"]').length > 0;
     if (state.captureOptions?.backgroundPng && !needsVideoRecording) {
       startBackgroundCapture(selection);
       return;
@@ -613,8 +648,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
     state.originalScroll = { top: window.scrollY, left: window.scrollX };
     state.selectedArticles = targets;
-    state.recordingVideo = selection.multi ? null : targets.at(-1)?.querySelector("video") || null;
-    state.videos = Array.from(new Set(targets.flatMap((article) => Array.from(article.querySelectorAll("video")))))
+    const postVideos = targets.map((article) => xShotPostMediaElements(article, "video"));
+    state.recordingVideo = selection.multi ? null : postVideos.at(-1)[0] || null;
+    state.videos = Array.from(new Set(postVideos.flat()))
       .map((video) => xShotPrepareVideo(video, stillOnly));
     if (state.recordingVideo) {
       let ancestor = state.recordingVideo.parentElement;
@@ -636,7 +672,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     watchNewPostsUi();
     await expandScrollableMedia(targets, signal);
     signal.throwIfAborted();
-    const refreshedVideo = selection.multi ? null : targets.at(-1)?.querySelector("video") || null;
+    const refreshedVideo = selection.multi ? null : xShotPostMediaElements(targets.at(-1), "video")[0] || null;
     if (refreshedVideo && refreshedVideo !== state.recordingVideo) {
       state.recordingVideo = refreshedVideo;
       state.videos.push(xShotPrepareVideo(refreshedVideo, stillOnly));
@@ -951,6 +987,10 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function hideTransientUi() {
+    for (const article of state.selectedArticles) {
+      const composer = xShotReplyComposer(article);
+      if (composer) hideForCapture(composer);
+    }
     xShotHideProfilePreviews(document, state.hiddenTransient);
     for (const overlay of document.querySelectorAll('#immersive-translate-popup, [data-testid="toast"]')) {
       hideForCapture(overlay);
@@ -1027,7 +1067,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const processedScrollers = new Set();
     const processedBlocks = new Set();
     for (const article of articles) {
-      const mediaItems = article.querySelectorAll('a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"], video');
+      const mediaItems = xShotPostMediaElements(article, 'a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"], video');
       for (const item of mediaItems) {
         const scroller = findHorizontalScroller(item, article);
         if (!scroller || processedScrollers.has(scroller)) continue;

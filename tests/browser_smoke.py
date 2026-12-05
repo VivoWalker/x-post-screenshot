@@ -280,6 +280,33 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(result["capture"]["top"], first["y"])
         self.assertEqual(result["capture"]["height"], last["y"] + last["height"] - first["y"])
 
+    def test_detail_selection_and_conversation_capture_exclude_composer(self):
+        self.select_redesigned_layout()
+        self.page.locator("#focal").evaluate("""post => post.insertAdjacentHTML("beforeend",
+          '<div id="actions" role="group"><button data-testid="reply">2</button></div>' +
+          '<div id="composer"><div class="-mx-horizontal"><div class="border-divider border-t"> </div></div>' +
+          '<div><form><textarea>unsent draft</textarea><button type="button">Reply</button></form></div></div>')""")
+        self.page.locator("#actions").hover(position={"x": 4, "y": 4})
+        mark = self.page.locator(".x-shot-hover-box")
+        mark.wait_for(state="visible", timeout=1500)
+        selection_box = mark.bounding_box()
+        composer = self.page.locator("#composer")
+        self.assertEqual(selection_box["y"] + selection_box["height"], composer.bounding_box()["y"])
+        composer.locator("textarea").hover()
+        mark.wait_for(state="hidden", timeout=1500)
+
+        self.page.locator("#modern-reply").click()
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["21", "22"])
+        result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(composer.is_visible())
+        self.assertTrue(self.page.locator("#actions").is_visible())
+        reply = self.page.locator("#reply-card").bounding_box()
+        self.assertEqual(result["capture"]["top"] + result["capture"]["height"], reply["y"] + reply["height"])
+        self.page.evaluate("complete({ok:true})")
+        composer.wait_for(state="visible", timeout=1500)
+        self.assertEqual(composer.locator("textarea").input_value(), "unsent draft")
+
     def test_redesigned_multiselect_tracks_replaced_cards_by_permalink(self):
         self.select_redesigned_layout("/home")
         self.page.keyboard.press("Shift")

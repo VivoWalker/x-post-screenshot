@@ -372,6 +372,47 @@ class PostRenderSmoke(unittest.TestCase):
                     self.assertEqual(body["first"], round(source["bodyTop"] * 2))
                 self.assertEqual(self.page.evaluate(positions), source)
 
+    def test_detail_png_omits_reply_composer_and_its_height(self):
+        self.page.set_content("""<style>
+          body { margin: 0; background: black }
+          .px-horizontal.py-vertical { width: 280px; padding: 12px; box-sizing: border-box }
+          .details { display: flex; flex-direction: column; gap: 8px; background: black }
+          .actions { height: 26px; background: rgb(17, 211, 52) }
+          .related { height: 20px; background: rgb(24, 79, 236) }
+          #composer { background: rgb(220, 40, 130) }
+          .border-t { border-top: 1px solid gray }
+          form { min-height: 65px; margin: 0 }
+        </style><div class="px-horizontal py-vertical" id="card"><article><div class="details">
+          <div data-testid="tweetText">Post content</div>
+          <div class="actions" role="group"><button data-engagement-action="reply">2</button></div>
+          <div class="related">Related · View quotes</div>
+          <div id="composer">
+            <div class="-mx-horizontal"><div class="border-divider border-t"></div></div>
+            <div><form><textarea placeholder="发布你的回复">Unsent draft</textarea><button>回复</button></form></div>
+          </div>
+        </div></article></div>""")
+        self.page.evaluate("window.chrome = {runtime: {onMessage: {addListener() {}}}}")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.page.add_script_tag(path=ROOT / "content.js")
+        source_height = self.page.locator("#card").bounding_box()["height"]
+        snapshot = "xShotReadPost(document.querySelector('article'))"
+        with_composer = self.page.evaluate(snapshot)
+        colors = [(17, 211, 52), (24, 79, 236), (220, 40, 130)]
+        result = self.render([with_composer], theme="dark", scan_colors=colors)
+        actions, related, composer = result["spans"]
+        self.assertGreater(actions["size"], 30)
+        self.assertGreater(related["size"], 30)
+        self.assertEqual(composer["size"], 0)
+        self.assertLessEqual(result["height"] - related["last"] - 1, 32)
+        self.assertNotIn("Unsent draft", str(with_composer))
+        self.assertEqual(self.page.locator("#card").bounding_box()["height"], source_height)
+        self.assertEqual(self.page.locator("textarea").input_value(), "Unsent draft")
+        self.page.locator("#composer").evaluate("composer => composer.remove()")
+        without_composer = self.render([self.page.evaluate(snapshot)], theme="dark", scan_colors=colors)
+        self.assertEqual(result["width"], without_composer["width"])
+        self.assertEqual(result["spans"], without_composer["spans"])
+        self.assertLessEqual(result["height"], without_composer["height"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

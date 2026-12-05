@@ -608,7 +608,7 @@
 
   function buildElementCss({
     el, computed, parentValues, parentMeta, defaultReader, isRoot, isSvg, wrapperBorderBottom,
-    usedFamilies, referencedIds, headerMinHeight
+    usedFamilies, referencedIds, headerMinHeight, reflowHeight
   }) {
     const tag = isSvg ? el.localName : el.tagName.toLowerCase();
     const def = defaultReader.getDefault(tag, isSvg);
@@ -680,7 +680,7 @@
         decls.push("position:relative", "top:auto", "right:auto", "bottom:auto", "left:auto", "transform:none");
       }
       const w = computed.getPropertyValue("width");
-      const h = computed.getPropertyValue("height");
+      const h = reflowHeight ? "auto" : computed.getPropertyValue("height");
       if (w && w !== "auto") decls.push(`width:${w}`);
       decls.push("height:auto");
       if (h && h !== "auto" && parseFloat(h) > 0) decls.push(`min-height:${h}`);
@@ -703,7 +703,7 @@
         const hasAspect = values["aspect-ratio"] && values["aspect-ratio"] !== "auto";
         const overflowY = values["overflow-y"];
         const w = computed.getPropertyValue("width");
-        const h = computed.getPropertyValue("height");
+        const h = reflowHeight ? "auto" : computed.getPropertyValue("height");
         const rect = el.getBoundingClientRect();
         const isAbs = pos === "absolute" || pos === "fixed";
 
@@ -919,13 +919,14 @@
     return fonts;
   }
 
-  function captureCardRender(article, embeddedQuoteFrame) {
+  function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article)) {
     const cardBox = resolvePostBox(article);
     if (!cardBox) return null;
     const background = xShotReadPostBackground(cardBox);
     const wrapperBorderBottom = resolveWrapperBorderBottom(cardBox);
     const cardRect = cardBox.getBoundingClientRect();
     const headerHeights = measureAuthorHeaderHeights(cardBox);
+    const composerInLayout = Boolean(composer?.getClientRects().length);
 
     const styleIndex = new Map();
     const styles = [];
@@ -957,7 +958,7 @@
         if (node.nodeType !== Node.ELEMENT_NODE) return null;
 
         const upperTag = node.tagName.toUpperCase();
-        if (SKIP_TAGS.has(upperTag)) return null;
+        if (node === composer || SKIP_TAGS.has(upperTag)) return null;
         if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
 
         const isSvg = inSvg || node.namespaceURI === "http://www.w3.org/2000/svg" || upperTag === "SVG";
@@ -974,7 +975,9 @@
         const { cssText, values, meta } = buildElementCss({
           el: node, computed, parentValues, parentMeta, defaultReader,
           isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
-          usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node)
+          usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node),
+          // Drop the source height of composer ancestors so the copy can shrink.
+          reflowHeight: composerInLayout && node.contains(composer)
         });
         const sIdx = internStyle(cssText);
 
@@ -1141,11 +1144,16 @@
     };
   }
 
+  function findReplyComposer(article) {
+    return typeof xShotReplyComposer === "function" ? xShotReplyComposer(article) : null;
+  }
+
   function readCard(root, frame, withRender = !frame) {
     const article = root.closest("article");
     const embedded = quoteFrame(root);
+    const composer = frame ? null : findReplyComposer(article);
     const own = (selector) => Array.from(root.querySelectorAll(selector)).filter((node) =>
-      node.closest("article") === article && !embedded?.contains(node));
+      node.closest("article") === article && !embedded?.contains(node) && !composer?.contains(node));
     const bodies = own(BODY).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     const body = bodies.find((node) => !node.closest(TRANSLATION));
     const translation = own(TRANSLATION).find((node) => !node.closest(HIDDEN) && node.getClientRects().length);
@@ -1173,7 +1181,7 @@
       reply
     };
     if (!frame && withRender) {
-      post.render = captureCardRender(article || root, embedded);
+      post.render = captureCardRender(article || root, embedded, composer);
     }
     return { root, embedded, post, more, quote, entries, readEntries: () => readMedia(own, root, id) };
   }
