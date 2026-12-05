@@ -1,0 +1,238 @@
+"""Run the share-card tests with Python Playwright and CHROMIUM set to Chrome."""
+import base64
+import os
+from pathlib import Path
+import shutil
+import struct
+import unittest
+import zlib
+
+from playwright.sync_api import sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ORIGIN = "https://share-card.test"
+PHOTO = "https://pbs.twimg.com/media/share-card-test.png"
+
+
+def png(width, stripes):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join((b"\0" + bytes(color) * width) * count for count, color in stripes)
+    height = sum(count for count, _ in stripes)
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def image_data(width, stripes):
+    return "data:image/png;base64," + base64.b64encode(png(width, stripes)).decode("ascii")
+
+
+def post(**fields):
+    return {
+        "id": "1", "name": "Author 作者", "handle": "@author", "avatar": "", "text": "Post 正文",
+        "translation": "", "time": "10:24 AM · Dec 5, 2026", "metrics": [{"label": "like", "value": "42"}],
+        "images": [], "quote": None,
+    } | fields
+
+
+class PostRenderSmoke(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.playwright = sync_playwright().start()
+        cls.addClassCleanup(cls.playwright.stop)
+        cls.browser = cls.playwright.chromium.launch(executable_path=os.getenv("CHROMIUM") or shutil.which("chromium"))
+        cls.addClassCleanup(cls.browser.close)
+        print("Chromium", cls.browser.version, flush=True)
+
+    def setUp(self):
+        self.context = self.browser.new_context()
+        self.addCleanup(self.context.close)
+        self.page = self.context.new_page()
+        self.requests = []
+        self.context.route("**/*", self.route)
+        self.page.goto(ORIGIN + "/")
+        script = ROOT / "post-render.js"
+        if script.is_file():
+            self.page.add_script_tag(path=script)
+
+    def route(self, route):
+        url = route.request.url
+        if url == ORIGIN + "/":
+            route.fulfill(content_type="text/html", body="<!doctype html><meta charset=utf-8>")
+            return
+        self.requests.append(url)
+        if url == PHOTO:
+            route.fulfill(content_type="image/png", headers={"Access-Control-Allow-Origin": ORIGIN},
+                          body=png(220, [(32, (17, 211, 52)), (52, (24, 79, 236))]))
+        elif url == PHOTO + "?redirect":
+            route.fulfill(status=302, headers={"location": "https://outside.test/private",
+                                              "Access-Control-Allow-Origin": ORIGIN})
+        elif url == PHOTO + "?pending":
+            return
+        else:
+            route.fulfill(status=404, headers={"Access-Control-Allow-Origin": ORIGIN})
+
+    def check_renderer_exists(self):
+        self.assertEqual(self.page.evaluate("typeof xShotRenderPostSnapshot"), "function",
+                         "The offscreen PNG renderer is missing")
+
+    def render(self, posts, theme="light", scan_colors=()):
+        self.check_renderer_exists()
+        return self.page.evaluate("""async ({snapshot, scanColors}) => {
+          const result = await xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+          const image = new Image();
+          const url = URL.createObjectURL(result.blob);
+          image.src = url;
+          await image.decode();
+          URL.revokeObjectURL(url);
+          const canvas = document.createElement("canvas");
+          canvas.width = image.naturalWidth;
+          canvas.height = image.naturalHeight;
+          const context = canvas.getContext("2d");
+          context.drawImage(image, 0, 0);
+          const data = context.getImageData(Math.floor(canvas.width / 2), 0, 1, canvas.height).data;
+          const spans = scanColors.map(color => {
+            const matches = (pixels, offset) => color.every((component, i) => pixels[offset + i] === component);
+            const rows = [];
+            for (let y = 0; y < canvas.height; y++) {
+              if (matches(data, 4 * y)) rows.push(y);
+            }
+            if (!rows.length) return {size: 0, rowWidth: 0};
+            const row = context.getImageData(0, rows[Math.floor(rows.length / 2)], canvas.width, 1).data;
+            let rowWidth = 0;
+            for (let x = 0; x < canvas.width; x++) {
+              if (matches(row, 4 * x)) rowWidth++;
+            }
+            return {first: rows[0], last: rows.at(-1), size: rows.length, rowWidth};
+          });
+          return {
+            ok: result.ok, width: result.width, height: result.height, scaled: result.scaled,
+            imageWidth: canvas.width, imageHeight: canvas.height, png: result.blob.type === "image/png",
+            paper: Array.from(context.getImageData(0, 0, 1, 1).data), spans
+          };
+        }""", {"snapshot": {"theme": theme, "posts": posts}, "scanColors": scan_colors})
+
+    def test_full_photos_in_original_reply_and_quote_order(self):
+        red, gold = (201, 20, 48), (239, 175, 24)
+        green, blue = (17, 211, 52), (24, 79, 236)
+        purple = (146, 29, 190)
+        quote = post(id="3", name="Quoted account", text="引用 · quoted post", images=[
+            {"src": image_data(100, [(100, purple)]), "alt": "Quoted image"}
+        ])
+        result = self.render([
+            post(text='原帖 <img src="https://outside.test/text"> 👩🏿‍💻', images=[
+                {"src": image_data(240, [(48, red), (48, gold)]), "alt": "Photo one"},
+                {"src": PHOTO, "alt": "Photo two"},
+            ]),
+            post(id="2", name="Reply account", text="Reply · 回复", quote=quote),
+        ], scan_colors=[red, gold, green, blue, purple])
+        self.assertTrue(result["ok"] and result["png"])
+        self.assertEqual((result["width"], result["height"]), (result["imageWidth"], result["imageHeight"]))
+        self.assertFalse(result["scaled"])
+        previous_bottom = 0
+        for span in result["spans"]:
+            self.assertGreater(span["size"], 50)
+            self.assertGreater(span["first"], previous_bottom)
+            previous_bottom = span["last"]
+        self.assertLess(previous_bottom, result["height"])
+        self.assertEqual(self.requests, [PHOTO])
+
+    def test_large_source_image_keeps_its_aspect_ratio(self):
+        teal = (13, 153, 135)
+        result = self.render([post(images=[
+            {"src": image_data(1800, [(900, teal)]), "alt": "Landscape photo"}
+        ])], scan_colors=[teal])
+        span = result["spans"][0]
+        self.assertGreater(span["size"], 100)
+        self.assertLess(span["rowWidth"], result["width"] - 20)
+        self.assertAlmostEqual(span["rowWidth"] / span["size"], 2, delta=0.02)
+
+    def test_renders_when_decode_promises_stall_like_a_chrome_offscreen_document(self):
+        self.check_renderer_exists()
+        self.assertTrue(self.page.evaluate("""async (post) => {
+          const originalDecode = HTMLImageElement.prototype.decode;
+          const controller = new AbortController();
+          HTMLImageElement.prototype.decode = () => new Promise(() => {});
+          let timer;
+          try {
+            const render = xShotRenderPostSnapshot({theme: "light", posts: [post]}, controller.signal);
+            return await Promise.race([
+              render.then(result => result.ok && result.blob.type === "image/png"),
+              new Promise(resolve => {timer = setTimeout(() => resolve(false), 2000);})
+            ]);
+          } finally {
+            clearTimeout(timer);
+            controller.abort();
+            HTMLImageElement.prototype.decode = originalDecode;
+          }
+        }""", post(images=[{"src": image_data(100, [(100, (13, 153, 135))]), "alt": "Photo"}])),
+                        "rendering should complete without an Image.decode() promise")
+
+    def test_dark_theme_and_long_translated_text_are_preserved(self):
+        sample = "香港・テスト · اختبار 🏳️‍🌈 — " + "abcdef" * 45
+        base = self.render([post()])
+        dark = self.render([post()], theme="dark")
+        translated = self.render([post(text=sample, translation="\n".join([sample] * 22))], theme="dark")
+        self.assertGreater(sum(base["paper"][:3]), sum(dark["paper"][:3]) + 250)
+        self.assertGreater(translated["height"], dark["height"] + 1400)
+        self.assertEqual(translated["width"], dark["width"])
+        self.assertFalse(translated["scaled"])
+
+    def test_very_long_text_scales_with_ending_photo(self):
+        pink = (238, 32, 191)
+        result = self.render([post(
+            text="Tall post line 123456789\n" * 1350 + "The last line",
+            images=[{"src": image_data(90, [(70, pink)]), "alt": "Last photo"}]
+        )], scan_colors=[pink])
+        self.assertTrue(result["ok"] and result["png"] and result["scaled"])
+        self.assertLessEqual(max(result["width"], result["height"]), 16000)
+        self.assertLessEqual(result["width"] * result["height"], 100_000_000)
+        self.assertGreater(result["spans"][0]["size"], 50)
+        self.assertGreater(result["spans"][0]["first"], result["height"] * 0.95)
+
+    def test_rejects_unavailable_or_untrusted_photo(self):
+        self.check_renderer_exists()
+        forbidden = ["http://pbs.twimg.com/insecure.png", "https://pbs.twimg.com.outside.test/example.png",
+                     "https://user@pbs.twimg.com/image.png", "https://pbs.twimg.com:444/image.png",
+                     "data:image/svg+xml,%3Csvg%3E%3C/svg%3E",
+                     "data:image/png;base64,YmFk", PHOTO + "?404", PHOTO + "?redirect"]
+        for source in forbidden:
+            with self.subTest(source=source):
+                self.assertTrue(self.page.evaluate("""async (snapshot) => {
+                  try {
+                    const result = await xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+                    return result?.ok === false;
+                  } catch (error) { return Boolean(error.message); }
+                }""", {"theme": "light", "posts": [post(images=[{"src": source, "alt": ""}])]}))
+        self.assertEqual(self.requests, [PHOTO + "?404", PHOTO + "?redirect"])
+
+    def test_aborted_job_does_not_request_media(self):
+        self.check_renderer_exists()
+        self.assertTrue(self.page.evaluate("""async (post) => {
+          const controller = new AbortController();
+          controller.abort();
+          try {
+            const result = await xShotRenderPostSnapshot({theme: "light", posts: [post]}, controller.signal);
+            return result?.ok === false;
+          } catch (error) { return error.name === "AbortError"; }
+        }""", post(images=[{"src": PHOTO, "alt": ""}])))
+        self.assertEqual(self.requests, [])
+
+    def test_cancel_during_photo_fetch_allows_the_next_render(self):
+        self.check_renderer_exists()
+        with self.page.expect_request(PHOTO + "?pending"):
+            self.page.evaluate("""(post) => {
+              window.cancelRender = new AbortController();
+              window.canceledRender = xShotRenderPostSnapshot(
+                {theme: "light", posts: [post]}, cancelRender.signal
+              ).then(() => false, error => error.name === "AbortError");
+            }""", post(images=[{"src": PHOTO + "?pending", "alt": ""}]))
+        self.assertTrue(self.page.evaluate("() => { cancelRender.abort(); return canceledRender; }"))
+        self.assertTrue(self.render([post(images=[{"src": PHOTO, "alt": ""}])])["ok"])
+        self.assertEqual(self.requests, [PHOTO + "?pending", PHOTO])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -124,6 +124,9 @@ class BrowserSmoke(unittest.TestCase):
           };
         })()""")
         self.page.goto(url)
+        background = self.page.get_by_role("checkbox", name="后台生成 PNG")
+        expect(background).to_be_checked()
+        background.uncheck()
         toggle = self.page.get_by_role("checkbox", name="录制视频帖为 MP4")
         expect(toggle).to_be_enabled(timeout=2000)
         expect(toggle).not_to_be_checked()
@@ -131,6 +134,7 @@ class BrowserSmoke(unittest.TestCase):
         expect(toggle).to_be_enabled()
         self.page.reload()
         expect(toggle).to_be_checked()
+        expect(background).not_to_be_checked()
         self.page.get_by_role("button", name="更改快捷键").click()
         self.assertEqual(self.page.evaluate("shortcutDestination"), "chrome://extensions/shortcuts")
         toggle.uncheck()
@@ -141,8 +145,44 @@ class BrowserSmoke(unittest.TestCase):
 
         self.page.goto(url + "?firefox")
         expect(self.page.locator("#mp4-settings")).to_be_hidden()
+        expect(self.page.locator("#background-png-settings")).to_be_hidden()
         self.page.get_by_role("button", name="更改快捷键").click()
         self.assertEqual(self.page.evaluate("shortcutDestination"), "firefox")
+
+    def test_background_png_detaches_post_data_before_the_page_changes(self):
+        self.page.evaluate("""() => {
+          document.querySelector('#parent').insertAdjacentHTML('beforeend', '<p data-testid="tweetText">first</p>');
+          document.querySelector('#reply').insertAdjacentHTML('beforeend', '<p data-testid="tweetText">chosen reply</p>');
+        }""")
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#reply").click()
+        self.assertEqual(self.page.evaluate("selection.snapshot.posts.map(p => p.text)"), ["first", "chosen reply"])
+        result = self.page.evaluate("""async () => {
+          document.querySelector('#reply').remove();
+          window.scrollTo(0, 500);
+          const capture = await request('X_SHOT_PREPARE', {selection:selection.selection});
+          return {scroll:scrollY, selected:selection.snapshot.posts.at(-1).text,
+            locked:document.documentElement.classList.contains("x-shot-capturing"), capture:capture.ok};
+        }""")
+        self.assertEqual(result, {"scroll": 500, "selected": "chosen reply", "locked": False, "capture": False})
+
+    def test_work_tab_reads_the_parent_chain_in_order(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        result = self.page.evaluate("respond({type:'X_SHOT_READ_WORK_POST',postId:'2',includeParents:true})")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([post["id"] for post in result["posts"]], ["1", "2"])
+
+    def test_enabled_mp4_keeps_viewport_path_for_an_unmounted_video(self):
+        self.page.evaluate("""() => document.querySelector('#reply').insertAdjacentHTML(
+          'beforeend', '<div data-slot="post-video"><a href="/b/status/2/video/2">Video poster</a></div>')""")
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,recordMp4:true})")
+        self.page.locator("#reply").click()
+        self.assertFalse(self.page.evaluate("'snapshot' in selection"))
 
     def select(self):
         self.script("content.js")

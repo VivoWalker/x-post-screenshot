@@ -129,11 +129,15 @@ test("Firefox package is self-contained and both manifests reference shipped fil
     execFileSync(process.execPath, [path.join(root, "build-firefox.js"), dir]);
     const chrome = JSON.parse(source("manifest.json"));
     const firefox = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
-    const { background, permissions, description, browser_specific_settings, ...common } = firefox;
+    const { background, permissions, description, browser_specific_settings, host_permissions, content_scripts, ...common } = firefox;
     assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
     assert.deepEqual(Object.keys(firefox).sort(), [...Object.keys(chrome), "browser_specific_settings"].sort());
     assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "firefox-background.js"]);
     assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting"]);
+    assert.deepEqual(host_permissions, ["https://x.com/*", "https://twitter.com/*"]);
+    assert.deepEqual(content_scripts, [{
+      matches: host_permissions, js: ["content.js"], css: ["content.css"], run_at: "document_idle"
+    }]);
     assert.match(description, /PNG/);
     assert.equal(browser_specific_settings.gecko.id, "x-post-screenshot@vivowalker.github.io");
     assert.deepEqual(browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);

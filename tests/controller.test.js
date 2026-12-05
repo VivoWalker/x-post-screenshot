@@ -12,14 +12,21 @@ function event() {
     fire(...args) { for (const f of listeners) f(...args); }, listeners };
 }
 
-function fixture(settings = {}) {
+function fixture(settings = {}, session = {}) {
   const capture = { top: 0, left: 0, width: 100, height: 240, viewportHeight: 120,
     viewportWidth: 200, documentHeight: 240, scrollY: 0 };
   const trace = [];
   const chrome = {
     windows: { onFocusChanged: event(), onRemoved: event(), get: async () => ({ focused: true }) },
     action: { onClicked: event() }, commands: { onCommand: event() },
-    storage: { local: { get: async (key) => Object.hasOwn(settings, key) ? { [key]: settings[key] } : {} } },
+    storage: {
+      local: { get: async (key) => Object.hasOwn(settings, key) ? { [key]: settings[key] } : {} },
+      session: {
+        get: async () => ({ ...session }),
+        set: async (fields) => { Object.assign(session, fields); },
+        remove: async (key) => { delete session[key]; }
+      }
+    },
     tabs: { onActivated: event(), onRemoved: event(), onUpdated: event(), onDetached: event(),
       query: async () => [{ id: 3 }],
       captureVisibleTab: async () => "frame",
@@ -36,7 +43,7 @@ function fixture(settings = {}) {
     runtime: { onMessage: event(), getContexts: async () => chrome.offscreen.open ? [{}] : [], getURL: (name) => 'chrome-extension://test/' + name,
       sendMessage: async (message) => { trace.push(message); return { ok: true, dataUrl: "png" }; } }
   };
-  const context = vm.createContext({ chrome, AbortController, performance, setTimeout, clearTimeout,
+  const context = vm.createContext({ chrome, AbortController, URL, performance, setTimeout, clearTimeout,
     importScripts: (name) => vm.runInContext(source(name), context) });
   vm.runInContext(source("background.js"), context);
   const send = (type, jobId = "one", fields = {}, sender = { tab: { id: 3, windowId: 8 } }) =>
@@ -211,6 +218,96 @@ test("Chrome copies a video post as PNG by default and when MP4 is turned off", 
     assert.equal(f.trace.find((message) => message.type === "X_SHOT_COPY").dataUrl, "png");
     assert.ok(!f.trace.some((message) => message.type === "X_SHOT_RECORD_BEGIN"));
   }
+});
+
+function captureBackground(f, posts, { multi = false } = {}) {
+  const copies = [];
+  Object.assign(f.context, {
+    navigator: { clipboard: { write: async (items) => { copies.push(...items); } } },
+    ClipboardItem: class { constructor(data) { this.data = data; } },
+    fetch
+  });
+  const response = f.send("X_SHOT_SELECTION", "snapshot", {
+    selection: { ids: posts.map((post) => post.id), multi },
+    snapshot: { theme: "dark", posts }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+  return { response, copies };
+}
+
+test("background PNG keeps running when the original tab switches and navigates", async () => {
+  const f = fixture();
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (message) => {
+    const result = await send(message);
+    if (message.type === "X_SHOT_RENDER_POSTS") {
+      f.chrome.tabs.onActivated.fire({ tabId: 4, windowId: 8 });
+      f.chrome.tabs.onUpdated.fire(3, { url: "https://x.com/other" });
+      f.chrome.windows.onFocusChanged.fire(-1);
+      f.chrome.tabs.query = async () => [{ id: 4 }];
+      result.blobUrl = "data:image/png;base64,AA==";
+    }
+    return result;
+  };
+  const { response, copies } = captureBackground(f, [{ id: "1", text: "selected", needsLoad: false }]);
+  const result = await response;
+  assert.equal(result.ok, true, result.error);
+  assert.equal(copies.length, 1);
+  assert.equal(copies[0].data["image/png"].type, "image/png");
+  assert.ok(!f.trace.some(({ type }) => ["X_SHOT_PREPARE", "X_SHOT_SCROLL", "X_SHOT_RESTORE"].includes(type)));
+});
+
+test("background PNG opens an inactive work tab only for missing content and closes it", async () => {
+  const session = {};
+  const f = fixture({}, session);
+  const opened = [];
+  const closed = [];
+  f.chrome.tabs.create = async (fields) => { opened.push(fields); return { id: 9 }; };
+  f.chrome.tabs.remove = async (id) => closed.push(id);
+  const page = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (id !== 9) return page(id, message);
+    assert.equal(message.type, "X_SHOT_READ_WORK_POST");
+    assert.equal(message.postId, "12");
+    assert.equal(message.includeParents, true);
+    return { ok: true, posts: [
+      { id: "11", text: "parent", needsLoad: false },
+      { id: "12", text: "full", needsLoad: false, images: [] }
+    ] };
+  };
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (message) => {
+    const result = await send(message);
+    if (message.type === "X_SHOT_RENDER_POSTS") result.blobUrl = "data:image/png;base64,AA==";
+    return result;
+  };
+  const { response, copies } = captureBackground(f, [
+    { id: "12", text: "truncated", translation: "visible translation", needsLoad: true, reply: true },
+    { id: "13", text: "selected" }
+  ]);
+  const result = await response;
+  assert.equal(result.ok, true, result.error);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].active, false);
+  assert.equal(opened[0].url, "https://x.com/i/web/status/12");
+  assert.deepEqual(closed, [9]);
+  assert.deepEqual(session, {});
+  const rendered = f.trace.find(({ type }) => type === "X_SHOT_RENDER_POSTS").snapshot.posts;
+  assert.deepEqual(Array.from(rendered, (post) => post.text), ["parent", "full", "selected"]);
+  assert.equal(rendered[1].translation, "visible translation");
+  assert.equal(copies.length, 1);
+});
+
+test("worker restart removes recorded work tabs still on the expected X post", async () => {
+  const session = { "backgroundWorkTab:9": "12", "backgroundWorkTab:10": "13", elsewhere: true };
+  const f = fixture({}, session);
+  const closed = [];
+  f.chrome.tabs.get = async (id) => ({
+    url: id === 9 ? "https://x.com/owner/status/12" : "https://example.org/"
+  });
+  f.chrome.tabs.remove = async (id) => closed.push(id);
+  await vm.runInContext("staleWorkTabCleanup", f.context);
+  assert.deepEqual(closed, [9]);
+  assert.deepEqual(session, { elsewhere: true });
 });
 
 test("enabled MP4 encoder failure interrupts pending playback and restores the tab", async () => {

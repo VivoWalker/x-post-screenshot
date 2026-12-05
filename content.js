@@ -124,6 +124,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   const POST_HIT_SURFACE = '[data-testid="cellInnerDiv"], [role="link"][data-href], .px-horizontal.py-vertical';
   const state = {
     selecting: false,
+    captureOptions: null,
     pointer: null,
     hoverBox: null,
     selectionObserver: null,
@@ -147,9 +148,15 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "X_SHOT_ENTER") {
-      enterSelection();
+      enterSelection(message);
       sendResponse({ ok: true });
       return;
+    }
+    if (message?.type === "X_SHOT_READ_WORK_POST") {
+      readWorkPosts(message.postId, message.includeParents).then(
+        (posts) => sendResponse({ ok: true, posts }),
+        (error) => sendResponse({ ok: false, error: error.message }));
+      return true;
     }
     const job = state.job;
     if (message?.jobId) {
@@ -184,13 +191,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
   });
 
-  function enterSelection() {
+  function enterSelection(options) {
     if (state.job) return;
     if (state.selecting) {
       exitSelection();
       return;
     }
     state.selecting = true;
+    state.captureOptions = options;
     document.documentElement.classList.add("x-shot-selecting");
     state.hoverBox = makeSelectionBox("x-shot-hover-box");
     state.selectionObserver = new MutationObserver(scheduleSelectionPaint);
@@ -418,6 +426,13 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function startCapture(selection) {
+    const needsVideoRecording = state.captureOptions?.recordMp4 && !selection.multi &&
+      state.selectedArticles.at(-1)?.querySelector(
+        'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"], a[href*="/video/"]');
+    if (state.captureOptions?.backgroundPng && !needsVideoRecording && typeof xShotReadPost === "function") {
+      startBackgroundCapture(selection);
+      return;
+    }
     exitSelection();
     showToast("正在准备帖子内容…", "progress");
     const job = { id: crypto.randomUUID(), controller: new AbortController(), selection };
@@ -437,6 +452,57 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       })
       .catch((error) => showToast(`截图失败：${error?.message || String(error)}`, "error"))
       .finally(() => restorePage(job));
+  }
+
+  function startBackgroundCapture(selection) {
+    exitSelection();
+    try {
+      const snapshot = {
+        theme: xShotReadPostTheme(),
+        posts: state.selectedArticles.map((article) => xShotReadPost(article))
+      };
+      showToast("正在后台生成截图…", "progress");
+      runtime.sendMessage({ type: "X_SHOT_SELECTION", jobId: crypto.randomUUID(), selection, snapshot })
+        .then((result) => {
+          if (!result?.ok) throw new Error(result?.error || "后台没有返回结果");
+        })
+        .catch((error) => showToast(`截图失败：${error?.message || String(error)}`, "error"));
+    } catch (error) {
+      showToast(`截图失败：${error?.message || String(error)}`, "error");
+    } finally {
+      state.selectedArticles = [];
+    }
+  }
+
+  async function readWorkPosts(postId, includeParents) {
+    if (xShotStatusId(location.href) !== postId) return null;
+    const signal = AbortSignal.timeout(30000);
+    const posts = [];
+    let anchor = postId;
+    for (let attempt = 0; attempt < 14; attempt++) {
+      signal.throwIfAborted();
+      const articles = selectablePosts(postColumn());
+      const index = articles.findIndex((article) => getStatusId(article) === anchor);
+      if (index < 0 && !attempt) return null;
+      if (index >= 0) {
+        const items = includeParents ? articles.slice(0, index + (posts.length ? 0 : 1)) : [articles[index]];
+        const resolved = [];
+        for (const article of items) {
+          const post = xShotReadPost(article);
+          resolved.push(post.needsLoad ? await xShotLoadPost(article, signal) : post);
+        }
+        posts.unshift(...resolved);
+        if (!includeParents || (posts.length >= 2 && !posts[0].reply)) return posts;
+        anchor = posts[0].id;
+      }
+      if (window.scrollY === 0) {
+        if (!attempt) return null; // X may still be populating the thread above the focal post.
+        break;
+      }
+      window.scrollTo({ top: Math.max(0, window.scrollY - innerHeight * 0.65), behavior: "instant" });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
   }
 
   function onVisibilityChange() {

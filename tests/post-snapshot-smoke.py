@@ -1,0 +1,222 @@
+"""Run with Python Playwright and Chromium (set CHROMIUM to use an installed browser)."""
+import os
+from pathlib import Path
+import shutil
+import unittest
+
+from playwright.sync_api import sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+URL = 'https://x.com/author/status/42'
+PHOTO = 'https://pbs.twimg.com/media/'
+POSTER = 'https://pbs.twimg.com/ext_tw_video_thumb/2/pu/img/poster.jpg'
+CHROME = Path('C:/Program Files/Google/Chrome/Application/chrome.exe')
+
+
+class PostSnapshotSmoke(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(executable_path=(
+            os.getenv('CHROMIUM') or shutil.which('chromium') or (str(CHROME) if CHROME.is_file() else None)
+        ))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+
+    def setUp(self):
+        self.context = self.browser.new_context()
+        self.page = self.context.new_page()
+        self.page.route('**/*', lambda route: route.abort())
+        self.page.route(URL, lambda route: route.fulfill(body='<meta charset="utf-8">', content_type='text/html'))
+        self.page.goto(URL)
+        self.page.evaluate('window.chrome = {runtime:{onMessage:{addListener(){}}, sendMessage:async () => ({})}}')
+        self.page.add_script_tag(path=ROOT / 'content.js')
+        if (ROOT / 'post-snapshot.js').is_file():
+            self.page.add_script_tag(path=ROOT / 'post-snapshot.js')
+
+    def tearDown(self):
+        self.context.close()
+
+    def snapshot(self):
+        self.assertEqual(self.page.evaluate('typeof xShotReadPost'), 'function')
+        return self.page.locator('#post').evaluate('(post) => xShotReadPost(post)')
+
+    def load(self):
+        self.assertEqual(self.page.evaluate('typeof xShotLoadPost'), 'function')
+        return self.page.locator('#post').evaluate('(post) => xShotLoadPost(post, new AbortController().signal)')
+
+    def test_reads_text_author_translation_and_quote_without_changing_the_page(self):
+        self.page.set_content(f'''<style>body {{background: rgb(21, 32, 43)}}</style><main>
+        <article id="post" data-testid="tweet">
+          <div data-testid="Tweet-User-Avatar"><img src="https://pbs.twimg.com/profile_images/1/avatar.jpg"></div>
+          <div data-testid="User-Name"><a href="/author"><span>Author</span></a><a href="/author">@author</a>
+            <a href="/author/status/42"><time datetime="2026-12-04T03:00:00Z">Dec 4</time></a></div>
+          <div data-testid="replyContext">Replying to @someone</div>
+          <div data-testid="tweetText"><span>First</span><img alt="👋" src="https://abs.twimg.com/emoji/v2/svg/1f44b.svg"><br>Second\n\n第三</div>
+          <div data-testid="tweetTranslation"><span>Translated from English</span><div data-testid="tweetText">翻译<br>第二行</div></div>
+          <a href="/author/status/42/photo/1"><div data-testid="tweetPhoto"><img alt="photo" src="{PHOTO}main?format=jpg&amp;name=small"></div></a>
+          <div role="link" tabindex="0">
+            <div data-testid="User-Name"><a href="/quoted">Quoted</a><a href="/quoted">@quoted</a>
+              <a href="/quoted/status/50"><time>Dec 2</time></a></div>
+            <div data-testid="tweetText">Quote text</div>
+            <a href="/quoted/status/50/photo/1"><img alt="quote photo" src="{PHOTO}quote"></a>
+          </div>
+          <div role="group"><button data-testid="reply" aria-label="5 Replies. Reply"></button>
+            <button data-testid="unlike"><span>1.2K</span></button>
+            <a href="/author/status/42/analytics" aria-label="2,360 views"></a></div>
+        </article></main>''')
+        before = self.page.content()
+        post = self.snapshot()
+        self.assertEqual(self.page.content(), before)
+        self.assertEqual(self.page.evaluate('xShotReadPostTheme()'), 'dark')
+        self.assertEqual([post[k] for k in ('id', 'name', 'handle', 'time', 'reply')],
+                         ['42', 'Author', '@author', 'Dec 4', True])
+        self.assertTrue(post['avatar'].endswith('/avatar.jpg'))
+        self.assertEqual(post['text'], 'First👋\nSecond\n\n第三')
+        self.assertEqual(post['translation'], '翻译\n第二行')
+        self.assertEqual(post['metrics'], [{'label': 'reply', 'value': '5'}, {'label': 'like', 'value': '1.2K'},
+                                           {'label': 'view', 'value': '2,360'}])
+        self.assertEqual(post['images'], [{'src': PHOTO + 'main?format=jpg&name=small', 'alt': 'photo'}])
+        self.assertEqual([post['quote'][k] for k in ('id', 'name', 'text', 'images')],
+                         ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo'}]])
+        self.assertFalse(post['needsLoad'])
+
+    def test_reads_redesigned_post_and_keeps_quote_load_status_local(self):
+        self.page.set_content(f'''<main><div role="link" data-href="/author/status/42" class="px-horizontal py-vertical">
+          <article id="post">
+            <div data-post-avatar="true"><a href="/author"><img src="https://pbs.twimg.com/profile_images/1/avatar.jpg"></a></div>
+            <a href="/author"><span>Modern author</span></a><a href="/author">@author</a>
+            <div dir="auto" class="whitespace-pre-wrap">Modern <a href="/unrelated/status/91">link</a><br>line 2</div>
+            <video poster="{POSTER}"></video>
+            <div data-slot="embedded-tweet-frame" role="link" data-href="/quoted/status/50">
+              <article><a href="/quoted">Quoted</a><a href="/quoted">@quoted</a>
+                <div dir="auto" class="whitespace-pre-wrap">Short…</div>
+                <a id="quote-more" data-testid="tweet-text-show-more-link" href="/quoted/status/50">Show more</a>
+              </article>
+            </div>
+            <button data-engagement-action="retweet"><span>3</span></button>
+          </article></div></main>''')
+        self.page.evaluate('''() => {
+          window.quoteClicked = false;
+          document.querySelector('#quote-more').addEventListener('click', (event) => {
+            event.preventDefault(); window.quoteClicked = true;
+          });
+        }''')
+        post = self.load()
+        self.assertFalse(self.page.evaluate('quoteClicked'))
+        self.assertEqual(self.page.evaluate('xShotReadPostTheme()'), 'light')
+        self.assertEqual([post[k] for k in ('id', 'name', 'handle', 'text')],
+                         ['42', 'Modern author', '@author', 'Modern link\nline 2'])
+        self.assertEqual([item['src'] for item in post['images']], [POSTER])
+        self.assertEqual(post['metrics'], [{'label': 'repost', 'value': '3'}])
+        self.assertFalse(post['needsLoad'])
+        self.assertEqual(post['quote']['id'], '50')
+        self.assertTrue(post['quote']['needsLoad'])
+
+    def test_expands_inline_main_and_quoted_text_even_if_the_post_is_replaced(self):
+        self.page.set_content('''<main><article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Short…</div><button data-testid="tweet-text-show-more-link">Show more</button>
+          <div data-testid="quoteTweet" role="link" data-href="/quoted/status/50">
+            <div data-testid="tweetText">Quote…</div><button data-testid="tweet-text-show-more-link">Show more</button>
+          </div>
+        </article></main>''')
+        self.page.evaluate('''() => {
+          window.requestAnimationFrame = () => { throw Error('animation frames are paused'); };
+          document.querySelector('main').addEventListener('click', event => {
+            if (!event.target.matches('button')) return;
+            const isQuote = Boolean(event.target.closest('[data-testid="quoteTweet"]'));
+            event.target.previousElementSibling.textContent = isQuote ? 'Full quote' : 'Full post';
+            event.target.remove();
+            const post = document.querySelector('#post');
+            post.replaceWith(post.cloneNode(true));
+          });
+        }''')
+        before = self.snapshot()
+        self.assertTrue(before['needsLoad'])
+        self.assertTrue(before['quote']['needsLoad'])
+        post = self.load()
+        self.assertEqual([post['text'], post['quote']['text']], ['Full post', 'Full quote'])
+        self.assertFalse(post['needsLoad'])
+        self.assertFalse(post['quote']['needsLoad'])
+
+    def prepare_carousel(self, missing_last):
+        self.page.set_content('''<style>
+          .gallery {display: flex; width: 120px; overflow-x: auto; scroll-snap-type: x mandatory}
+          .gallery a {flex: 0 0 120px; height: 40px; display: block; scroll-snap-align: start}
+        </style><main><article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Media</div><div class="gallery">
+            <a href="/author/status/42/photo/1"><div data-testid="tweetPhoto"></div></a>
+            <a href="/author/status/42/video/2"><div data-testid="videoPlayer"></div></a>
+            <a href="/author/status/42/photo/3"><div data-testid="tweetPhoto"></div></a>
+          </div></article></main>''')
+        self.page.evaluate('''({photo, poster, missingLast}) => {
+          window.requestAnimationFrame = () => { throw Error('animation frames are paused'); };
+          const gallery = document.querySelector('.gallery');
+          const update = () => {
+            const selected = Math.round(gallery.scrollLeft / 120);
+            Array.from(gallery.children).forEach((link, index) => {
+              const slot = link.firstElementChild;
+              slot.replaceChildren();
+              if (index !== selected || (index === 2 && missingLast)) return;
+              if (index === 1) {
+                const video = document.createElement('video');
+                video.poster = poster;
+                slot.append(video);
+              } else {
+                const image = document.createElement('img');
+                image.loading = 'lazy';
+                image.src = photo + 'slide-' + (index + 1);
+                slot.append(image);
+              }
+            });
+          };
+          gallery.addEventListener('scroll', update);
+          gallery.scrollLeft = 120;
+          update();
+        }''', {'photo': PHOTO, 'poster': POSTER, 'missingLast': missing_last})
+
+    def test_collects_each_lazy_slide_in_document_order_from_the_middle(self):
+        self.prepare_carousel(missing_last=False)
+        before = self.snapshot()
+        self.assertEqual([item['src'] for item in before['images']], [POSTER])
+        self.assertTrue(before['needsLoad'])
+        self.assertEqual(self.page.locator('.gallery').evaluate('(element) => element.scrollLeft'), 120)
+        post = self.load()
+        self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER, PHOTO + 'slide-3'])
+        self.assertFalse(post['needsLoad'])
+
+    def test_retains_known_slides_when_one_never_loads(self):
+        self.prepare_carousel(missing_last=True)
+        post = self.load()
+        self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
+        self.assertTrue(post['needsLoad'])
+
+    def test_flags_an_unmounted_final_slide_without_a_placeholder(self):
+        self.prepare_carousel(missing_last=True)
+        self.page.locator('.gallery a:last-child').evaluate('''link => {
+          link.removeAttribute('href');
+          link.firstElementChild.removeAttribute('data-testid');
+        }''')
+        post = self.load()
+        self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
+        self.assertTrue(post['needsLoad'])
+
+    def test_preaborted_signal_keeps_work_tab_unmodified(self):
+        self.prepare_carousel(missing_last=False)
+        self.snapshot()
+        error = self.page.locator('#post').evaluate('''async (post) => {
+          const controller = new AbortController();
+          controller.abort();
+          try { await xShotLoadPost(post, controller.signal); } catch (error) { return error.name; }
+          return null;
+        }''')
+        self.assertEqual(error, 'AbortError')
+        self.assertEqual(self.page.locator('.gallery').evaluate('(element) => element.scrollLeft'), 120)
+
+
+if __name__ == '__main__':
+    unittest.main()

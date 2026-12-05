@@ -22,10 +22,15 @@ fs.mkdirSync(destination, { recursive: true });
 for (const file of files) {
   fs.copyFileSync(path.join(root, file), path.join(destination, file));
 }
+const chromeManifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
 const firefoxManifest = {
-  ...JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8")),
+  ...chromeManifest,
   description: "用快捷键截取 X/Twitter 帖子，并将完整 PNG 复制到剪贴板。",
   permissions: ["activeTab", "clipboardWrite", "scripting"],
+  host_permissions: chromeManifest.content_scripts.flatMap(({ matches }) => matches),
+  content_scripts: chromeManifest.content_scripts.map((script) => ({
+    ...script, js: script.js.filter((file) => file !== "post-snapshot.js")
+  })),
   background: { scripts: ["capture-controller.js", "png-stitch.js", "firefox-background.js"] },
   browser_specific_settings: {
     gecko: {

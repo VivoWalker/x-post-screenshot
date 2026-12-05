@@ -19,22 +19,25 @@ function bounded(promise, ms, signal) {
   });
 }
 
-function installCaptureController(run, cleanup) {
+function installCaptureController(run, cleanup, selectionOptions) {
+  const cancelViewportCapture = () => {
+    if (!activeCapture?.independent) cancelCapture();
+  };
   extensionApi.tabs.onActivated.addListener(({ tabId, windowId }) => {
-    if (activeCapture?.windowId === windowId && activeCapture.tabId !== tabId) cancelCapture();
+    if (activeCapture?.windowId === windowId && activeCapture.tabId !== tabId) cancelViewportCapture();
   });
-  extensionApi.tabs.onRemoved.addListener((id) => { if (activeCapture?.tabId === id) cancelCapture(); });
-  extensionApi.tabs.onDetached.addListener((id) => { if (activeCapture?.tabId === id) cancelCapture(); });
+  extensionApi.tabs.onRemoved.addListener((id) => { if (activeCapture?.tabId === id) cancelViewportCapture(); });
+  extensionApi.tabs.onDetached.addListener((id) => { if (activeCapture?.tabId === id) cancelViewportCapture(); });
   extensionApi.tabs.onUpdated.addListener((id, change) => {
-    if (activeCapture?.tabId === id && (change.url || change.status === "loading" || change.discarded)) cancelCapture();
+    if (activeCapture?.tabId === id && (change.url || change.status === "loading" || change.discarded)) cancelViewportCapture();
   });
-  extensionApi.windows.onRemoved.addListener((id) => { if (activeCapture?.windowId === id) cancelCapture(); });
+  extensionApi.windows.onRemoved.addListener((id) => { if (activeCapture?.windowId === id) cancelViewportCapture(); });
   extensionApi.windows.onFocusChanged.addListener((id) => {
-    if (activeCapture && activeCapture.windowId !== id) cancelCapture();
+    if (activeCapture && activeCapture.windowId !== id) cancelViewportCapture();
   });
 
   function activate(tab) {
-    enterSelectionMode(tab).catch((error) => {
+    enterSelectionMode(tab, selectionOptions).catch((error) => {
       if (tab?.id != null) notify(tab.id, "error", readableError(error));
     });
   }
@@ -66,7 +69,8 @@ async function captureSelection(tab, message, run, cleanup) {
   if (activeCapture) throw new Error("已有截取任务正在进行");
   const controller = new AbortController();
   const job = {
-    id: message.jobId, tabId: tab.id, windowId: tab.windowId, controller,
+    id: message.jobId, tabId: tab.id, windowId: tab.windowId, url: tab.url, controller,
+    independent: Boolean(message.snapshot),
     step(fn, ms = 15000) {
       controller.signal.throwIfAborted();
       return bounded(fn(), ms, controller.signal);
@@ -78,15 +82,18 @@ async function captureSelection(tab, message, run, cleanup) {
   };
   activeCapture = job;
   try {
-    const origin = await job.step(() => extensionApi.windows.get(tab.windowId));
-    if (!origin.focused || origin.state === "minimized") throw new Error("请在当前窗口重新选择帖子");
-    await ensureSelectedTab(job);
-    await run(job, message.selection);
+    if (!job.independent) {
+      const origin = await job.step(() => extensionApi.windows.get(tab.windowId));
+      if (!origin.focused || origin.state === "minimized") throw new Error("请在当前窗口重新选择帖子");
+      await ensureSelectedTab(job);
+    }
+    await run(job, message.selection, message.snapshot);
   } finally {
     controller.abort(new Error("截图任务已结束"));
     try {
       await Promise.allSettled([
-        bounded(extensionApi.tabs.sendMessage(tab.id, { type: "X_SHOT_RESTORE", jobId: job.id }), 3000),
+        job.independent ? undefined :
+          bounded(extensionApi.tabs.sendMessage(tab.id, { type: "X_SHOT_RESTORE", jobId: job.id }), 3000),
         cleanup?.(job)
       ]);
     } finally { activeCapture = null; }
@@ -150,25 +157,27 @@ async function captureFrames(job, capture, addFrame) {
   }
 }
 
-async function enterSelectionMode(tab) {
+async function enterSelectionMode(tab, selectionOptions) {
   const [activeTab] = tab?.id
     ? [tab]
     : await extensionApi.tabs.query({ active: true, currentWindow: true });
 
   if (!activeTab?.id || !isSupportedUrl(activeTab.url)) return;
+  const message = { type: "X_SHOT_ENTER", ...(await selectionOptions?.()) };
 
   try {
-    await extensionApi.tabs.sendMessage(activeTab.id, { type: "X_SHOT_ENTER" });
+    await extensionApi.tabs.sendMessage(activeTab.id, message);
   } catch {
+    const scripts = extensionApi.runtime.getManifest().content_scripts[0];
     await extensionApi.scripting.executeScript({
       target: { tabId: activeTab.id },
-      files: ["content.js"]
+      files: scripts.js
     });
     await extensionApi.scripting.insertCSS({
       target: { tabId: activeTab.id },
-      files: ["content.css"]
+      files: scripts.css
     });
-    await extensionApi.tabs.sendMessage(activeTab.id, { type: "X_SHOT_ENTER" });
+    await extensionApi.tabs.sendMessage(activeTab.id, message);
   }
 }
 

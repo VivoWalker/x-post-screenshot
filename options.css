@@ -131,11 +131,11 @@ button:focus-visible {
   line-height: 1.6;
 }
 
-#mp4-settings {
+.capture-setting {
   margin-top: 24px;
 }
 
-#mp4-enabled {
+.capture-setting input {
   flex: 0 0 auto;
   width: 22px;
   height: 22px;
@@ -143,12 +143,12 @@ button:focus-visible {
   accent-color: #1d9bf0;
 }
 
-#mp4-status {
+.capture-setting .status {
   min-height: 0;
   margin: 0 2px;
 }
 
-#mp4-status:not(:empty) {
+.capture-setting .status:not(:empty) {
   margin-top: 12px;
 }
 

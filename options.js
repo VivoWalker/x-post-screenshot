@@ -34,35 +34,36 @@ openButton.addEventListener("click", async () => {
   }
 });
 
-async function setupMp4Setting() {
+async function setupCaptureSetting(prefix, key, enabledByDefault) {
   if (!chrome.runtime.getManifest().permissions?.includes("tabCapture")) return;
-  document.getElementById("mp4-settings").hidden = false;
-  const checkbox = document.getElementById("mp4-enabled");
-  const status = document.getElementById("mp4-status");
+  document.getElementById(`${prefix}-settings`).hidden = false;
+  const checkbox = document.getElementById(`${prefix}-enabled`);
+  const status = document.getElementById(`${prefix}-status`);
   const storage = chrome.storage.local;
+  const isEnabled = (value) => enabledByDefault ? value !== false : value === true;
   let saved;
   try {
-    saved = (await storage.get("mp4Enabled")).mp4Enabled === true;
+    saved = isEnabled((await storage.get(key))[key]);
   } catch {
-    status.textContent = "读取录制设置失败，请刷新页面后重试。";
+    status.textContent = "读取设置失败，请刷新页面后重试。";
     return;
   }
 
   checkbox.checked = saved;
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || !changes.mp4Enabled) return;
-    saved = changes.mp4Enabled.newValue === true;
+    if (area !== "local" || !changes[key]) return;
+    saved = isEnabled(changes[key].newValue);
     checkbox.checked = saved;
   });
   checkbox.addEventListener("change", async () => {
     checkbox.disabled = true;
     status.textContent = "";
     try {
-      await storage.set({ mp4Enabled: checkbox.checked });
+      await storage.set({ [key]: checkbox.checked });
       saved = checkbox.checked;
     } catch {
       checkbox.checked = saved;
-      status.textContent = "保存录制设置失败，请重试。";
+      status.textContent = "保存设置失败，请重试。";
     } finally {
       checkbox.disabled = false;
     }
@@ -72,4 +73,5 @@ async function setupMp4Setting() {
 
 window.addEventListener("focus", refreshShortcut);
 refreshShortcut();
-setupMp4Setting();
+setupCaptureSetting("background-png", "backgroundPng", true);
+setupCaptureSetting("mp4", "mp4Enabled", false);

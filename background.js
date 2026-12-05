@@ -1,5 +1,8 @@
 importScripts("capture-controller.js");
 
+const WORK_TAB_PREFIX = "backgroundWorkTab:";
+const staleWorkTabCleanup = removeInterruptedWorkTabs().catch(() => {});
+
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.url !== chrome.runtime.getURL("offscreen.html") || !activeCapture ||
       message?.jobId !== activeCapture.id) return;
@@ -7,14 +10,23 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   if (message.type === "X_SHOT_RECORD_LIMIT") activeCapture.reachedLimit?.();
 });
 
-installCaptureController(async (job, selection) => {
+installCaptureController(async (job, selection, snapshot) => {
   const { tabId } = job;
+  const offscreen = (type, fields = {}, ms) => job.step(() =>
+    chrome.runtime.sendMessage({ target: "offscreen", type, jobId: job.id, ...fields }), ms).then(requireSuccess);
+  if (snapshot) {
+    const complete = await completePostSnapshot(job, selection, snapshot);
+    await ensureOffscreenDocument(job, ["BLOBS"]);
+    const result = await offscreen("X_SHOT_RENDER_POSTS", { snapshot: complete }, 60000);
+    const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
+    await job.step(() => navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]));
+    await notifyPngReady(tabId, result);
+    return;
+  }
   const settings = await job.step(() => chrome.storage.local.get("mp4Enabled"));
   const stillOnly = settings.mp4Enabled !== true;
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
   await ensureOffscreenDocument(job);
-  const offscreen = (type, fields = {}, ms) => job.step(() =>
-    chrome.runtime.sendMessage({ target: "offscreen", type, jobId: job.id, ...fields }), ms).then(requireSuccess);
   const capture = prepared.capture;
   await offscreen("X_SHOT_BEGIN", { capture });
   await captureFrames(job, capture, (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame }));
@@ -57,14 +69,112 @@ installCaptureController(async (job, selection) => {
   await ensureSelectedTab(job);
   await job.page("X_SHOT_COPY", { dataUrl: result.dataUrl });
 
-  await notify(
-    tabId,
-    "success",
-    result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板"
-  );
+  await notifyPngReady(tabId, result);
 }, async () => {
   if (await bounded(hasOffscreenDocument(), 3000)) await bounded(chrome.offscreen.closeDocument(), 3000);
-});
+}, chromeSelectionOptions);
+
+async function chromeSelectionOptions() {
+  const settings = await chrome.storage.local.get(["backgroundPng", "mp4Enabled"]);
+  return {
+    backgroundPng: settings.backgroundPng !== false &&
+      typeof globalThis.navigator?.clipboard?.write === "function" && typeof ClipboardItem === "function",
+    recordMp4: settings.mp4Enabled === true
+  };
+}
+
+function notifyPngReady(tabId, result) {
+  return notify(tabId, "success",
+    result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板");
+}
+
+function mergePostSnapshot(original, loaded) {
+  const images = new Map();
+  for (const image of [...(loaded.images || []), ...(original.images || [])]) {
+    const url = new URL(image.src);
+    if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
+    if (!images.has(url.href)) images.set(url.href, image);
+  }
+  return {
+    ...original,
+    ...loaded,
+    images: [...images.values()],
+    avatar: loaded.avatar || original.avatar,
+    text: loaded.text || original.text,
+    metrics: loaded.metrics?.length ? loaded.metrics : original.metrics,
+    translation: original.translation || loaded.translation,
+    quote: original.quote && loaded.quote && original.quote.id === loaded.quote.id
+      ? mergePostSnapshot(original.quote, loaded.quote) : loaded.quote || original.quote
+  };
+}
+
+async function completePostSnapshot(job, selection, snapshot) {
+  const posts = [...snapshot.posts];
+  if (!posts.length) throw new Error("没有读到所选帖子，请重新选择");
+  if (!selection.multi && posts[0].reply) {
+    const ancestors = await readPostInWorkTab(job, posts[0].id, true);
+    if (ancestors.length < 2) throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
+    posts.splice(0, 1, ...ancestors.slice(0, -1), mergePostSnapshot(posts[0], ancestors.at(-1)));
+  }
+
+  async function complete(original) {
+    let post = original;
+    if (post.needsLoad) {
+      const [loaded] = await readPostInWorkTab(job, post.id);
+      if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
+      post = mergePostSnapshot(original, loaded);
+    }
+    return post.quote ? { ...post, quote: await complete(post.quote) } : post;
+  }
+
+  const completed = [];
+  for (const post of posts) completed.push(await complete(post));
+  return { ...snapshot, posts: completed };
+}
+
+async function readPostInWorkTab(job, postId, includeParents = false) {
+  if (!/^\d+$/.test(postId || "")) throw new Error("找不到未加载帖子的链接，请打开帖子详情后重试");
+  await job.step(() => staleWorkTabCleanup);
+  await notify(job.tabId, "progress", "正在后台加载帖子内容…");
+  const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
+  const opening = chrome.tabs.create({ url: `${origin}/i/web/status/${postId}`, active: false, windowId: job.windowId });
+  try {
+    const { id } = await job.step(() => opening);
+    await job.step(() => chrome.storage.session.set({ [WORK_TAB_PREFIX + id]: postId }));
+    // The initial message may race document_idle, or X may still be loading the post.
+    const deadline = performance.now() + 16000;
+    do {
+      const result = await job.step(() => chrome.tabs.sendMessage(id, {
+        type: "X_SHOT_READ_WORK_POST", postId, includeParents
+      }).catch(() => null), 45000);
+      if (result) {
+        requireSuccess(result);
+        if (result.posts?.length && result.posts.at(-1).id === postId) return result.posts;
+      }
+      await job.step(() => delay(350));
+    } while (performance.now() < deadline);
+    throw new Error("X 未能在后台加载所选帖子，请打开帖子详情后重试");
+  } finally {
+    await bounded(opening.then(async ({ id }) => {
+      try { await chrome.tabs.remove(id); }
+      finally { await chrome.storage.session.remove(WORK_TAB_PREFIX + id); }
+    }), 3000).catch(() => {});
+  }
+}
+
+async function removeInterruptedWorkTabs() {
+  const records = await chrome.storage.session.get();
+  const workTabs = Object.entries(records).filter(([key]) => key.startsWith(WORK_TAB_PREFIX));
+  await Promise.all(workTabs.map(async ([key, postId]) => {
+    const id = Number(key.slice(WORK_TAB_PREFIX.length));
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    const url = tab?.pendingUrl || tab?.url;
+    if (isSupportedUrl(url) && new URL(url).pathname.match(/\/status\/(\d+)\/?$/)?.[1] === postId) {
+      await chrome.tabs.remove(id).catch(() => {});
+    }
+    await chrome.storage.session.remove(key);
+  }));
+}
 
 function waitForDownload(id) {
   return new Promise((resolve, reject) => {
@@ -104,14 +214,14 @@ async function hasOffscreenDocument() {
   return windows.some((client) => client.url === url);
 }
 
-async function ensureOffscreenDocument(job) {
+async function ensureOffscreenDocument(job, reasons = ["BLOBS", "USER_MEDIA"]) {
   // A previous worker may have stopped while it owned this document.
   if (await job.step(() => hasOffscreenDocument())) {
     await job.step(() => chrome.offscreen.closeDocument());
   }
   await job.step(() => chrome.offscreen.createDocument({
     url: "offscreen.html",
-    reasons: ["BLOBS", "USER_MEDIA"],
-    justification: "拼接帖子截图，并在用户选择视频时录制带音轨的 MP4"
+    reasons,
+    justification: job.independent ? "在后台生成帖子 PNG" : "拼接帖子截图，并在用户选择视频时录制带音轨的 MP4"
   }));
 }

@@ -29,7 +29,18 @@
       <button id="open-shortcuts" type="button">更改快捷键</button>
       <p id="shortcut-hint" class="hint"></p>
 
-      <section id="mp4-settings" aria-labelledby="mp4-title" hidden>
+      <section id="background-png-settings" class="capture-setting" aria-labelledby="background-png-title" hidden>
+        <div class="setting-panel">
+          <div>
+            <h2 id="background-png-title"><label for="background-png-enabled">后台生成 PNG</label></h2>
+            <p id="background-png-hint">点选后可继续浏览。Chrome 157 及以上支持后台复制。关闭时使用 X 原样截图。</p>
+          </div>
+          <input id="background-png-enabled" type="checkbox" aria-describedby="background-png-hint" disabled>
+        </div>
+        <p id="background-png-status" class="status" aria-live="polite"></p>
+      </section>
+
+      <section id="mp4-settings" class="capture-setting" aria-labelledby="mp4-title" hidden>
         <div class="setting-panel">
           <div>
             <h2 id="mp4-title"><label for="mp4-enabled">录制视频帖为 MP4</label></h2>

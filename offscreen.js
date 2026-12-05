@@ -15,7 +15,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 async function handleMessage(message) {
-  if (message.type === "X_SHOT_BEGIN") {
+  if (message.type === "X_SHOT_BEGIN" || message.type === "X_SHOT_RENDER_POSTS") {
     if (jobId || !message.jobId) throw new Error("截图任务冲突");
     jobId = message.jobId;
     jobController = new AbortController();
@@ -27,7 +27,12 @@ async function handleMessage(message) {
       dispose();
       window.close();
     }, 5000);
-    return pngStitcher.begin(message.capture);
+    if (message.type === "X_SHOT_BEGIN") return pngStitcher.begin(message.capture);
+    const signal = jobController.signal;
+    const { blob, ...result } = await xShotRenderPostSnapshot(message.snapshot, signal);
+    signal.throwIfAborted();
+    // Keep the PNG in this document until the worker reads it for the clipboard.
+    return { ...result, blobUrl: URL.createObjectURL(blob) };
   }
   if (!jobId || jobId !== message.jobId) throw new Error("截图任务已结束");
   if (message.type === "X_SHOT_FRAME") return pngStitcher.addFrame(message.dataUrl, message.frame);
