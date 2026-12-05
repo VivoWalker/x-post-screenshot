@@ -752,6 +752,85 @@ class BrowserSmoke(unittest.TestCase):
                 }""", scale)
                 self.assertEqual(result, [True, 40*scale, 120*scale, 0])
 
+    def test_sticky_timeline_notice_is_excluded_from_stitched_png(self):
+        self.page.set_viewport_size({"width": 800, "height": 420})
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.page.add_style_tag(content="""
+          main { width: 300px }
+          .sticky { position: sticky; top: 73px; z-index: 10 }
+          .h-0 { height: 0 }
+          .bg-btn-brand { background: rgb(29, 155, 240); width: 180px; height: 40px; border: 0 }
+          .rounded-full { border-radius: 100px }
+          #reply { position: relative; height: 960px; background: #111 }
+          #valid-status { position: absolute; top: auto; bottom: 44px }
+          #valid-status button { background: rgb(17, 211, 52) }
+        """)
+        self.script("png-stitch.js")
+        self.page.evaluate("""() => {
+          window.mountTimelineNotice = label => {
+            document.getElementById("timeline-notice")?.remove();
+            const status = document.createElement("div");
+            status.id = "timeline-notice";
+            status.className = "sticky h-0";
+            status.setAttribute("role", "status");
+            status.innerHTML = '<div><button class="bg-btn-brand rounded-full"></button></div>';
+            status.querySelector("button").textContent = label;
+            status.querySelector("button").setAttribute("aria-label", label);
+            document.querySelector("main").prepend(status);
+          };
+          document.getElementById("reply").insertAdjacentHTML("beforeend",
+            '<div role="status" id="valid-status" class="sticky h-0"><div>' +
+            '<button class="bg-btn-brand rounded-full">Post action</button></div></div>');
+          mountTimelineNotice("已发布");
+          window.longPostStitcher = new XShotPngStitcher();
+        }""")
+        notice = self.page.locator("#timeline-notice button")
+        self.assertTrue(notice.is_visible())
+        self.select()
+        prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection})")
+        self.assertTrue(prepared["ok"], prepared)
+        capture = prepared["capture"]
+        self.page.evaluate("capture => longPostStitcher.begin(capture)", capture)
+        next_row = capture["top"]
+        bottom = next_row + capture["height"]
+        segments = 0
+        while next_row < bottom:
+            position = self.page.evaluate("y => request('X_SHOT_SCROLL',{y})", max(0, next_row - 63))
+            self.assertTrue(position["ok"], position)
+            # Replicate a notice mounted after the page reports that it has settled.
+            if segments:
+                self.page.evaluate("mountTimelineNotice('')")
+            screenshot = base64.b64encode(self.page.screenshot()).decode()
+            end = min(bottom, position["scrollY"] + position["viewportHeight"])
+            self.assertGreater(end, next_row)
+            self.assertTrue(self.page.evaluate("(position) => request('X_SHOT_VERIFY',{position})", position)["ok"])
+            self.page.evaluate("""({png, frame}) =>
+                longPostStitcher.addFrame("data:image/png;base64," + png, frame)""",
+                {"png": screenshot, "frame": {**position, "contentTop": next_row, "contentBottom": end}})
+            next_row = end
+            segments += 1
+
+        result = self.page.evaluate("""async () => {
+          const png = longPostStitcher.finish();
+          const bitmap = await createImageBitmap(await (await fetch(png.dataUrl)).blob());
+          const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+          ctx.drawImage(bitmap, 0, 0);
+          const {data} = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+          let blue = 0, green = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            if (data[i] === 29 && data[i+1] === 155 && data[i+2] === 240) blue++;
+            if (data[i] === 17 && data[i+1] === 211 && data[i+2] === 52) green++;
+          }
+          return {blue, green, height: png.height};
+        }""")
+        self.assertGreaterEqual(segments, 3)
+        self.assertEqual(result["height"], capture["height"])
+        self.assertGreater(result["green"], 100)
+        self.assertEqual(result["blue"], 0)
+        self.assertTrue(self.page.evaluate("request('X_SHOT_RESTORE')")["ok"])
+        self.assertTrue(notice.is_visible())
+        self.page.evaluate("complete({ok:true})")
+
     def test_generated_media_ownership_and_footer_boundaries(self):
         self.script("content.js")
         cases = [(count, quote, quote_top) for count in (0, 1, 2, 4)

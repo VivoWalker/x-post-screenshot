@@ -144,7 +144,11 @@ html.x-shot-capturing {
   scroll-behavior: auto !important;
 }
 
-html.x-shot-capturing .x-shot-new-posts-overlay {
+/* X can mount another sticky timeline notice while a segment is being captured. */
+html.x-shot-capturing :is(
+  .x-shot-new-posts-overlay,
+  main [role="status"].sticky.h-0:has(button.bg-btn-brand.rounded-full):not(article *, :has(article))
+) {
   visibility: hidden !important;
   opacity: 0 !important;
   pointer-events: none !important;
