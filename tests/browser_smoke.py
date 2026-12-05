@@ -645,6 +645,62 @@ class BrowserSmoke(unittest.TestCase):
                     "action": False, "preHidden": True, "formerClasses": [""] * overlay_count})
                 self.assertEqual(self.page.evaluate("scrollY"), 0)
 
+    def test_late_new_posts_pill_hides_the_whole_overlay_without_hiding_post_actions(self):
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.page.evaluate("""() => {
+          const column = document.querySelector("main");
+          window.mountNewPostsPill = (label, avatarsOnly) => {
+            document.getElementById("new-posts-pill")?.remove();
+            const wrap = document.createElement("div");
+            wrap.id = "new-posts-pill";
+            wrap.style.cssText = "position:sticky;top:0;width:180px;height:30px;z-index:5;background:rgb(29,155,240);pointer-events:none";
+            const status = wrap.appendChild(document.createElement("div"));
+            if (!avatarsOnly) status.setAttribute("role", "status");
+            const link = status.appendChild(document.createElement("a"));
+            link.href = "/home";
+            if (label) link.setAttribute("aria-label", label);
+            const pill = link.appendChild(document.createElement("span"));
+            pill.dataset.testid = "pillLabel";
+            pill.textContent = avatarsOnly ? "" : label;
+            column.prepend(wrap);
+          };
+          const action = document.getElementById("reply").appendChild(document.createElement("button"));
+          action.id = "post-action";
+          action.textContent = "查看新帖子";
+          mountNewPostsPill("New posts are available. See new posts.", false);
+        }""")
+        def pill_pixel():
+            point = self.page.locator("#new-posts-pill").evaluate("""el => {
+              const bounds = el.getBoundingClientRect();
+              return [Math.floor(bounds.left)+5, Math.floor(bounds.top)+5];
+            }""")
+            png = base64.b64encode(self.page.screenshot()).decode()
+            return self.page.evaluate("""async ({png, point}) => {
+              const image = new Image();
+              image.src = "data:image/png;base64," + png;
+              await image.decode();
+              const canvas = new OffscreenCanvas(image.naturalWidth, image.naturalHeight);
+              const context = canvas.getContext("2d");
+              context.drawImage(image, 0, 0);
+              return [...context.getImageData(...point, 1, 1).data.slice(0, 3)];
+            }""", {"png": png, "point": point})
+
+        self.assertEqual(pill_pixel(), [29, 155, 240])
+        self.select()
+        self.assertTrue(self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection})")["ok"])
+        self.assertEqual(self.page.locator("#new-posts-pill").evaluate("(el) => getComputedStyle(el).visibility"), "hidden")
+        position = self.page.evaluate("request('X_SHOT_SCROLL',{y:150})")
+        self.assertTrue(position["ok"])
+        self.page.evaluate("mountNewPostsPill('', true)")
+        self.page.wait_for_function("getComputedStyle(document.querySelector('#new-posts-pill')).visibility === 'hidden'", timeout=1500)
+        self.assertEqual(self.page.locator("#new-posts-pill").evaluate("(el) => el.getBoundingClientRect().height"), 30)
+        self.assertTrue(self.page.evaluate("(position) => request('X_SHOT_VERIFY', {position})", position)["ok"])
+        self.assertNotEqual(pill_pixel(), [29, 155, 240])
+        self.assertEqual(self.page.locator("#post-action").evaluate("(el) => getComputedStyle(el).display"), "inline-block")
+        self.assertTrue(self.page.evaluate("request('X_SHOT_RESTORE')")["ok"])
+        self.assertEqual(self.page.locator("#new-posts-pill").evaluate("(el) => getComputedStyle(el).visibility"), "visible")
+        self.page.evaluate("complete({ok:true})")
+
     def test_fractional_png_pixel_rows(self):
         self.script("png-stitch.js")
         for scale in [1, 1.25, 1.5, 2]:

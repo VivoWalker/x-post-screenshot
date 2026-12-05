@@ -285,6 +285,45 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreater(result["spans"][1]["size"], 50)
         self.assertEqual(self.requests, [PHOTO])
 
+    def test_dom_snapshot_keeps_zero_width_and_visible_borders(self):
+        self.page.set_content("""<style>
+          body { margin: 0; background: #000 }
+          article, article div, article div::before {
+            display: block; box-sizing: border-box; border: 0 solid rgb(177, 179, 183);
+          }
+          article { width: 220px; background: #000; color: rgb(177, 179, 183) }
+          .body { min-height: 45px; border-bottom: 1px solid rgb(107, 122, 135) }
+          .body::before { content: ""; height: 8px; background: #000 }
+        </style><article id="card"><div class="body" data-testid="tweetText">Post</div></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.evaluate("xShotReadPost(document.querySelector('#card'))")
+        result = self.render([post], theme="dark", scan_colors=[(177, 179, 183), (107, 122, 135)])
+        self.assertEqual(tuple(result["paper"][:3]), (0, 0, 0))
+        ghost, separator = result["spans"]
+        self.assertLess(ghost["rowWidth"], 400)
+        self.assertEqual(separator["size"], 2)
+
+    def test_dom_snapshot_keeps_inherited_dark_theme_text_readable(self):
+        self.page.set_content("""<style>
+          body { margin: 0; background: #000 }
+          article { display: flex; flex-direction: column; width: 220px; background: #000; color: rgb(231, 233, 234) }
+          button, .body {
+            display: block; width: 100%; border: 0; padding: 0; background: #000;
+            font: 34px/1.2 monospace; text-align: center;
+          }
+          button { color: inherit }
+          .body { -webkit-text-fill-color: rgb(22, 24, 28) }
+          .body span { color: rgb(237, 187, 88); -webkit-text-fill-color: currentColor }
+        </style><article id="card">
+          <button>█████</button>
+          <div class="body" data-testid="tweetText"><span>█████</span></div>
+        </article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.evaluate("xShotReadPost(document.querySelector('#card'))")
+        result = self.render([post], theme="dark", scan_colors=[(231, 233, 234), (237, 187, 88)])
+        self.assertGreater(result["spans"][0]["size"], 10)
+        self.assertGreater(result["spans"][1]["size"], 10)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

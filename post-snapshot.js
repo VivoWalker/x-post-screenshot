@@ -117,6 +117,10 @@
   const SKIP_EXPLICIT = new Set([
     "width", "height", "outline-style", "outline-width", "outline-color", "outline-offset"
   ]);
+  const BORDER_EDGES = ["top", "right", "bottom", "left"];
+  const BORDER_EDGE_PROPS = new Set(BORDER_EDGES.flatMap((edge) =>
+    ["width", "style", "color"].map((part) => `border-${edge}-${part}`)));
+  const TEXT_PAINT_PROPS = new Set(["color", "-webkit-text-fill-color"]);
 
   let cachedVisualProps = null;
 
@@ -563,6 +567,18 @@
     return false;
   }
 
+  function appendBorderCss(decls, values, defaults) {
+    for (const edge of BORDER_EDGES) {
+      const prop = `border-${edge}`;
+      const width = values[`${prop}-width`];
+      const style = values[`${prop}-style`];
+      const color = values[`${prop}-color`];
+      // A zero-width solid border would become medium-width if only its style were copied.
+      if (width === "0px" && defaults[`${prop}-width`] === width) continue;
+      if (width && style && color) decls.push(`${prop}:${width} ${style} ${color}`);
+    }
+  }
+
   function buildElementCss({
     el, computed, parentValues, parentMeta, defaultReader, isRoot, isSvg, wrapperBorderBottom,
     usedFamilies, referencedIds
@@ -580,13 +596,13 @@
     const outlineStyle = isRoot ? "none" : computed.getPropertyValue("outline-style");
     const textDecLine = values["text-decoration-line"];
     const bgImage = values["background-image"];
-    const color = values["color"];
     const strokeWidth = values["-webkit-text-stroke-width"];
     const colRuleStyle = values["column-rule-style"];
     const textEmpStyle = values["text-emphasis-style"];
 
     for (const prop of defaultReader.visualProps) {
       if (!isSvg && SVG_ONLY_PROPS.has(prop)) continue;
+      if (BORDER_EDGE_PROPS.has(prop)) continue;
 
       if (isRoot) {
         if (prop === "margin-top" || prop === "margin-right" || prop === "margin-bottom" || prop === "margin-left") continue;
@@ -594,7 +610,6 @@
           if (prop === "position" || prop === "top" || prop === "right" || prop === "bottom" || prop === "left" || prop === "transform") continue;
         }
         if (prop === "min-height") continue;
-        if (wrapperBorderBottom && (prop === "border-bottom-width" || prop === "border-bottom-style" || prop === "border-bottom-color")) continue;
       }
 
       if (prop === "transform-origin" && transform === "none") continue;
@@ -603,14 +618,9 @@
       if (prop === "top" || prop === "right" || prop === "bottom" || prop === "left") {
         if (pos === "static") continue;
       }
-      if (prop.startsWith("border-") && prop.endsWith("-color")) {
-        const side = prop.slice(7, -6);
-        if (values[`border-${side}-style`] === "none" || values[`border-${side}-width`] === "0px") continue;
-      }
       if ((prop === "text-decoration-color" || prop === "text-decoration-style" ||
           prop === "text-decoration-thickness" || prop === "text-underline-offset") &&
           textDecLine === "none") continue;
-      if (prop === "-webkit-text-fill-color" && values[prop] === color) continue;
       if (prop === "-webkit-text-stroke-color" && strokeWidth === "0px") continue;
       if (prop === "column-rule-color" && colRuleStyle === "none") continue;
       if (prop === "text-emphasis-color" && textEmpStyle === "none") continue;
@@ -628,13 +638,15 @@
       } else {
         baseline = parentValues[prop];
       }
-      if (val === baseline) continue;
+      // The SVG's UA colors and inherited text fill can differ from the source page.
+      if (val === baseline && !TEXT_PAINT_PROPS.has(prop)) continue;
 
       if (prop === "font-family") trackFontFamily(val, usedFamilies);
       if (val.includes("url(")) val = normalizeFragmentUrls(val, referencedIds);
       decls.push(`${prop}:${val}`);
     }
 
+    appendBorderCss(decls, values, def.values);
     if (isRoot) {
       decls.push("margin:0", "outline:none");
       if (pos === "fixed" || pos === "sticky" || pos === "absolute") {
@@ -733,39 +745,33 @@
     if (display === "none") return "";
 
     const def = defaultReader.getDefault("span", false);
+    const values = snapshotStyleValues(pseudoStyle, defaultReader.visualProps);
     const decls = [`content:${content}`];
     const pos = pseudoStyle.getPropertyValue("position");
     const transform = pseudoStyle.getPropertyValue("transform");
     const bgImage = pseudoStyle.getPropertyValue("background-image");
     const textDecLine = pseudoStyle.getPropertyValue("text-decoration-line");
-    const color = pseudoStyle.getPropertyValue("color");
 
     for (const prop of defaultReader.visualProps) {
-      if (SVG_ONLY_PROPS.has(prop)) continue;
+      if (SVG_ONLY_PROPS.has(prop) || BORDER_EDGE_PROPS.has(prop)) continue;
       if (prop === "transform-origin" && transform === "none") continue;
       if ((prop === "top" || prop === "right" || prop === "bottom" || prop === "left") && pos === "static") continue;
       if ((prop === "text-decoration-color" || prop === "text-decoration-style" ||
           prop === "text-decoration-thickness" || prop === "text-underline-offset") && textDecLine === "none") continue;
-      if (prop === "-webkit-text-fill-color" && pseudoStyle.getPropertyValue(prop) === color) continue;
       if ((prop === "background-position" || prop === "background-position-x" ||
           prop === "background-position-y" || prop === "background-size" ||
           prop === "background-repeat" || prop === "background-origin" ||
           prop === "background-attachment") && bgImage === "none") continue;
-      if (prop.startsWith("border-") && prop.endsWith("-color")) {
-        const side = prop.slice(7, -6);
-        if (pseudoStyle.getPropertyValue(`border-${side}-style`) === "none" ||
-            pseudoStyle.getPropertyValue(`border-${side}-width`) === "0px") continue;
-      }
-
-      let val = pseudoStyle.getPropertyValue(prop);
+      let val = values[prop];
       if (!val) continue;
       const baseline = parentValues && INHERITED_PROPS.has(prop) ? parentValues[prop] : def.values[prop];
-      if (val === baseline) continue;
+      if (val === baseline && !TEXT_PAINT_PROPS.has(prop)) continue;
       if (prop === "font-family") trackFontFamily(val, usedFamilies);
       if (val.includes("url(")) val = normalizeFragmentUrls(val, referencedIds);
       decls.push(`${prop}:${val}`);
     }
 
+    appendBorderCss(decls, values, def.values);
     const w = pseudoStyle.getPropertyValue("width");
     const h = pseudoStyle.getPropertyValue("height");
     if (w && w !== "auto" && (display !== "inline" || content === '""' || content === "''")) decls.push(`width:${w}`);

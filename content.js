@@ -122,6 +122,15 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   const ARTICLE_SELECTOR = "article";
   const PRIMARY_SELECTOR = '[data-testid="primaryColumn"]';
   const POST_HIT_SURFACE = '[data-testid="cellInnerDiv"], [role="link"][data-href], .px-horizontal.py-vertical';
+  const POST_NOTICE_ACTION = 'button, a[href], [role="button"], [role="link"]';
+  const POST_NOTICE_STATUS = '[role="status"]';
+  const PILL_LABEL = '[data-testid="pillLabel"]';
+  const POST_NOTICE_SELECTOR = `${POST_NOTICE_ACTION}, ${POST_NOTICE_STATUS}, ${PILL_LABEL}`;
+  const NEW_POST_LABELS = [
+    /有新(?:的)?帖(?:子|文)|(?:查看|显示|顯示|加载|載入)\s*(?:[\d,]+\s*[条條则則]?\s*)?新帖(?:子|文)/,
+    /(?:show|see)\s+(?:[\d,]+\s+)?new (?:posts?|tweets?)|show\s+[\d,]+\s+posts?|new posts? (?:are )?available/i,
+    /新しい(?:ポスト|投稿)|nuevas publicaciones|nouveaux posts/i
+  ];
   const state = {
     selecting: false,
     captureOptions: null,
@@ -137,6 +146,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     expandedMedia: [],
     originalMediaScrolls: [],
     hiddenTransient: [],
+    newPostsObserver: null,
     videos: [],
     recordingVideo: null,
     recordingGeometry: null,
@@ -623,6 +633,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     targets.forEach((article) => article.classList.add("x-shot-target"));
     document.documentElement.classList.add("x-shot-capturing");
     hideTransientUi();
+    watchNewPostsUi();
     await expandScrollableMedia(targets, signal);
     signal.throwIfAborted();
     const refreshedVideo = selection.multi ? null : targets.at(-1)?.querySelector("video") || null;
@@ -735,6 +746,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     removeCalibrationMarkers();
     clearInterval(state.unmuteTimer);
     state.unmuteTimer = null;
+    state.newPostsObserver?.disconnect();
+    state.newPostsObserver = null;
     for (const snapshot of state.videos) xShotRestoreVideo(snapshot);
     document.documentElement.classList.remove("x-shot-capturing");
     state.selectedArticles.forEach((article) => article.classList.remove("x-shot-target"));
@@ -743,7 +756,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       gallery.remove();
     });
     state.originalMediaScrolls.reverse().forEach(({ element, left }) => { element.scrollLeft = left; });
-    state.hiddenTransient.forEach((element) => element.classList.remove("x-shot-transient-hidden"));
+    state.hiddenTransient.forEach((element) =>
+      element.classList.remove("x-shot-transient-hidden", "x-shot-new-posts-overlay"));
     if (state.originalScroll) window.scrollTo({ ...state.originalScroll, behavior: "instant" });
     state.originalScroll = null;
     state.selectedArticles = [];
@@ -938,28 +952,75 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function hideTransientUi() {
     xShotHideProfilePreviews(document, state.hiddenTransient);
-    const newPostPattern = /(?:有新(?:的)?帖(?:子|文)|查看新帖(?:子|文)|show\s+(?:\d+\s+)?new posts?|see new posts?|new posts? available|新しいポスト|nuevas publicaciones|nouveaux posts)/i;
-    const immersiveTranslateOverlays = document.querySelectorAll('#immersive-translate-popup');
-    for (const overlay of immersiveTranslateOverlays) {
-      if (overlay.classList.contains("x-shot-transient-hidden")) continue;
-      overlay.classList.add("x-shot-transient-hidden");
-      state.hiddenTransient.push(overlay);
+    for (const overlay of document.querySelectorAll('#immersive-translate-popup, [data-testid="toast"]')) {
+      hideForCapture(overlay);
     }
+    hideNewPostsUi(document);
+  }
 
-    const candidates = document.querySelectorAll('button, [role="button"], [data-testid="toast"]');
+  function hideForCapture(element, className = "x-shot-transient-hidden") {
+    if (element.classList.contains(className)) return;
+    element.classList.add(className);
+    state.hiddenTransient.push(element);
+  }
+
+  function hideNewPostsUi(root) {
+    const candidates = Array.from(root.querySelectorAll(POST_NOTICE_SELECTOR));
+    const containingControl = root instanceof Element && root.closest(POST_NOTICE_SELECTOR);
+    if (containingControl) candidates.unshift(containingControl);
     for (const candidate of candidates) {
-      const isToast = candidate.matches('[data-testid="toast"]');
-      const text = candidate.textContent?.replace(/\s+/g, " ").trim() || "";
-      const accessibleText = [
-        text,
-        candidate.getAttribute("aria-label"),
-        candidate.getAttribute("title")
-      ].filter(Boolean).join(" ");
-      if (!isToast && !newPostPattern.test(accessibleText)) continue;
-      if (candidate.classList.contains("x-shot-transient-hidden")) continue;
-      candidate.classList.add("x-shot-transient-hidden");
-      state.hiddenTransient.push(candidate);
+      const control = candidate.matches(PILL_LABEL)
+        ? candidate.closest(POST_NOTICE_ACTION) || candidate.closest(POST_NOTICE_STATUS) || candidate
+        : candidate;
+      if (control.closest(`${ARTICLE_SELECTOR}, .x-shot-new-posts-overlay, .x-shot-transient-hidden`) ||
+          control.querySelector(ARTICLE_SELECTOR)) continue;
+      const status = control.closest(POST_NOTICE_STATUS);
+      const hasPillLabel = control.matches(PILL_LABEL) || Boolean((status || control).querySelector(PILL_LABEL));
+      const label = [control.getAttribute("aria-label"), control.getAttribute("title"), control.textContent]
+        .filter(Boolean).join(" ").replace(/\s+/g, " ");
+      const labeled = NEW_POST_LABELS.some((pattern) => pattern.test(label));
+      if (!labeled && !hasPillLabel) continue;
+      if (!status && !hasPillLabel) {
+        hideForCapture(control);
+        continue;
+      }
+      const overlay = newPostsOverlay(status || control);
+      if (!labeled && !status && overlay === control && !isFloating(control)) continue;
+      hideForCapture(overlay, "x-shot-new-posts-overlay");
     }
+  }
+
+  function isFloating(element) {
+    return ["sticky", "fixed", "absolute"].includes(getComputedStyle(element).position);
+  }
+
+  function newPostsOverlay(control) {
+    // The ARIA status can sit inside the painted sticky or positioned pill wrapper.
+    for (let parent = control.parentElement; parent; parent = parent.parentElement) {
+      if (parent.matches(`body, main, #layers, ${PRIMARY_SELECTOR}`) || parent.querySelector(ARTICLE_SELECTOR)) break;
+      if (isFloating(parent)) return parent;
+    }
+    return control;
+  }
+
+  function watchNewPostsUi() {
+    state.newPostsObserver?.disconnect();
+    state.newPostsObserver = new MutationObserver((mutations) => {
+      const roots = new Set();
+      for (const mutation of mutations) {
+        const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+        const control = target?.closest(POST_NOTICE_SELECTOR);
+        if (control) roots.add(control);
+        for (const node of mutation.addedNodes) {
+          if (node instanceof Element && !node.closest(ARTICLE_SELECTOR)) roots.add(node);
+        }
+      }
+      roots.forEach(hideNewPostsUi);
+    });
+    state.newPostsObserver.observe(document.body, {
+      subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ["aria-label", "title", "data-testid", "role", "href"]
+    });
   }
 
   async function expandScrollableMedia(articles, signal) {

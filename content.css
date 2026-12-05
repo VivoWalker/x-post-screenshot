@@ -144,6 +144,13 @@ html.x-shot-capturing {
   scroll-behavior: auto !important;
 }
 
+html.x-shot-capturing .x-shot-new-posts-overlay {
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: none !important;
+}
+
 /* Enter can make X's focused post draw a ring inside the captured card. */
 html.x-shot-capturing .x-shot-target:focus-visible,
 html.x-shot-capturing .x-shot-target :focus-visible,
