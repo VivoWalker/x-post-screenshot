@@ -19,7 +19,8 @@ installCaptureController(async (job, selection, snapshot) => {
     await ensureOffscreenDocument(job, ["BLOBS"]);
     const result = await offscreen("X_SHOT_RENDER_POSTS", { snapshot: complete }, 60000);
     const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
-    await job.step(() => navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]));
+    if (!blob.size) throw new Error("后台截图未生成有效的 PNG");
+    if (!(await tryWorkerClipboard(job, blob))) await copyPngThroughPage(job, blob);
     await notifyPngReady(tabId, result);
     return;
   }
@@ -77,10 +78,45 @@ installCaptureController(async (job, selection, snapshot) => {
 async function chromeSelectionOptions() {
   const settings = await chrome.storage.local.get(["backgroundPng", "mp4Enabled"]);
   return {
-    backgroundPng: settings.backgroundPng !== false &&
-      typeof globalThis.navigator?.clipboard?.write === "function" && typeof ClipboardItem === "function",
+    backgroundPng: settings.backgroundPng !== false,
     recordMp4: settings.mp4Enabled === true
   };
+}
+
+async function tryWorkerClipboard(job, blob) {
+  const clipboard = globalThis.navigator?.clipboard;
+  if (typeof clipboard?.write !== "function" || typeof ClipboardItem !== "function") return false;
+  return job.step(async () => {
+    try {
+      await clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function copyPngThroughPage(job, blob) {
+  if (!job.copyInPage) throw new Error("浏览器无法复制后台 PNG，请刷新 X 页面后重试");
+  // Bound each extension message even when the encoded PNG is very large.
+  const partSize = 256 * 1024;
+  for (let start = 0; start < blob.size; start += partSize) {
+    const end = Math.min(start + partSize, blob.size);
+    const part = await job.step(() => blob.slice(start, end).arrayBuffer());
+    const bytes = new Uint8Array(part);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 8192) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    }
+    try {
+      await job.page("X_SHOT_BACKGROUND_PNG_PART", { data: btoa(binary), last: end === blob.size });
+    } catch (error) {
+      if (/receiving end does not exist|message (?:port|channel) closed/i.test(error?.message)) {
+        throw new Error("原标签页已关闭或刷新，请保持它打开后重新截图");
+      }
+      throw error;
+    }
+  }
 }
 
 function notifyPngReady(tabId, result) {

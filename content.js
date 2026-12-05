@@ -125,6 +125,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   const state = {
     selecting: false,
     captureOptions: null,
+    backgroundJob: null,
     pointer: null,
     hoverBox: null,
     selectionObserver: null,
@@ -155,6 +156,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     if (message?.type === "X_SHOT_READ_WORK_POST") {
       readWorkPosts(message.postId, message.includeParents).then(
         (posts) => sendResponse({ ok: true, posts }),
+        (error) => sendResponse({ ok: false, error: error.message }));
+      return true;
+    }
+    if (message?.type === "X_SHOT_BACKGROUND_PNG_PART") {
+      receiveBackgroundPng(message).then(sendResponse,
         (error) => sendResponse({ ok: false, error: error.message }));
       return true;
     }
@@ -250,7 +256,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const hint = state.multiSelect
       ? `多选模式 · 已选 ${state.picks.size} 条 · 单击增减 · Enter 截图 · Shift 切回单选 · Esc 取消`
       : "单选模式 · 单击截图 · Shift 切换多选 · Esc 取消";
-    showToast(hint, "selection");
+    const mode = state.captureOptions?.backgroundPng ? "后台 PNG" : "原样截图";
+    const video = !state.multiSelect && state.captureOptions?.recordMp4 ? " · 视频单选录制 MP4" : "";
+    showToast(`${hint} · ${mode}${video}`, "selection");
   }
 
   function postColumn(article) {
@@ -429,12 +437,12 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const needsVideoRecording = state.captureOptions?.recordMp4 && !selection.multi &&
       state.selectedArticles.at(-1)?.querySelector(
         'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"], a[href*="/video/"]');
-    if (state.captureOptions?.backgroundPng && !needsVideoRecording && typeof xShotReadPost === "function") {
+    if (state.captureOptions?.backgroundPng && !needsVideoRecording) {
       startBackgroundCapture(selection);
       return;
     }
     exitSelection();
-    showToast("正在准备帖子内容…", "progress");
+    showToast(needsVideoRecording ? "正在准备 MP4 录制…" : "正在准备原样截图…", "progress");
     const job = { id: crypto.randomUUID(), controller: new AbortController(), selection };
     state.job = job;
     document.addEventListener("keydown", onKeyDown, true);
@@ -454,24 +462,60 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       .finally(() => restorePage(job));
   }
 
-  function startBackgroundCapture(selection) {
+  async function startBackgroundCapture(selection) {
     exitSelection();
+    const articles = state.selectedArticles;
+    state.selectedArticles = [];
+    if (state.backgroundJob) {
+      showToast("已有后台截图正在生成", "progress");
+      return;
+    }
+    const job = { id: crypto.randomUUID(), clipboard: null };
+    state.backgroundJob = job;
     try {
+      if (typeof xShotReadPost !== "function") throw new Error("后台截图组件未加载，请刷新 X 页面后重试");
       const snapshot = {
         theme: xShotReadPostTheme(),
-        posts: state.selectedArticles.map((article) => xShotReadPost(article))
+        posts: articles.map((article) => xShotReadPost(article))
       };
+      job.clipboard = prepareBackgroundClipboard();
       showToast("正在后台生成截图…", "progress");
-      runtime.sendMessage({ type: "X_SHOT_SELECTION", jobId: crypto.randomUUID(), selection, snapshot })
-        .then((result) => {
-          if (!result?.ok) throw new Error(result?.error || "后台没有返回结果");
-        })
-        .catch((error) => showToast(`截图失败：${error?.message || String(error)}`, "error"));
+      const result = await runtime.sendMessage({
+        type: "X_SHOT_SELECTION", jobId: job.id, selection, snapshot, copyInPage: Boolean(job.clipboard)
+      });
+      if (!result?.ok) throw new Error(result?.error || "后台没有返回结果");
     } catch (error) {
       showToast(`截图失败：${error?.message || String(error)}`, "error");
     } finally {
-      state.selectedArticles = [];
+      job.clipboard?.reject(new Error("后台截图已结束"));
+      state.backgroundJob = null;
     }
+  }
+
+  function prepareBackgroundClipboard() {
+    if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") return null;
+    let resolve;
+    let reject;
+    const png = new Promise((ready, cancel) => {
+      resolve = ready;
+      reject = cancel;
+    });
+    png.catch(() => {});
+    // Start while the clicked tab has focus. Chromium accepts the PNG later.
+    const written = navigator.clipboard.write([new ClipboardItem({ "image/png": png })])
+      .then(() => ({ ok: true }), (error) => ({ ok: false, error: error.message }));
+    return { parts: [], resolve, reject, written };
+  }
+
+  async function receiveBackgroundPng(message) {
+    const job = state.backgroundJob;
+    if (!job || job.id !== message.jobId || !job.clipboard) throw new Error("原标签页已刷新，请重新截图");
+    const clipboard = job.clipboard;
+    clipboard.parts.push(Uint8Array.from(atob(message.data), (byte) => byte.charCodeAt(0)));
+    if (!message.last) return { ok: true };
+    clipboard.resolve(new Blob(clipboard.parts, { type: "image/png" }));
+    clipboard.parts.length = 0;
+    return clipboard.written;
   }
 
   async function readWorkPosts(postId, includeParents) {

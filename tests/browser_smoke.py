@@ -157,10 +157,14 @@ class BrowserSmoke(unittest.TestCase):
         self.script("post-snapshot.js")
         self.script("content.js")
         self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        expect(self.page.locator("#x-shot-toast")).to_contain_text("后台 PNG")
         self.page.locator("#reply").click()
         self.assertEqual(self.page.evaluate("selection.snapshot.posts.map(p => p.text)"), ["first", "chosen reply"])
+        self.page.mouse.wheel(0, 450)
+        self.page.wait_for_function("scrollY >= 450")
         result = self.page.evaluate("""async () => {
           document.querySelector('#reply').remove();
+          history.pushState(null, '', '/home');
           window.scrollTo(0, 500);
           const capture = await request('X_SHOT_PREPARE', {selection:selection.selection});
           return {scroll:scrollY, selected:selection.snapshot.posts.at(-1).text,
@@ -174,6 +178,46 @@ class BrowserSmoke(unittest.TestCase):
         result = self.page.evaluate("respond({type:'X_SHOT_READ_WORK_POST',postId:'2',includeParents:true})")
         self.assertTrue(result["ok"], result)
         self.assertEqual([post["id"] for post in result["posts"]], ["1", "2"])
+
+    def test_missing_background_component_never_starts_viewport_capture(self):
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#reply").click()
+        expect(self.page.locator("#x-shot-toast")).to_contain_text("刷新 X 页面", timeout=1500)
+        self.assertTrue(self.page.evaluate("typeof selection === 'undefined'"))
+        self.assertFalse(self.page.evaluate("document.documentElement.classList.contains('x-shot-selecting')"))
+
+    def test_background_png_can_finish_copy_after_a_tab_switch(self):
+        self.ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin="https://x.com")
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#reply").click()
+        self.assertTrue(self.page.evaluate("selection.copyInPage === true"))
+
+        other = self.ctx.new_page()
+        cdp = self.ctx.new_cdp_session(self.page)
+        cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+        other.bring_to_front()
+        result = self.page.evaluate("""async () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = 23;
+          canvas.height = 11;
+          canvas.getContext("2d").fillRect(0, 0, 23, 11);
+          const data = canvas.toDataURL().split(",")[1];
+          await request("X_SHOT_BACKGROUND_PNG_PART", {data:data.slice(0, 16), last:false});
+          const copied = await request("X_SHOT_BACKGROUND_PNG_PART", {data:data.slice(16), last:true});
+          return {copied, focused:document.hasFocus()};
+        }""")
+        self.assertEqual(result, {"copied": {"ok": True}, "focused": False})
+        self.page.bring_to_front()
+        dimensions = self.page.evaluate("""async () => {
+          const items = await navigator.clipboard.read();
+          const png = await items.find(item => item.types.includes("image/png")).getType("image/png");
+          const bitmap = await createImageBitmap(png);
+          return [bitmap.width, bitmap.height];
+        }""")
+        self.assertEqual(dimensions, [23, 11])
 
     def test_enabled_mp4_keeps_viewport_path_for_an_unmounted_video(self):
         self.page.evaluate("""() => document.querySelector('#reply').insertAdjacentHTML(

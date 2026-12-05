@@ -71,6 +71,7 @@ async function captureSelection(tab, message, run, cleanup) {
   const job = {
     id: message.jobId, tabId: tab.id, windowId: tab.windowId, url: tab.url, controller,
     independent: Boolean(message.snapshot),
+    copyInPage: message.copyInPage === true,
     step(fn, ms = 15000) {
       controller.signal.throwIfAborted();
       return bounded(fn(), ms, controller.signal);

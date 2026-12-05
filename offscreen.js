@@ -2,6 +2,7 @@ let jobId = null;
 let heartbeat = null;
 let jobController = null;
 let videoBase = null;
+let renderedPostUrl = null;
 const pngStitcher = new XShotPngStitcher();
 let recording = null;
 const VIDEO_LIMITS = { width: 1440, height: 2560, fps: 24, videoBitsPerSecond: 8_000_000, audioBitsPerSecond: 96_000, maxBytes: 40_000_000 };
@@ -31,8 +32,8 @@ async function handleMessage(message) {
     const signal = jobController.signal;
     const { blob, ...result } = await xShotRenderPostSnapshot(message.snapshot, signal);
     signal.throwIfAborted();
-    // Keep the PNG in this document until the worker reads it for the clipboard.
-    return { ...result, blobUrl: URL.createObjectURL(blob) };
+    renderedPostUrl = URL.createObjectURL(blob);
+    return { ...result, blobUrl: renderedPostUrl };
   }
   if (!jobId || jobId !== message.jobId) throw new Error("截图任务已结束");
   if (message.type === "X_SHOT_FRAME") return pngStitcher.addFrame(message.dataUrl, message.frame);
@@ -53,6 +54,8 @@ function dispose() {
   pngStitcher.abort();
   if (videoBase) videoBase.width = videoBase.height = 0;
   videoBase = null;
+  if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
+  renderedPostUrl = null;
 }
 window.addEventListener("pagehide", dispose);
 

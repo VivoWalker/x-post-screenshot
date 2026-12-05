@@ -20,7 +20,9 @@ function fixture(settings = {}, session = {}) {
     windows: { onFocusChanged: event(), onRemoved: event(), get: async () => ({ focused: true }) },
     action: { onClicked: event() }, commands: { onCommand: event() },
     storage: {
-      local: { get: async (key) => Object.hasOwn(settings, key) ? { [key]: settings[key] } : {} },
+      local: { get: async (keys) => Object.fromEntries(
+        (Array.isArray(keys) ? keys : [keys]).filter((key) => Object.hasOwn(settings, key)).map((key) => [key, settings[key]])
+      ) },
       session: {
         get: async () => ({ ...session }),
         set: async (fields) => { Object.assign(session, fields); },
@@ -219,6 +221,50 @@ test("Chrome copies a video post as PNG by default and when MP4 is turned off", 
     assert.ok(!f.trace.some((message) => message.type === "X_SHOT_RECORD_BEGIN"));
   }
 });
+
+test("Chrome still selects background PNG when its worker has no clipboard", async () => {
+  for (const settings of [{}, { backgroundPng: false, mp4Enabled: true }]) {
+    const f = fixture(settings);
+    await f.context.enterSelectionMode({ id: 3, url: "https://x.com/home" }, f.context.chromeSelectionOptions);
+    const selection = f.trace.find(({ type }) => type === "X_SHOT_ENTER");
+    assert.equal(selection.backgroundPng, settings.backgroundPng !== false);
+    assert.equal(selection.recordMp4, settings.mp4Enabled === true);
+  }
+});
+
+for (const support of ["absent", "rejects"]) {
+  test(`background PNG sends PNG parts to an already started copy when worker clipboard ${support}`, async () => {
+    const f = fixture();
+    const send = f.chrome.runtime.sendMessage;
+    const bytes = new Uint8Array(600_007).fill(207);
+    const image = new Blob([bytes], { type: "image/png" });
+    Object.assign(f.context, { fetch: async () => ({ blob: async () => image }), btoa, ClipboardItem: class {} });
+    if (support === "rejects") {
+      f.context.navigator = { clipboard: { write: async () => { throw new Error("NotAllowedError"); } } };
+    }
+    f.chrome.runtime.sendMessage = async (message) => {
+      const result = await send(message);
+      if (message.type === "X_SHOT_RENDER_POSTS") {
+        f.chrome.tabs.onActivated.fire({ tabId: 4, windowId: 8 });
+        f.chrome.tabs.query = async () => [{ id: 4 }];
+        result.blobUrl = "data:image/png;base64,AA==";
+      }
+      return result;
+    };
+    const result = await f.send("X_SHOT_SELECTION", "compatibility", {
+      selection: { ids: ["1"] },
+      snapshot: { posts: [{ id: "1", text: "selected" }] },
+      copyInPage: true
+    });
+    assert.equal(result.ok, true, result.error);
+    const chunks = f.trace.filter(({ type }) => type === "X_SHOT_BACKGROUND_PNG_PART");
+    assert.ok(chunks.length > 1);
+    assert.deepEqual(chunks.map(({ last }) => last), chunks.map((_, index) => index === chunks.length - 1));
+    assert.deepEqual(Buffer.concat(chunks.map(({ data }) => Buffer.from(data, "base64"))), Buffer.from(bytes));
+    assert.ok(!f.trace.some(({ type }) => ["X_SHOT_PREPARE", "X_SHOT_SCROLL", "X_SHOT_RESTORE"].includes(type)));
+    assert.equal(f.chrome.offscreen.open, false);
+  });
+}
 
 function captureBackground(f, posts, { multi = false } = {}) {
   const copies = [];
