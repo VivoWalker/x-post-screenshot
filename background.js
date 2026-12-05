@@ -131,6 +131,9 @@ function mergePostSnapshot(original, loaded) {
     if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
     if (!images.has(url.href)) images.set(url.href, image);
   }
+  const keepOriginalRender = !original.needsLoad && Boolean(original.render);
+  const extraTranslation = !keepOriginalRender && original.translation && !loaded.translation
+    ? original.translation : original.extraTranslation;
   return {
     ...original,
     ...loaded,
@@ -139,6 +142,8 @@ function mergePostSnapshot(original, loaded) {
     text: loaded.text || original.text,
     metrics: loaded.metrics?.length ? loaded.metrics : original.metrics,
     translation: original.translation || loaded.translation,
+    ...(extraTranslation ? { extraTranslation } : {}),
+    render: keepOriginalRender ? original.render : (loaded.render || original.render),
     quote: original.quote && loaded.quote && original.quote.id === loaded.quote.id
       ? mergePostSnapshot(original.quote, loaded.quote) : loaded.quote || original.quote
   };
@@ -160,7 +165,12 @@ async function completePostSnapshot(job, selection, snapshot) {
       if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
       post = mergePostSnapshot(original, loaded);
     }
-    return post.quote ? { ...post, quote: await complete(post.quote) } : post;
+    if (!post.quote) return post;
+    const completedQuote = await complete(post.quote);
+    if (completedQuote !== post.quote) {
+      return { ...post, quote: completedQuote, quoteReplaced: true };
+    }
+    return post;
   }
 
   const completed = [];

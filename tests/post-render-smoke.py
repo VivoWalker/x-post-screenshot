@@ -233,6 +233,58 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertTrue(self.render([post(images=[{"src": PHOTO, "alt": ""}])])["ok"])
         self.assertEqual(self.requests, [PHOTO + "?pending", PHOTO])
 
+    def test_faithful_dom_mode_preserves_dim_background_photo_and_quote_replacement(self):
+        self.check_renderer_exists()
+        dim_bg = "rgb(21, 32, 43)"
+        result = self.render([{
+            "id": "1",
+            "quoteReplaced": True,
+            "quote": {
+                "id": "2",
+                "render": {
+                    "width": 400,
+                    "background": dim_bg,
+                    "styles": [
+                        "display:flex;flex-direction:column;width:400px;background-color:rgb(25, 39, 52);padding:12px",
+                        "width:400px;height:60px;background-color:rgb(24, 79, 236)"
+                    ],
+                    "pseudos": [],
+                    "defs": [],
+                    "fonts": [],
+                    "root": {
+                        "t": "article", "s": 0,
+                        "c": [{"t": "div", "s": 1}]
+                    }
+                }
+            },
+            "render": {
+                "width": 500,
+                "background": dim_bg,
+                "styles": [
+                    f"display:flex;flex-direction:column;width:500px;padding:16px;background-color:{dim_bg};color:rgb(247, 249, 249)",
+                    f"width:468px;height:84px;background-image:url(\"{PHOTO}\");background-size:100% 100%;background-repeat:no-repeat",
+                    "width:468px;border:1px solid rgb(56, 68, 77)",
+                    'content:"·";color:rgb(139, 152, 165)'
+                ],
+                "pseudos": [[1, "before", 3]],
+                "defs": [],
+                "fonts": [],
+                "root": {
+                    "t": "article", "s": 0,
+                    "c": [
+                        {"t": "span", "p": 1, "c": ["Post"]},
+                        {"t": "div", "s": 1},
+                        {"t": "div", "s": 2, "q": 1, "c": ["Stale quote"]}
+                    ]
+                }
+            }
+        }], theme="dark", scan_colors=[(17, 211, 52), (24, 79, 236)])
+        self.assertTrue(result["ok"] and result["png"])
+        self.assertEqual(tuple(result["paper"][:3]), (21, 32, 43))
+        self.assertGreater(result["spans"][0]["size"], 30)
+        self.assertGreater(result["spans"][1]["size"], 50)
+        self.assertEqual(self.requests, [PHOTO])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

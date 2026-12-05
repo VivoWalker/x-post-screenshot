@@ -13,6 +13,26 @@
   const HIDDEN = '[hidden], [aria-hidden="true"], .sr-only, .visually-hidden';
   const REPLY_CONTEXT = '[data-testid="replyContext"], [data-testid="replyingTo"], [data-slot="reply-context"], [data-slot="post-reply-context"]';
   const REPLY_LABEL = /^(?:replying to|正在回复|回复给|回覆給|返信先[:：]?)\s*@/i;
+  const TRANSIENT_EXCLUDE = '#x-shot-toast, .x-shot-selection-box, #immersive-translate-popup, [data-testid*="hovercard" i], [role="tooltip"], [role="dialog"], .x-shot-transient-hidden, .x-shot-original-media-hidden';
+  const SKIP_TAGS = new Set([
+    "SCRIPT", "STYLE", "LINK", "META", "BASE", "NOSCRIPT",
+    "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "AUDIO"
+  ]);
+  const SVG_DEF_TAGS = new Set([
+    "defs", "linearGradient", "radialGradient", "stop", "clipPath", "mask", "pattern", "symbol", "filter"
+  ]);
+  const SVG_ATTRS = new Set([
+    "viewBox", "preserveAspectRatio", "d", "cx", "cy", "r", "rx", "ry",
+    "x", "y", "x1", "y1", "x2", "y2", "dx", "dy", "width", "height",
+    "points", "transform", "gradientUnits", "gradientTransform",
+    "patternUnits", "patternTransform", "clipPathUnits", "maskUnits",
+    "maskContentUnits", "spreadMethod", "offset", "stop-color", "stop-opacity",
+    "fill", "fill-rule", "fill-opacity", "stroke", "stroke-width",
+    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+    "stroke-dasharray", "stroke-dashoffset", "stroke-opacity",
+    "opacity", "clip-path", "mask", "filter", "id"
+  ]);
+  const REPLACED_TAGS = new Set(["IMG", "SVG", "VIDEO", "CANVAS", "INPUT", "PROGRESS"]);
   const METRICS = [
     ["reply", '[data-testid="reply"], [data-engagement-action="reply"]'],
     ["repost", '[data-testid="retweet"], [data-testid="unretweet"], [data-engagement-action="retweet"], [data-engagement-action="repost"]'],
@@ -22,6 +42,129 @@
   ];
   const COUNT = /\p{Nd}+(?:[.,'’\u00a0\u202f ]\p{Nd}+)*(?:[ \u00a0\u202f]?(?:[KMB](?![\p{L}\p{N}])|万|萬|億|亿|천|만))?/iu;
   const WORK_TIMEOUT = 8000;
+  const MAX_FONTS = 10;
+  const MAX_DEFS = 50;
+
+  const INHERITED_PROPS = new Set([
+    "border-collapse", "border-spacing", "caption-side", "clip-rule", "color",
+    "color-interpolation", "color-interpolation-filters", "color-scheme", "direction", "empty-cells",
+    "fill", "fill-opacity", "fill-rule", "font-family", "font-feature-settings",
+    "font-kerning", "font-optical-sizing", "font-palette", "font-size",
+    "font-size-adjust", "font-stretch", "font-style", "font-synthesis-small-caps",
+    "font-synthesis-style", "font-synthesis-weight", "font-variant-alternates",
+    "font-variant-caps", "font-variant-east-asian", "font-variant-emoji",
+    "font-variant-ligatures", "font-variant-numeric", "font-variant-position",
+    "font-variation-settings", "font-weight", "hyphenate-character", "hyphens",
+    "image-rendering", "letter-spacing", "line-break", "line-height",
+    "list-style-image", "list-style-position", "list-style-type",
+    "marker-end", "marker-mid", "marker-start", "overflow-wrap", "paint-order",
+    "quotes", "shape-rendering", "stroke", "stroke-dasharray", "stroke-dashoffset",
+    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity",
+    "stroke-width", "tab-size", "text-align", "text-align-last", "text-anchor",
+    "text-autospace", "text-emphasis-color", "text-emphasis-position",
+    "text-emphasis-style", "text-indent", "text-justify", "text-orientation",
+    "text-rendering", "text-shadow", "text-spacing-trim", "text-transform",
+    "text-underline-position", "text-wrap-mode", "text-wrap-style", "visibility",
+    "white-space-collapse", "word-break", "word-spacing", "writing-mode",
+    "-webkit-font-smoothing", "-webkit-text-fill-color",
+    "-webkit-text-stroke-color", "-webkit-text-stroke-width"
+  ]);
+
+  const SVG_ONLY_PROPS = new Set([
+    "clip-rule", "color-interpolation", "color-interpolation-filters",
+    "cx", "cy", "d", "fill", "fill-opacity", "fill-rule",
+    "flood-color", "flood-opacity", "lighting-color",
+    "marker-end", "marker-mid", "marker-start", "paint-order",
+    "r", "rx", "ry", "shape-rendering", "stop-color", "stop-opacity",
+    "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap",
+    "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stroke-width",
+    "text-anchor", "vector-effect", "x", "y"
+  ]);
+
+  const SKIP_PHYSICAL_LOGICAL = new Set([
+    "all", "content", "src", "inline-size", "block-size",
+    "min-inline-size", "max-inline-size", "min-block-size", "max-block-size",
+    "margin-inline-start", "margin-inline-end", "margin-block-start", "margin-block-end",
+    "padding-inline-start", "padding-inline-end", "padding-block-start", "padding-block-end",
+    "inset-inline-start", "inset-inline-end", "inset-block-start", "inset-block-end",
+    "border-inline-start-width", "border-inline-start-style", "border-inline-start-color",
+    "border-inline-end-width", "border-inline-end-style", "border-inline-end-color",
+    "border-block-start-width", "border-block-start-style", "border-block-start-color",
+    "border-block-end-width", "border-block-end-style", "border-block-end-color",
+    "border-start-start-radius", "border-start-end-radius",
+    "border-end-start-radius", "border-end-end-radius",
+    "contain-intrinsic-inline-size", "contain-intrinsic-block-size",
+    "overflow-inline", "overflow-block", "page", "orphans", "widows", "speak",
+    "cursor", "pointer-events", "user-select", "touch-action", "caret-color",
+    "resize", "will-change", "content-visibility", "timeline-scope",
+    "position-anchor", "position-area", "position-try-fallbacks", "position-try-order",
+    "position-visibility", "interactivity", "reading-flow", "reading-order",
+    "field-sizing", "interpolate-size"
+  ]);
+
+  const SKIP_PREFIXES = [
+    "--", "animation-", "transition-", "scroll-", "overscroll-", "scrollbar-",
+    "contain", "view-transition-", "anchor-", "break-", "math-", "ruby-",
+    "font-synthesis-"
+  ];
+
+  const KEEP_WEBKIT = new Set([
+    "-webkit-line-clamp", "-webkit-box-orient", "-webkit-text-fill-color",
+    "-webkit-text-stroke-color", "-webkit-text-stroke-width",
+    "-webkit-background-clip", "-webkit-font-smoothing"
+  ]);
+
+  const SKIP_EXPLICIT = new Set([
+    "width", "height", "outline-style", "outline-width", "outline-color", "outline-offset"
+  ]);
+
+  let cachedVisualProps = null;
+
+  function statusIdFromHref(href) {
+    if (typeof xShotStatusId === "function") return xShotStatusId(href);
+    if (!href) return null;
+    try {
+      const url = new URL(href, location.href);
+      if (!/^(?:www\.)?(?:x\.com|twitter\.com)$/.test(url.hostname)) return null;
+      return url.pathname.match(/^\/(?:[^/]+|i\/web)\/status\/(\d+)\/?$/)?.[1] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function postLinkWrapper(article) {
+    if (typeof xShotPostLink === "function") return xShotPostLink(article);
+    const parent = article?.parentElement;
+    if (!parent?.matches('[role="link"][data-href]:not([data-slot="embedded-tweet-frame"])')) return null;
+    return statusIdFromHref(parent.getAttribute("data-href")) ? parent : null;
+  }
+
+  function readArticleId(article) {
+    if (typeof getStatusId === "function") return getStatusId(article);
+    const link = postLinkWrapper(article);
+    if (link) return statusIdFromHref(link.getAttribute("data-href"));
+    for (const anchor of article.querySelectorAll('a[href*="/status/"]')) {
+      const id = statusIdFromHref(anchor.getAttribute("href"));
+      if (id) return id;
+    }
+    return null;
+  }
+
+  function resolvePostBox(article) {
+    if (!article) return article;
+    const postLink = postLinkWrapper(article);
+    if (postLink) return postLink;
+    const parent = article.parentElement;
+    if (parent?.matches(".px-horizontal.py-vertical") && parent.children.length === 1) return parent;
+    return article;
+  }
+
+  function isAllowedAssetHost(hostname) {
+    const host = (hostname || "").toLowerCase();
+    return host === "x.com" || host === "www.x.com" ||
+      host === "twitter.com" || host === "www.twitter.com" ||
+      host === "twimg.com" || host.endsWith(".twimg.com");
+  }
 
   function readText(element, excluded) {
     if (!element) return "";
@@ -51,10 +194,10 @@
 
   function assetUrl(source) {
     if (!source) return "";
-    if (/^data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z\d+/]+=*$/i.test(source)) return source;
+    if (/^data:image\/(?:png|apng|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z\d+/]+=*$/i.test(source)) return source;
     try {
       const url = new URL(source, location.href);
-      if (url.protocol !== "https:" || !["pbs.twimg.com", "abs.twimg.com"].includes(url.hostname) || url.port || url.username || url.password) return "";
+      if (url.protocol !== "https:" || !isAllowedAssetHost(url.hostname) || url.port || url.username || url.password) return "";
       url.hash = "";
       return url.href;
     } catch {
@@ -77,7 +220,7 @@
     if (marked) return marked;
     return Array.from(root.querySelectorAll('[role="link"]')).find((node) => inCard(node) &&
       node.querySelector(`${AUTHOR}, ${AVATAR}`) && node.querySelector(BODY) &&
-      (xShotStatusId(framePermalink(node)) || node.querySelector('a[href*="/status/"] time, a[href*="/status/"][aria-hidden="true"]')));
+      (statusIdFromHref(framePermalink(node)) || node.querySelector('a[href*="/status/"] time, a[href*="/status/"][aria-hidden="true"]')));
   }
 
   function framePermalink(frame) {
@@ -85,9 +228,9 @@
   }
 
   function cardId(root, frame, links) {
-    const id = xShotStatusId(framePermalink(frame)) || (root.matches("article") && getStatusId(root));
+    const id = statusIdFromHref(framePermalink(frame)) || (root.matches("article") && readArticleId(root));
     if (id) return id;
-    const ids = new Set(links.map((link) => xShotStatusId(link.getAttribute("href"))).filter(Boolean));
+    const ids = new Set(links.map((link) => statusIdFromHref(link.getAttribute("href"))).filter(Boolean));
     return ids.size === 1 ? ids.values().next().value : null;
   }
 
@@ -149,8 +292,8 @@
   function mediaPermalink(link) {
     if (!link) return null;
     const href = link.getAttribute("href");
-    const match = href.match(/^(.*\/status\/\d+)\/(photo|video)\/(\d+)(?:[/?#]|$)/);
-    const id = match && xShotStatusId(match[1]);
+    const match = href?.match(/^(.*\/status\/\d+)\/(photo|video)\/(\d+)(?:[/?#]|$)/);
+    const id = match && statusIdFromHref(match[1]);
     return id ? { id, slot: `${match[2]}/${match[3]}`, video: match[2] === "video" } : null;
   }
 
@@ -189,7 +332,7 @@
       if (node.closest(BODY)) continue;
       seen.add(node);
       const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || imageSrc || backgroundImage(node);
-      const alt = image?.alt.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
+      const alt = image?.alt?.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
       entries.push({ node, src, alt, slot: permalink?.slot, scroller: horizontalScroller(node, root) });
     }
     return entries;
@@ -214,7 +357,755 @@
     });
   }
 
-  function readCard(root, frame) {
+  function parseRgbaColor(color) {
+    if (!color || color === "transparent") return null;
+    const numbers = color.match(/[\d.]+/g);
+    if (!numbers || numbers.length < 3) return null;
+    const [r, g, b] = numbers.slice(0, 3).map(Number);
+    let a = numbers.length >= 4 ? Number(numbers[3]) : 1;
+    if (color.includes("%") && numbers[3] !== undefined && color.trim().endsWith("%)")) a /= 100;
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a) || a <= 0) return null;
+    return [r, g, b, Math.min(1, a)];
+  }
+
+  function xShotReadPostBackground(element) {
+    const layers = [];
+    const seen = new Set();
+    function collectFrom(start) {
+      for (let cur = start; cur && cur.nodeType === Node.ELEMENT_NODE; cur = cur.parentElement) {
+        if (seen.has(cur)) break;
+        seen.add(cur);
+        const parsed = parseRgbaColor(getComputedStyle(cur).backgroundColor);
+        if (!parsed) continue;
+        layers.push(parsed);
+        if (parsed[3] >= 0.999) return true;
+      }
+      return false;
+    }
+    let opaque = false;
+    if (element?.isConnected) opaque = collectFrom(element);
+    if (!opaque) {
+      for (const fallback of [document.querySelector('[data-testid="primaryColumn"], main'), document.body, document.documentElement]) {
+        if (fallback && collectFrom(fallback)) {
+          opaque = true;
+          break;
+        }
+      }
+    }
+    const rootScheme = (document.documentElement ? getComputedStyle(document.documentElement).colorScheme : "") || "";
+    const prefersDark = rootScheme.trim().startsWith("dark") || rootScheme.trim() === "dark";
+    let [r, g, b] = prefersDark ? [0, 0, 0] : [255, 255, 255];
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const [lr, lg, lb, la] = layers[i];
+      if (la >= 0.999) {
+        r = lr; g = lg; b = lb;
+      } else {
+        r = Math.round(lr * la + r * (1 - la));
+        g = Math.round(lg * la + g * (1 - la));
+        b = Math.round(lb * la + b * (1 - la));
+      }
+    }
+    return `rgb(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)})`;
+  }
+
+  function xShotReadPostTheme() {
+    const bg = xShotReadPostBackground();
+    const [r, g, b] = bg.match(/[\d.]+/g).map(Number);
+    return r * 0.2126 + g * 0.7152 + b * 0.0722 < 128 ? "dark" : "light";
+  }
+
+  function resolveWrapperBorderBottom(cardBox) {
+    const cardStyle = getComputedStyle(cardBox);
+    if (parseFloat(cardStyle.borderBottomWidth) > 0 && cardStyle.borderBottomStyle !== "none") return "";
+    const cardRect = cardBox.getBoundingClientRect();
+    let ancestor = cardBox.parentElement;
+    for (let depth = 0; ancestor && depth < 3; depth++, ancestor = ancestor.parentElement) {
+      const rect = ancestor.getBoundingClientRect();
+      if (rect.height <= cardRect.height + 4) {
+        const s = getComputedStyle(ancestor);
+        if (parseFloat(s.borderBottomWidth) > 0 && s.borderBottomStyle !== "none") {
+          return `${s.borderBottomWidth} ${s.borderBottomStyle} ${s.borderBottomColor}`;
+        }
+      }
+      if (ancestor.matches('[data-testid="cellInnerDiv"], li, main')) break;
+    }
+    return "";
+  }
+
+  function getVisualProps(sampleStyle) {
+    if (cachedVisualProps) return cachedVisualProps;
+    const props = [];
+    for (let i = 0; i < sampleStyle.length; i++) {
+      const prop = sampleStyle[i];
+      if (SKIP_PHYSICAL_LOGICAL.has(prop) || SKIP_EXPLICIT.has(prop)) continue;
+      if (SKIP_PREFIXES.some((prefix) => prop.startsWith(prefix))) continue;
+      if (prop.startsWith("-webkit-")) {
+        if (!KEEP_WEBKIT.has(prop) && !prop.startsWith("-webkit-mask-")) continue;
+      } else if (prop.startsWith("-")) {
+        continue;
+      }
+      props.push(prop);
+    }
+    cachedVisualProps = props;
+    return props;
+  }
+
+  function createDefaultStyleReader() {
+    const host = document.createElement("div");
+    host.style.cssText = "position:fixed;left:-99999px;top:0;width:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;all:initial;direction:ltr;unicode-bidi:normal;";
+    let root = host;
+    if (typeof host.attachShadow === "function") {
+      root = host.attachShadow({ mode: "closed" });
+    }
+    const baseProbe = document.createElement("div");
+    baseProbe.style.cssText = "all:initial;display:block;direction:ltr;unicode-bidi:normal;";
+    root.append(baseProbe);
+    const mount = document.body || document.documentElement;
+    mount.append(host);
+
+    const baseComputed = getComputedStyle(baseProbe);
+    const visualProps = getVisualProps(baseComputed);
+    const baseValues = Object.create(null);
+    for (const prop of visualProps) {
+      baseValues[prop] = baseComputed.getPropertyValue(prop);
+    }
+
+    const cache = new Map();
+    const svgWrapper = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    root.append(svgWrapper);
+
+    function getDefault(tag, isSvg) {
+      const key = (isSvg ? "svg:" : "") + tag;
+      if (cache.has(key)) return cache.get(key);
+      let el;
+      if (isSvg) {
+        el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        if (tag === "svg") root.append(el);
+        else svgWrapper.append(el);
+      } else {
+        el = document.createElement(tag);
+        baseProbe.append(el);
+      }
+      const computed = getComputedStyle(el);
+      const values = Object.create(null);
+      const uaOverridden = new Set();
+      for (const prop of visualProps) {
+        const val = computed.getPropertyValue(prop);
+        values[prop] = val;
+        if (INHERITED_PROPS.has(prop) && !isSvg && val !== baseValues[prop]) {
+          uaOverridden.add(prop);
+        }
+      }
+      const entry = {
+        values,
+        uaOverridden,
+        width: computed.getPropertyValue("width"),
+        height: computed.getPropertyValue("height")
+      };
+      cache.set(key, entry);
+      return entry;
+    }
+
+    return {
+      visualProps,
+      getDefault,
+      dispose() { host.remove(); }
+    };
+  }
+
+  function snapshotStyleValues(computed, props) {
+    const out = Object.create(null);
+    for (const prop of props) out[prop] = computed.getPropertyValue(prop);
+    return out;
+  }
+
+  function normalizeFragmentUrls(text, into) {
+    if (!text || !text.includes("url(")) return text;
+    const docBase = (typeof location !== "undefined" && location.href ? location.href : "").split("#")[0];
+    return text.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']+))\s*\)/gi, (full, q1, q2, bare) => {
+      const raw = (q1 ?? q2 ?? bare ?? "").trim();
+      const hashIdx = raw.indexOf("#");
+      if (hashIdx < 0) return full;
+      if (hashIdx === 0) {
+        const id = raw.slice(1);
+        if (id) into.add(id);
+        return `url("#${id}")`;
+      }
+      const base = raw.slice(0, hashIdx);
+      const id = raw.slice(hashIdx + 1);
+      if (id && docBase && base === docBase) {
+        into.add(id);
+        return `url("#${id}")`;
+      }
+      return full;
+    });
+  }
+
+  function trackFontFamily(familyText, usedFamilies) {
+    if (!familyText) return;
+    for (const part of familyText.split(",")) {
+      const cleaned = part.trim().replace(/^["']|["']$/g, "").toLowerCase();
+      if (cleaned) usedFamilies.add(cleaned);
+    }
+  }
+
+  function hasVisibleFlowText(el) {
+    for (const child of el.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        if (child.nodeValue && /\S/.test(child.nodeValue)) return true;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const tag = child.tagName?.toUpperCase();
+        if (SKIP_TAGS.has(tag) || tag === "SVG" || tag === "VIDEO" || tag === "CANVAS") continue;
+        if (child.matches?.(TRANSIENT_EXCLUDE)) continue;
+        if (child.textContent && /\S/.test(child.textContent)) return true;
+      }
+    }
+    return false;
+  }
+
+  function buildElementCss({
+    el, computed, parentValues, parentMeta, defaultReader, isRoot, isSvg, wrapperBorderBottom,
+    usedFamilies, referencedIds
+  }) {
+    const tag = isSvg ? el.localName : el.tagName.toLowerCase();
+    const def = defaultReader.getDefault(tag, isSvg);
+    const values = snapshotStyleValues(computed, defaultReader.visualProps);
+    const decls = [];
+
+    const pos = values["position"];
+    const display = values["display"];
+    const transform = values["transform"];
+    const perspective = values["perspective"];
+    const offsetPath = values["offset-path"];
+    const outlineStyle = isRoot ? "none" : computed.getPropertyValue("outline-style");
+    const textDecLine = values["text-decoration-line"];
+    const bgImage = values["background-image"];
+    const color = values["color"];
+    const strokeWidth = values["-webkit-text-stroke-width"];
+    const colRuleStyle = values["column-rule-style"];
+    const textEmpStyle = values["text-emphasis-style"];
+
+    for (const prop of defaultReader.visualProps) {
+      if (!isSvg && SVG_ONLY_PROPS.has(prop)) continue;
+
+      if (isRoot) {
+        if (prop === "margin-top" || prop === "margin-right" || prop === "margin-bottom" || prop === "margin-left") continue;
+        if (pos === "fixed" || pos === "sticky" || pos === "absolute") {
+          if (prop === "position" || prop === "top" || prop === "right" || prop === "bottom" || prop === "left" || prop === "transform") continue;
+        }
+        if (prop === "min-height") continue;
+        if (wrapperBorderBottom && (prop === "border-bottom-width" || prop === "border-bottom-style" || prop === "border-bottom-color")) continue;
+      }
+
+      if (prop === "transform-origin" && transform === "none") continue;
+      if (prop === "perspective-origin" && perspective === "none") continue;
+      if ((prop === "offset-anchor" || prop === "offset-position") && offsetPath === "none") continue;
+      if (prop === "top" || prop === "right" || prop === "bottom" || prop === "left") {
+        if (pos === "static") continue;
+      }
+      if (prop.startsWith("border-") && prop.endsWith("-color")) {
+        const side = prop.slice(7, -6);
+        if (values[`border-${side}-style`] === "none" || values[`border-${side}-width`] === "0px") continue;
+      }
+      if ((prop === "text-decoration-color" || prop === "text-decoration-style" ||
+          prop === "text-decoration-thickness" || prop === "text-underline-offset") &&
+          textDecLine === "none") continue;
+      if (prop === "-webkit-text-fill-color" && values[prop] === color) continue;
+      if (prop === "-webkit-text-stroke-color" && strokeWidth === "0px") continue;
+      if (prop === "column-rule-color" && colRuleStyle === "none") continue;
+      if (prop === "text-emphasis-color" && textEmpStyle === "none") continue;
+      if ((prop === "background-position" || prop === "background-position-x" ||
+          prop === "background-position-y" || prop === "background-size" ||
+          prop === "background-repeat" || prop === "background-origin" ||
+          prop === "background-attachment") && bgImage === "none") continue;
+
+      let val = values[prop];
+      if (!val) continue;
+
+      let baseline;
+      if (isRoot || !parentValues || !INHERITED_PROPS.has(prop) || def.uaOverridden.has(prop)) {
+        baseline = def.values[prop];
+      } else {
+        baseline = parentValues[prop];
+      }
+      if (val === baseline) continue;
+
+      if (prop === "font-family") trackFontFamily(val, usedFamilies);
+      if (val.includes("url(")) val = normalizeFragmentUrls(val, referencedIds);
+      decls.push(`${prop}:${val}`);
+    }
+
+    if (isRoot) {
+      decls.push("margin:0", "outline:none");
+      if (pos === "fixed" || pos === "sticky" || pos === "absolute") {
+        decls.push("position:relative", "top:auto", "right:auto", "bottom:auto", "left:auto", "transform:none");
+      }
+      const w = computed.getPropertyValue("width");
+      const h = computed.getPropertyValue("height");
+      if (w && w !== "auto") decls.push(`width:${w}`);
+      decls.push("height:auto");
+      if (h && h !== "auto" && parseFloat(h) > 0) decls.push(`min-height:${h}`);
+      if (wrapperBorderBottom) decls.push(`border-bottom:${wrapperBorderBottom}`);
+    } else {
+      if (outlineStyle !== "none" && outlineStyle !== "") {
+        decls.push(
+          `outline-style:${outlineStyle}`,
+          `outline-width:${computed.getPropertyValue("outline-width")}`,
+          `outline-color:${computed.getPropertyValue("outline-color")}`,
+          `outline-offset:${computed.getPropertyValue("outline-offset")}`
+        );
+      }
+
+      if (!isSvg && display !== "inline") {
+        const upperTag = el.tagName.toUpperCase();
+        const isReplaced = REPLACED_TAGS.has(upperTag);
+        const hasText = !isReplaced && hasVisibleFlowText(el);
+        const hasBg = bgImage && bgImage !== "none";
+        const hasAspect = values["aspect-ratio"] && values["aspect-ratio"] !== "auto";
+        const overflowY = values["overflow-y"];
+        const w = computed.getPropertyValue("width");
+        const h = computed.getPropertyValue("height");
+        const rect = el.getBoundingClientRect();
+        const isAbs = pos === "absolute" || pos === "fixed";
+
+        let emitWidth = false;
+        if (isReplaced || !hasText || hasBg || hasAspect) {
+          if (!isAbs || values["left"] === "auto" || values["right"] === "auto" || isReplaced) {
+            emitWidth = true;
+          }
+        } else if (isAbs) {
+          emitWidth = values["left"] === "auto" || values["right"] === "auto";
+        } else if (parentMeta?.flexRow) {
+          if (values["flex-grow"] === "0" && rect.width >= parentMeta.contentWidth - 2) {
+            emitWidth = true;
+          }
+        } else if (parentMeta && !parentMeta.isGrid) {
+          const isNarrowColumnBox = (display === "block" || (display === "flex" && values["flex-direction"] === "column")) &&
+            parentMeta.contentWidth > 0 && rect.width < parentMeta.contentWidth - 2 &&
+            values["text-wrap-mode"] !== "nowrap" &&
+            (Boolean(el.querySelector("img, video, canvas, svg")) || values["max-width"] !== "none");
+          if (isNarrowColumnBox) emitWidth = true;
+        }
+        if (emitWidth && w && w !== "auto" && w !== def.width) decls.push(`width:${w}`);
+
+        if (isReplaced || !hasText || hasBg || hasAspect) {
+          if (!hasText && parseFloat(values["flex-grow"]) > 0 && parentMeta?.flexCol) {
+            if (h && h !== "auto" && parseFloat(h) > 0) decls.push(`min-height:${h}`);
+          } else if (!isAbs || values["top"] === "auto" || values["bottom"] === "auto" || isReplaced) {
+            if (h && h !== "auto" && h !== def.height) decls.push(`height:${h}`);
+          }
+        } else if (isAbs && (values["top"] === "auto" || values["bottom"] === "auto")) {
+          if (h && h !== "auto" && h !== def.height) decls.push(`height:${h}`);
+        } else if ((overflowY === "hidden" || overflowY === "clip") && h && h !== "auto" && parseFloat(h) > 0) {
+          if (values["white-space-collapse"] === "collapse" && values["text-wrap-mode"] === "nowrap") {
+            decls.push(`height:${h}`);
+          } else if (values["min-height"] === "0px" || values["min-height"] === "auto") {
+            decls.push(`min-height:${h}`);
+          }
+        }
+      } else if (isSvg && el.localName === "svg") {
+        const w = computed.getPropertyValue("width");
+        const h = computed.getPropertyValue("height");
+        if (w && w !== "auto") decls.push(`width:${w}`);
+        if (h && h !== "auto") decls.push(`height:${h}`);
+      }
+    }
+
+    const parentContentWidth = Math.max(0, el.getBoundingClientRect().width -
+      parseFloat(values["padding-left"] || 0) - parseFloat(values["padding-right"] || 0) -
+      parseFloat(values["border-left-width"] || 0) - parseFloat(values["border-right-width"] || 0));
+    const isFlex = display === "flex" || display === "inline-flex";
+    const flexDir = values["flex-direction"];
+    const meta = {
+      contentWidth: parentContentWidth,
+      flexRow: isFlex && (flexDir === "row" || flexDir === "row-reverse"),
+      flexCol: isFlex && (flexDir === "column" || flexDir === "column-reverse"),
+      isGrid: display === "grid" || display === "inline-grid"
+    };
+
+    return { cssText: decls.join(";"), values, meta };
+  }
+
+  function buildPseudoCss(pseudoStyle, parentValues, defaultReader, usedFamilies, referencedIds) {
+    const content = pseudoStyle.getPropertyValue("content");
+    if (!content || content === "none" || content === "normal") return "";
+    const display = pseudoStyle.getPropertyValue("display");
+    if (display === "none") return "";
+
+    const def = defaultReader.getDefault("span", false);
+    const decls = [`content:${content}`];
+    const pos = pseudoStyle.getPropertyValue("position");
+    const transform = pseudoStyle.getPropertyValue("transform");
+    const bgImage = pseudoStyle.getPropertyValue("background-image");
+    const textDecLine = pseudoStyle.getPropertyValue("text-decoration-line");
+    const color = pseudoStyle.getPropertyValue("color");
+
+    for (const prop of defaultReader.visualProps) {
+      if (SVG_ONLY_PROPS.has(prop)) continue;
+      if (prop === "transform-origin" && transform === "none") continue;
+      if ((prop === "top" || prop === "right" || prop === "bottom" || prop === "left") && pos === "static") continue;
+      if ((prop === "text-decoration-color" || prop === "text-decoration-style" ||
+          prop === "text-decoration-thickness" || prop === "text-underline-offset") && textDecLine === "none") continue;
+      if (prop === "-webkit-text-fill-color" && pseudoStyle.getPropertyValue(prop) === color) continue;
+      if ((prop === "background-position" || prop === "background-position-x" ||
+          prop === "background-position-y" || prop === "background-size" ||
+          prop === "background-repeat" || prop === "background-origin" ||
+          prop === "background-attachment") && bgImage === "none") continue;
+      if (prop.startsWith("border-") && prop.endsWith("-color")) {
+        const side = prop.slice(7, -6);
+        if (pseudoStyle.getPropertyValue(`border-${side}-style`) === "none" ||
+            pseudoStyle.getPropertyValue(`border-${side}-width`) === "0px") continue;
+      }
+
+      let val = pseudoStyle.getPropertyValue(prop);
+      if (!val) continue;
+      const baseline = parentValues && INHERITED_PROPS.has(prop) ? parentValues[prop] : def.values[prop];
+      if (val === baseline) continue;
+      if (prop === "font-family") trackFontFamily(val, usedFamilies);
+      if (val.includes("url(")) val = normalizeFragmentUrls(val, referencedIds);
+      decls.push(`${prop}:${val}`);
+    }
+
+    const w = pseudoStyle.getPropertyValue("width");
+    const h = pseudoStyle.getPropertyValue("height");
+    if (w && w !== "auto" && (display !== "inline" || content === '""' || content === "''")) decls.push(`width:${w}`);
+    if (h && h !== "auto" && (display !== "inline" || content === '""' || content === "''")) decls.push(`height:${h}`);
+    return decls.join(";");
+  }
+
+  function captureVideoFrame(video) {
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return "";
+    try {
+      const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight));
+      const width = Math.max(1, Math.round(video.videoWidth * scale));
+      const height = Math.max(1, Math.round(video.videoHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext("2d").drawImage(video, 0, 0, width, height);
+      const url = canvas.toDataURL("image/jpeg", 0.92);
+      canvas.width = canvas.height = 0;
+      return /^data:image\/jpeg;base64,/.test(url) ? url : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function captureCanvasImage(sourceEl, mime = "image/png", quality) {
+    const width = sourceEl.naturalWidth || sourceEl.width;
+    const height = sourceEl.naturalHeight || sourceEl.height;
+    if (!width || !height) return "";
+    try {
+      const scale = Math.min(1, 1600 / Math.max(width, height));
+      const w = Math.max(1, Math.round(width * scale));
+      const h = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext("2d").drawImage(sourceEl, 0, 0, w, h);
+      const url = canvas.toDataURL(mime, quality);
+      canvas.width = canvas.height = 0;
+      return url.startsWith("data:image/") ? url : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function collectUsedFonts(usedFamilies) {
+    if (!usedFamilies.size) return [];
+    const loadedFamilies = new Set();
+    try {
+      for (const face of document.fonts || []) {
+        if (face.status === "loaded" && face.family) {
+          loadedFamilies.add(face.family.trim().replace(/^["']|["']$/g, "").toLowerCase());
+        }
+      }
+    } catch { /* document.fonts unavailable */ }
+
+    const fonts = [];
+    const seen = new Set();
+    const urlPattern = /url\(\s*["']?([^"')\s]+)["']?\s*\)(?:\s*format\(\s*["']?([^"')\s]+)["']?\s*\))?/gi;
+    try {
+      function visitRules(rules, base) {
+        if (!rules) return;
+        for (const rule of rules) {
+          if (rule.type === 5) {
+            const family = rule.style?.getPropertyValue("font-family")?.trim().replace(/^["']|["']$/g, "");
+            if (!family) continue;
+            const lower = family.toLowerCase();
+            if (!usedFamilies.has(lower)) continue;
+            if (loadedFamilies.size && !loadedFamilies.has(lower)) continue;
+
+            const srcText = rule.style.getPropertyValue("src") || "";
+            let pickedUrl = "";
+            let pickedFormat = "";
+            urlPattern.lastIndex = 0;
+            let match;
+            while ((match = urlPattern.exec(srcText))) {
+              const candidate = match[1];
+              const format = (match[2] || "").toLowerCase();
+              if (format && !["woff2", "woff", "truetype", "opentype"].includes(format)) continue;
+              let resolved = "";
+              try {
+                const parsed = new URL(candidate, base);
+                if (parsed.protocol === "https:" && isAllowedAssetHost(parsed.hostname) &&
+                    !parsed.port && !parsed.username && !parsed.password) {
+                  parsed.hash = "";
+                  resolved = parsed.href;
+                }
+              } catch { /* ignore invalid font url */ }
+              if (!resolved) continue;
+              pickedUrl = resolved;
+              pickedFormat = format || (resolved.includes(".woff2") ? "woff2" : resolved.includes(".woff") ? "woff" : "");
+              if (pickedFormat === "woff2") break;
+            }
+            if (!pickedUrl) continue;
+            const weight = rule.style.getPropertyValue("font-weight") || "normal";
+            const style = rule.style.getPropertyValue("font-style") || "normal";
+            const unicodeRange = rule.style.getPropertyValue("unicode-range") || "";
+            const key = `${lower}|${weight}|${style}|${pickedUrl}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            fonts.push({ family, src: pickedUrl, format: pickedFormat, weight, style, unicodeRange });
+            if (fonts.length >= MAX_FONTS) return true;
+          } else if (rule.cssRules) {
+            if (visitRules(rule.cssRules, base)) return true;
+          }
+        }
+        return false;
+      }
+
+      for (const sheet of document.styleSheets || []) {
+        let rules;
+        try { rules = sheet.cssRules; } catch { continue; }
+        if (visitRules(rules, sheet.href || location.href)) return fonts;
+      }
+    } catch { /* stylesheet enumeration failed */ }
+    return fonts;
+  }
+
+  function captureCardRender(article, embeddedQuoteFrame) {
+    const cardBox = resolvePostBox(article);
+    if (!cardBox) return null;
+    const background = xShotReadPostBackground(cardBox);
+    const wrapperBorderBottom = resolveWrapperBorderBottom(cardBox);
+    const cardRect = cardBox.getBoundingClientRect();
+
+    const styleIndex = new Map();
+    const styles = [];
+    const pseudos = [];
+    const usedFamilies = new Set();
+    const definedIds = new Set();
+    const referencedIds = new Set();
+    let nextPseudoId = 1;
+
+    function internStyle(cssText) {
+      if (!cssText) return undefined;
+      let idx = styleIndex.get(cssText);
+      if (idx === undefined) {
+        idx = styles.length;
+        styles.push(cssText);
+        styleIndex.set(cssText, idx);
+      }
+      return idx;
+    }
+
+    const defaultReader = createDefaultStyleReader();
+    let rootNode = null;
+    const defs = [];
+    try {
+      function serializeNode(node, parentValues, parentMeta, inSvg, isRoot, forceInclude = false) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          return node.nodeValue || "";
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return null;
+
+        const upperTag = node.tagName.toUpperCase();
+        if (SKIP_TAGS.has(upperTag)) return null;
+        if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
+
+        const isSvg = inSvg || node.namespaceURI === "http://www.w3.org/2000/svg" || upperTag === "SVG";
+        const tag = isSvg ? node.localName : node.tagName.toLowerCase();
+        const computed = getComputedStyle(node);
+        const computedDisplay = computed.display || computed.getPropertyValue("display");
+        const computedPos = computed.position || computed.getPropertyValue("position");
+        if (!forceInclude && computedDisplay === "none" && !(isSvg && SVG_DEF_TAGS.has(tag))) return null;
+        if (!isRoot && !forceInclude && !isSvg && computedPos === "fixed") return null;
+
+        const elId = node.getAttribute?.("id");
+        if (elId) definedIds.add(elId);
+
+        const { cssText, values, meta } = buildElementCss({
+          el: node, computed, parentValues, parentMeta, defaultReader,
+          isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
+          usedFamilies, referencedIds
+        });
+        const sIdx = internStyle(cssText);
+
+        let pseudoId;
+        if (!isSvg && typeof getComputedStyle === "function") {
+          for (const kind of ["before", "after"]) {
+            let pStyle = null;
+            try { pStyle = getComputedStyle(node, `::${kind}`); } catch { /* ignore */ }
+            if (!pStyle) continue;
+            const pCss = buildPseudoCss(pStyle, values, defaultReader, usedFamilies, referencedIds);
+            if (!pCss) continue;
+            if (!pseudoId) pseudoId = nextPseudoId++;
+            pseudos.push([pseudoId, kind, internStyle(pCss)]);
+          }
+        }
+
+        if (upperTag === "VIDEO") {
+          const poster = assetUrl(node.getAttribute("poster"));
+          const frame = captureVideoFrame(node);
+          const src = frame || poster;
+          if (src) {
+            const out = { t: "img", a: { src, alt: node.getAttribute("aria-label") || "视频画面" } };
+            if (sIdx !== undefined) out.s = sIdx;
+            if (pseudoId !== undefined) out.p = pseudoId;
+            if (poster && MEDIA_PATH.test(poster)) out.m = 1;
+            return out;
+          }
+          const fallback = { t: "div" };
+          if (sIdx !== undefined) fallback.s = sIdx;
+          if (pseudoId !== undefined) fallback.p = pseudoId;
+          return fallback;
+        }
+
+        if (upperTag === "CANVAS") {
+          const src = captureCanvasImage(node);
+          if (src) {
+            const out = { t: "img", a: { src, alt: node.getAttribute("aria-label") || "" } };
+            if (sIdx !== undefined) out.s = sIdx;
+            if (pseudoId !== undefined) out.p = pseudoId;
+            return out;
+          }
+          const fallback = { t: "div" };
+          if (sIdx !== undefined) fallback.s = sIdx;
+          return fallback;
+        }
+
+        const out = { t: tag };
+        if (isSvg) out.n = 1;
+        if (sIdx !== undefined) out.s = sIdx;
+        if (pseudoId !== undefined) out.p = pseudoId;
+        if (node === embeddedQuoteFrame) out.q = 1;
+
+        const attrs = {};
+        if (isSvg) {
+          for (const attrName of SVG_ATTRS) {
+            let attrVal = node.getAttribute(attrName);
+            if (attrVal == null) continue;
+            if (attrVal.includes("url(")) attrVal = normalizeFragmentUrls(attrVal, referencedIds);
+            attrs[attrName] = attrVal;
+          }
+          const hrefVal = node.getAttribute("href") ?? node.getAttribute("xlink:href");
+          if (hrefVal != null) {
+            if (hrefVal.startsWith("#")) {
+              referencedIds.add(hrefVal.slice(1));
+              attrs.href = hrefVal;
+            } else if (tag === "image") {
+              const safeHref = assetUrl(hrefVal);
+              if (safeHref) attrs.href = safeHref;
+            }
+          }
+          if (tag === "svg") {
+            const svgRect = node.getBoundingClientRect();
+            if (!attrs.width && svgRect.width > 0) attrs.width = String(Math.round(svgRect.width * 100) / 100);
+            if (!attrs.height && svgRect.height > 0) attrs.height = String(Math.round(svgRect.height * 100) / 100);
+          }
+        } else if (upperTag === "IMG") {
+          const computedOpacity = computed.getPropertyValue("opacity") || computed.opacity;
+          const computedVisibility = computed.getPropertyValue("visibility") || computed.visibility;
+          const isOpaque = computedOpacity !== "0" && computedVisibility !== "hidden";
+          let src = isOpaque ? imageUrl(node) : "";
+          if (isOpaque && !src && node.complete && node.naturalWidth > 0) src = captureCanvasImage(node);
+          if (src) attrs.src = src;
+          const alt = node.getAttribute("alt");
+          if (alt) attrs.alt = alt;
+          if (node.naturalWidth > 0) attrs.width = String(node.naturalWidth);
+          if (node.naturalHeight > 0) attrs.height = String(node.naturalHeight);
+          if (isOpaque && src && (node.closest(PHOTO) || MEDIA_PATH.test(src)) && !node.closest(AVATAR)) out.m = 1;
+        } else {
+          for (const attrName of ["alt", "dir", "lang", "title", "type"]) {
+            const attrVal = node.getAttribute(attrName);
+            if (attrVal) attrs[attrName] = attrVal;
+          }
+          if (upperTag === "PROGRESS") {
+            if (node.hasAttribute("value")) attrs.value = String(node.value);
+            if (node.hasAttribute("max")) attrs.max = String(node.max);
+          } else if (upperTag === "INPUT") {
+            if (node.checked) attrs.checked = "";
+            if (node.value) attrs.value = node.value;
+            if (node.disabled) attrs.disabled = "";
+          }
+        }
+        if (Object.keys(attrs).length) out.a = attrs;
+
+        if (upperTag !== "IMG" && upperTag !== "INPUT" && upperTag !== "BR" && upperTag !== "HR") {
+          const children = [];
+          function appendChildrenFrom(nodeList) {
+            for (const child of nodeList) {
+              if (child.nodeType === Node.ELEMENT_NODE && child.tagName.toUpperCase() === "SLOT" &&
+                  typeof child.assignedNodes === "function") {
+                appendChildrenFrom(child.assignedNodes({ flatten: true }));
+                continue;
+              }
+              const serialized = serializeNode(child, values, meta, isSvg, false, forceInclude);
+              if (serialized !== null && serialized !== "") children.push(serialized);
+            }
+          }
+          if (node.shadowRoot) {
+            appendChildrenFrom(node.shadowRoot.childNodes);
+          } else {
+            appendChildrenFrom(node.childNodes);
+          }
+          if (children.length) out.c = children;
+        }
+
+        return out;
+      }
+
+      rootNode = serializeNode(cardBox, null, null, false, true, false);
+
+      const processedDefs = new Set();
+      const pendingDefs = Array.from(referencedIds).filter((id) => !definedIds.has(id));
+      while (pendingDefs.length && defs.length < MAX_DEFS) {
+        const refId = pendingDefs.shift();
+        if (!refId || processedDefs.has(refId)) continue;
+        processedDefs.add(refId);
+        const target = document.getElementById(refId);
+        if (!target || cardBox.contains(target)) continue;
+        if (target.namespaceURI !== "http://www.w3.org/2000/svg" && !target.closest("svg")) continue;
+        const beforeRefs = new Set(referencedIds);
+        const serializedDef = serializeNode(target, null, null, true, false, true);
+        if (serializedDef && typeof serializedDef === "object") {
+          defs.push(serializedDef);
+          for (const extra of referencedIds) {
+            if (!definedIds.has(extra) && !processedDefs.has(extra) && !beforeRefs.has(extra)) {
+              pendingDefs.push(extra);
+            }
+          }
+        }
+      }
+    } finally {
+      defaultReader.dispose();
+    }
+
+    if (!rootNode) return null;
+    const computedWidth = Math.ceil(cardRect.width) || Math.ceil(parseFloat(getComputedStyle(cardBox).width) || 0) || 600;
+    return {
+      width: computedWidth,
+      background,
+      root: rootNode,
+      styles,
+      pseudos,
+      defs,
+      fonts: collectUsedFonts(usedFamilies)
+    };
+  }
+
+  function readCard(root, frame, withRender = !frame) {
     const article = root.closest("article");
     const embedded = quoteFrame(root);
     const own = (selector) => Array.from(root.querySelectorAll(selector)).filter((node) =>
@@ -226,7 +1117,7 @@
       bodies.find((node) => body?.lang && node.lang && node.lang !== body.lang && !body.contains(node));
     const links = own('a[href*="/status/"]').filter((link) => !link.closest(BODY));
     const id = cardId(root, frame, links);
-    const statusLinks = links.filter((link) => id && xShotStatusId(link.getAttribute("href")) === id);
+    const statusLinks = links.filter((link) => id && statusIdFromHref(link.getAttribute("href")) === id);
     const permalink = statusLinks[0]?.getAttribute("href") || framePermalink(frame) || root.parentElement?.getAttribute("data-href");
     const timestamp = own("time")[0];
     const time = compactText(timestamp) || timestamp?.getAttribute("datetime") || compactText(statusLinks.find((link) => !link.closest(HIDDEN)));
@@ -234,7 +1125,7 @@
     const text = readText(body, more);
     const entries = readMedia(own, root, id);
     const images = mediaImages(entries);
-    const quote = embedded && readCard(embedded.matches("article") ? embedded : embedded.querySelector("article") || embedded, embedded);
+    const quote = embedded && readCard(embedded.matches("article") ? embedded : embedded.querySelector("article") || embedded, embedded, false);
     const emptyBody = !text && !images.length && !quote;
     const reply = Boolean(own(REPLY_CONTEXT)[0]) || Boolean(body && own("div[dir]").some((node) =>
       !node.contains(body) && (node.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING) &&
@@ -245,22 +1136,14 @@
       needsLoad: Boolean(more || emptyBody || entries.some((entry) => !entry.src || entry.scroller)),
       reply
     };
-    return { root, post, more, quote, entries, readEntries: () => readMedia(own, root, id) };
+    if (!frame && withRender) {
+      post.render = captureCardRender(article || root, embedded);
+    }
+    return { root, embedded, post, more, quote, entries, readEntries: () => readMedia(own, root, id) };
   }
 
   function xShotReadPost(article) {
-    return readCard(article).post;
-  }
-
-  function xShotReadPostTheme() {
-    for (const element of [document.querySelector('[data-testid="primaryColumn"], main'), document.body, document.documentElement]) {
-      if (!element) continue;
-      const color = getComputedStyle(element).backgroundColor;
-      if (!/^rgba?\(/.test(color)) continue;
-      const [red, green, blue, alpha = 1] = color.match(/[\d.]+/g).map(Number);
-      if (alpha >= 0.5) return red * 0.2126 + green * 0.7152 + blue * 0.0722 < 128 ? "dark" : "light";
-    }
-    return getComputedStyle(document.documentElement).colorScheme === "dark" ? "dark" : "light";
+    return readCard(article, undefined, true).post;
   }
 
   function pause(milliseconds, signal) {
@@ -309,6 +1192,39 @@
     });
   }
 
+  function xShotWaitForCardImages(article, signal, timeout = 1500) {
+    signal?.throwIfAborted();
+    if (!article) return Promise.resolve();
+    const pending = Array.from(article.querySelectorAll("img"))
+      .filter((img) => img.getClientRects().length && !img.complete);
+    if (!pending.length) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const remaining = new Set(pending);
+      let timer;
+      function done() {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        for (const img of pending) {
+          img.removeEventListener("load", settled);
+          img.removeEventListener("error", settled);
+        }
+        if (signal?.aborted) reject(signal.reason);
+        else resolve();
+      }
+      function abort() { done(); }
+      function settled(event) {
+        remaining.delete(event.target);
+        if (!remaining.size) done();
+      }
+      timer = setTimeout(done, timeout);
+      signal?.addEventListener("abort", abort, { once: true });
+      for (const img of pending) {
+        img.addEventListener("load", settled);
+        img.addEventListener("error", settled);
+      }
+    });
+  }
+
   async function scanCarousel(card, scroller, deadline, signal) {
     scroller.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
     const slots = new Map();
@@ -344,8 +1260,6 @@
       for (let pass = 0; pass < 30 && scroller.isConnected && performance.now() < deadline; pass++) {
         signal.throwIfAborted();
         scroller.scrollTo({ left: direction * position, behavior: "instant" });
-        // A hidden tab can delay scroll and image callbacks. Wait for the current slide's
-        // media to appear, with the timer covering a stalled or unsupported lazy loader.
         await waitForMediaChange(scroller, () => collect(card.readEntries()),
           Math.min(900, Math.max(0, deadline - performance.now())), signal);
         if (!scroller.isConnected) break;
@@ -354,7 +1268,6 @@
         const visibleAsset = collect(card.readEntries());
         if (Math.abs(actual - position) > 2 || !scroller.clientWidth) break;
         if (actual >= maximum - 1) {
-          // A virtualized last slide may have no element in the collected slots yet.
           reachedEnd = visibleAsset;
           break;
         }
@@ -369,7 +1282,48 @@
     return { entries, incomplete: !reachedEnd || entries.some((entry) => !entry.src) };
   }
 
-  async function completeMedia(card, initial, deadline, signal) {
+  function findCarouselMediaBlock(scroller, article) {
+    let block = scroller;
+    while (block.parentElement && block.parentElement !== article) {
+      const parent = block.parentElement;
+      if (parent.querySelector(`${BODY}, [role="group"]`)) break;
+      block = parent;
+    }
+    if (block === article || block.matches(BODY) || block.querySelector(`${BODY}, [role="group"]`)) {
+      return scroller;
+    }
+    return block;
+  }
+
+  function buildTemporaryGallery(items) {
+    const gallery = document.createElement("div");
+    gallery.style.cssText = [
+      "display:grid",
+      `grid-template-columns:${items.length === 1 ? "minmax(0,1fr)" : "repeat(2,minmax(0,1fr))"}`,
+      "gap:2px",
+      "width:100%",
+      "margin-top:12px",
+      "overflow:hidden",
+      "border-radius:16px",
+      "background:#000"
+    ].join(";");
+    items.forEach((item, index) => {
+      const cell = document.createElement("div");
+      cell.style.cssText = "display:flex;align-items:center;justify-content:center;min-width:0;background:#000";
+      if (items.length === 3 && index === 0) cell.style.gridColumn = "1 / -1";
+      const image = document.createElement("img");
+      image.src = item.src;
+      image.alt = item.alt || "帖子图片";
+      image.style.cssText = "display:block;width:100%;height:auto;max-width:100%;object-fit:contain";
+      const rect = item.node?.getBoundingClientRect?.();
+      if (rect?.width > 0 && rect?.height > 0) image.style.aspectRatio = `${rect.width} / ${rect.height}`;
+      cell.append(image);
+      gallery.append(cell);
+    });
+    return gallery;
+  }
+
+  async function completeMedia(card, initial, deadline, signal, expansions = null) {
     const entries = [];
     const visited = new Set();
     let incomplete = Boolean(card.more || !card.root.isConnected);
@@ -382,12 +1336,17 @@
         const scan = await scanCarousel(card, entry.scroller, deadline, signal);
         entries.push(...scan.entries);
         incomplete ||= scan.incomplete;
+        if (expansions) {
+          const validItems = scan.entries.filter((item) => item.src);
+          if (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video"))) {
+            expansions.push({ scroller: entry.scroller, items: validItems });
+          }
+        }
       }
     }
     const photos = mediaImages(entries);
-    // Re-rendering the detail or a virtualized slide can remove media that was already visible.
     const images = mediaImages([...photos, ...(initial?.post.images || [])]);
-    const quote = card.quote ? await completeMedia(card.quote, initial?.quote, deadline, signal) : initial?.post.quote || null;
+    const quote = card.quote ? await completeMedia(card.quote, initial?.quote, deadline, signal, null) : initial?.post.quote || null;
     signal.throwIfAborted();
     return { ...card.post, images, quote, needsLoad: incomplete || (!card.post.text && !images.length && !quote) };
   }
@@ -395,17 +1354,18 @@
   async function xShotLoadPost(article, signal) {
     signal.throwIfAborted();
     const deadline = performance.now() + WORK_TIMEOUT;
-    const initial = readCard(article);
+    const initial = readCard(article, undefined, false);
     let card = initial;
     function refresh() {
       if (!article.isConnected && initial.post.id) {
         const replacement = Array.from(document.querySelectorAll("article")).find((candidate) =>
-          !candidate.parentElement?.closest("article, [data-slot=embedded-tweet-frame]") && getStatusId(candidate) === initial.post.id);
+          !candidate.parentElement?.closest("article, [data-slot=embedded-tweet-frame]") && readArticleId(candidate) === initial.post.id);
         if (replacement) article = replacement;
       }
-      return article.isConnected ? readCard(article) : card;
+      return article.isConnected ? readCard(article, undefined, false) : card;
     }
     const viewport = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
+    const expandedTemporarily = [];
     try {
       for (let depth = 0; cardAtDepth(card, depth) && performance.now() < deadline; depth++) {
         const control = cardAtDepth(card, depth).more;
@@ -431,11 +1391,32 @@
         }, Math.min(900, Math.max(0, deadline - performance.now())), signal);
         card = refresh();
       }
-      return await completeMedia(card, initial, deadline, signal);
+      const expansions = [];
+      const post = await completeMedia(card, initial, deadline, signal, expansions);
+      for (const { scroller, items } of expansions) {
+        if (!scroller.isConnected || !card.root.contains(scroller)) continue;
+        const mediaBlock = findCarouselMediaBlock(scroller, card.root);
+        const gallery = buildTemporaryGallery(items);
+        const hadVideo = Boolean(mediaBlock.querySelector("video"));
+        const prevDisplay = mediaBlock.style.display;
+        if (!hadVideo) mediaBlock.style.display = "none";
+        mediaBlock.insertAdjacentElement("afterend", gallery);
+        expandedTemporarily.push({ mediaBlock, gallery, hadVideo, prevDisplay });
+      }
+      if (card.root.isConnected) {
+        await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())));
+      }
+      signal.throwIfAborted();
+      post.render = card.root.isConnected ? captureCardRender(card.root, card.embedded) : null;
+      return post;
     } finally {
+      for (const { mediaBlock, gallery, hadVideo, prevDisplay } of expandedTemporarily) {
+        gallery.remove();
+        if (!hadVideo) mediaBlock.style.display = prevDisplay;
+      }
       if (window.scrollY !== viewport.top || window.scrollX !== viewport.left) window.scrollTo(viewport);
     }
   }
 
-  Object.assign(globalThis, { xShotReadPost, xShotReadPostTheme, xShotLoadPost });
+  Object.assign(globalThis, { xShotReadPost, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost, xShotWaitForCardImages });
 })();

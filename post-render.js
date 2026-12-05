@@ -3,11 +3,32 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const MAX_PIXELS = 100_000_000;
   const OUTPUT_SCALE = 2;
   const IMAGE_TIMEOUT = 12_000;
-  const MEDIA_HOSTS = new Set(["pbs.twimg.com", "abs.twimg.com"]);
+  const FONT_TIMEOUT = 5_000;
+  const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const METRIC_LABELS = new Map([
     ["reply", "回复"], ["repost", "转发"], ["like", "喜欢"], ["view", "浏览"], ["bookmark", "书签"]
   ]);
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const BLOCKED_TAGS = new Set([
+    "script", "iframe", "object", "embed", "link", "meta", "base",
+    "style", "noscript", "foreignobject", "animate", "animatetransform",
+    "animatemotion", "set", "handler", "audio", "video"
+  ]);
+  const HTML_ATTRS = new Set(["alt", "dir", "lang", "title", "type", "value", "max", "checked", "disabled"]);
+  const SVG_ATTRS = new Set([
+    "viewBox", "preserveAspectRatio", "d", "cx", "cy", "r", "rx", "ry",
+    "x", "y", "x1", "y1", "x2", "y2", "dx", "dy", "width", "height",
+    "points", "transform", "gradientUnits", "gradientTransform",
+    "patternUnits", "patternTransform", "clipPathUnits", "maskUnits",
+    "maskContentUnits", "spreadMethod", "offset", "stop-color", "stop-opacity",
+    "fill", "fill-rule", "fill-opacity", "stroke", "stroke-width",
+    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+    "stroke-dasharray", "stroke-dashoffset", "stroke-opacity",
+    "opacity", "clip-path", "mask", "filter", "id"
+  ]);
+  const VALID_TAG = /^[a-zA-Z][a-zA-Z0-9-]*$/;
+  const SAFE_DATA_IMAGE = /^data:image\/(?:png|apng|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)[;,]/i;
+
   const STYLE = `
 .x-shot-share-sheet {
   --surface: #f2f5f7;
@@ -112,20 +133,32 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return element;
   }
 
+  function isAllowedHost(hostname) {
+    const host = (hostname || "").toLowerCase();
+    return host === "x.com" || host === "www.x.com" ||
+      host === "twitter.com" || host === "www.twitter.com" ||
+      host === "twimg.com" || host.endsWith(".twimg.com");
+  }
+
+  function isTwimgHost(hostname) {
+    const host = (hostname || "").toLowerCase();
+    return host === "twimg.com" || host.endsWith(".twimg.com");
+  }
+
   function rasterUrl(source) {
     if (typeof source !== "string") throw new Error("配图地址不可用");
     const url = new URL(source);
-    if (url.protocol === "data:" && /^data:image\/(?:png|apng|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)[;,]/i.test(url.href)) {
+    if (url.protocol === "data:" && SAFE_DATA_IMAGE.test(url.href)) {
       return url.href;
     }
-    if (url.protocol === "https:" && MEDIA_HOSTS.has(url.hostname) && !url.username && !url.password && !url.port) {
+    if (url.protocol === "https:" && isAllowedHost(url.hostname) && !url.username && !url.password && !url.port) {
       return url.href;
     }
     throw new Error("配图地址不可用");
   }
 
-  async function rasterMime(blob) {
-    const bytes = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+  async function rasterMime(blob, allowSvg = false) {
+    const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
     const header = String.fromCharCode(...bytes);
     if (header.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
     if (header.startsWith("\xff\xd8\xff")) return "image/jpeg";
@@ -134,7 +167,17 @@ globalThis.xShotRenderPostSnapshot = (() => {
     if (header.slice(4, 8) === "ftyp" && /avif|avis/.test(header.slice(8))) return "image/avif";
     if (header.startsWith("BM")) return "image/bmp";
     if (header.startsWith("\0\0\x01\0")) return "image/x-icon";
+    if (allowSvg && /^\s*(?:<\?xml[\s\S]*?)?<svg\b/i.test(header)) return "image/svg+xml";
     throw new Error("配图不是可用的位图");
+  }
+
+  function fontMime(bytes) {
+    const header = String.fromCharCode(...bytes.slice(0, 4));
+    if (header === "wOF2") return "font/woff2";
+    if (header === "wOFF") return "font/woff";
+    if (header === "OTTO") return "font/otf";
+    if (bytes[0] === 0 && bytes[1] === 1 && bytes[2] === 0 && bytes[3] === 0) return "font/ttf";
+    return "";
   }
 
   function blobDataUrl(blob, signal) {
@@ -178,9 +221,27 @@ globalThis.xShotRenderPostSnapshot = (() => {
     });
   }
 
-  async function loadRaster(source, signal) {
+  function rasterizeSvgImage(image) {
+    const natW = image.naturalWidth || 72;
+    const natH = image.naturalHeight || 72;
+    const targetMax = Math.max(72, Math.min(256, Math.max(natW, natH)));
+    const scale = targetMax / Math.max(natW, natH);
+    const width = Math.max(1, Math.round(natW * scale));
+    const height = Math.max(1, Math.round(natH * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL("image/png");
+    canvas.width = canvas.height = 0;
+    return { dataUrl, width: natW, height: natH };
+  }
+
+  async function loadRaster(source, signal, allowSvg = false) {
     signal.throwIfAborted();
     const url = rasterUrl(source);
+    const isRemote = url.startsWith("https://");
     const request = new AbortController();
     const abort = () => request.abort(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
@@ -192,10 +253,60 @@ globalThis.xShotRenderPostSnapshot = (() => {
       });
       if (!response.ok) throw new Error("配图请求失败");
       const blob = await response.blob();
-      const mime = await rasterMime(blob);
+      const svgAllowed = allowSvg && isRemote && isTwimgHost(new URL(url).hostname);
+      const mime = await rasterMime(blob, svgAllowed);
       const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
       const image = await loadImage(dataUrl, request.signal);
+      if (mime === "image/svg+xml") return rasterizeSvgImage(image);
       return { dataUrl, width: image.naturalWidth, height: image.naturalHeight };
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
+  function sanitizeCssToken(value) {
+    return String(value || "").replace(/[;{}<>\r\n]/g, "").trim();
+  }
+
+  async function loadFontRule(font, signal) {
+    signal.throwIfAborted();
+    let parsed;
+    try {
+      parsed = new URL(font?.src);
+    } catch {
+      return "";
+    }
+    if (parsed.protocol !== "https:" || !isAllowedHost(parsed.hostname) || parsed.port || parsed.username || parsed.password) {
+      return "";
+    }
+    const request = new AbortController();
+    const abort = () => request.abort(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => request.abort(new DOMException("字体加载超时", "TimeoutError")), FONT_TIMEOUT);
+    try {
+      const response = await fetch(parsed.href, {
+        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
+      });
+      if (!response.ok) return "";
+      const blob = await response.blob();
+      const header = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+      const mime = fontMime(header);
+      if (!mime) return "";
+      const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
+      const family = sanitizeCssToken(font.family).replace(/["']/g, "");
+      if (!family) return "";
+      const weight = sanitizeCssToken(font.weight) || "normal";
+      const style = sanitizeCssToken(font.style) || "normal";
+      const unicodeRange = sanitizeCssToken(font.unicodeRange);
+      const formatHint = mime === "font/woff2" ? ' format("woff2")'
+        : mime === "font/woff" ? ' format("woff")'
+        : mime === "font/ttf" ? ' format("truetype")'
+        : mime === "font/otf" ? ' format("opentype")' : "";
+      return `@font-face{font-family:"${family}";src:url("${dataUrl}")${formatHint};font-weight:${weight};font-style:${style};${unicodeRange ? `unicode-range:${unicodeRange};` : ""}}`;
+    } catch {
+      signal.throwIfAborted();
+      return "";
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
@@ -274,6 +385,289 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return card;
   }
 
+  function sanitizeCssDeclarations(cssText) {
+    return String(cssText || "")
+      .replace(/<\/?style/gi, "")
+      .replace(/@import\b[^;]*;?/gi, "")
+      .replace(/expression\s*\([^)]*\)/gi, "none")
+      .replace(/(?:behavior|-moz-binding)\s*:[^;]*(?:;|$)/gi, "");
+  }
+
+  async function rewriteCssText(cssText, load, signal, prefix) {
+    const cleaned = sanitizeCssDeclarations(cssText);
+    if (!cleaned.includes("url(")) return cleaned;
+    const urlPattern = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']+))\s*\)/gi;
+    const matches = Array.from(cleaned.matchAll(urlPattern));
+    if (!matches.length) return cleaned;
+
+    const replacements = await Promise.all(matches.map(async (match) => {
+      const raw = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+      if (!raw) return "none";
+      if (raw.startsWith("#")) {
+        const frag = raw.slice(1).replace(/["<>]/g, "");
+        return frag ? `url("#${prefix}_${frag}")` : "none";
+      }
+      if (raw.startsWith("data:")) {
+        return SAFE_DATA_IMAGE.test(raw) ? `url("${raw}")` : "none";
+      }
+      try {
+        const raster = await load(raw, true);
+        return `url("${raster.dataUrl}")`;
+      } catch {
+        signal.throwIfAborted();
+        if (MEDIA_PATH.test(raw)) throw new Error("无法加载帖子配图，请重试");
+        return "none";
+      }
+    }));
+
+    let result = "";
+    let last = 0;
+    matches.forEach((match, i) => {
+      result += cleaned.slice(last, match.index) + replacements[i];
+      last = match.index + match[0].length;
+    });
+    return result + cleaned.slice(last);
+  }
+
+  function isDarkColor(color) {
+    const nums = String(color || "").match(/[\d.]+/g);
+    if (!nums || nums.length < 3) return false;
+    const [r, g, b] = nums.slice(0, 3).map(Number);
+    return r * 0.2126 + g * 0.7152 + b * 0.0722 < 128;
+  }
+
+  function sanitizeSvgAttrValue(key, val, prefix) {
+    if ((key === "fill" || key === "stroke" || key === "clip-path" || key === "mask" || key === "filter") &&
+        /url\s*\(/i.test(val)) {
+      return val.replace(/url\(\s*["']?([^"')\s]+)["']?\s*\)/gi, (_, ref) =>
+        ref.startsWith("#") ? `url(#${prefix}_${ref.slice(1)})` : "none");
+    }
+    return val;
+  }
+
+  async function buildDomTree(spec, prefix, context, quoteNodeInfo, isCardRoot = false) {
+    if (typeof spec === "string") return document.createTextNode(spec);
+    if (!spec || typeof spec !== "object" || typeof spec.t !== "string") return null;
+    const lowerTag = spec.t.toLowerCase();
+    if (!VALID_TAG.test(spec.t) || BLOCKED_TAGS.has(lowerTag)) return null;
+
+    const isSvg = spec.n === 1;
+    const el = isSvg
+      ? document.createElementNS(SVG_NS, spec.t)
+      : document.createElement(lowerTag);
+
+    const classes = [];
+    if (spec.s !== undefined) classes.push(`${prefix}s${spec.s}`);
+    if (isCardRoot && quoteNodeInfo?.extraClasses?.length) classes.push(...quoteNodeInfo.extraClasses);
+    if (classes.length) el.setAttribute("class", classes.join(" "));
+    if (spec.p !== undefined) el.setAttribute("data-xshot-p", `${prefix}_${spec.p}`);
+
+    const attrs = spec.a && typeof spec.a === "object" ? spec.a : {};
+    if (isSvg) {
+      for (const [key, val] of Object.entries(attrs)) {
+        if (typeof val !== "string") continue;
+        if (key === "id") {
+          el.setAttribute("id", `${prefix}_${val}`);
+          continue;
+        }
+        if (key === "href") {
+          if (val.startsWith("#")) {
+            el.setAttribute("href", `#${prefix}_${val.slice(1)}`);
+          } else if (lowerTag === "image") {
+            try {
+              const raster = await context.load(val, true);
+              el.setAttribute("href", raster.dataUrl);
+            } catch {
+              context.signal.throwIfAborted();
+            }
+          }
+          continue;
+        }
+        if (SVG_ATTRS.has(key)) el.setAttribute(key, sanitizeSvgAttrValue(key, val, prefix));
+      }
+    } else if (lowerTag === "img") {
+      if (typeof attrs.src === "string" && attrs.src) {
+        try {
+          const raster = await context.load(attrs.src, true);
+          el.setAttribute("src", raster.dataUrl);
+        } catch {
+          context.signal.throwIfAborted();
+          if (spec.m === 1) throw new Error("无法加载帖子配图，请重试");
+          if (typeof attrs.alt === "string" && attrs.alt && attrs.alt.length <= 8) {
+            return document.createTextNode(attrs.alt);
+          }
+        }
+      }
+      for (const key of ["alt", "width", "height", "dir", "lang", "title"]) {
+        if (typeof attrs[key] === "string") el.setAttribute(key, attrs[key]);
+      }
+    } else {
+      for (const [key, val] of Object.entries(attrs)) {
+        if (typeof val !== "string" || !HTML_ATTRS.has(key)) continue;
+        el.setAttribute(key, val);
+        if (lowerTag === "input" && key === "checked") el.checked = true;
+      }
+    }
+
+    if (spec.q === 1 && quoteNodeInfo?.post?.quoteReplaced && quoteNodeInfo.post.quote?.render?.root) {
+      const quoteRender = quoteNodeInfo.post.quote.render;
+      const quotePrefix = `${prefix}q`;
+      const quoteWrapper = await renderCardEntry(
+        quoteNodeInfo.post.quote, quoteRender, quotePrefix, context, { fitParentWidth: true }
+      );
+      if (quoteWrapper) el.append(quoteWrapper);
+      return el;
+    }
+
+    if (Array.isArray(spec.c)) {
+      const childNodes = await Promise.all(spec.c.map((child) =>
+        buildDomTree(child, prefix, context, quoteNodeInfo, false)
+      ));
+      for (const childEl of childNodes) {
+        if (childEl) el.append(childEl);
+      }
+    }
+    return el;
+  }
+
+  async function renderCardEntry(post, render, prefix, context, options = {}) {
+    if (!render?.root) return null;
+    const rewrittenStyles = await Promise.all(
+      (render.styles || []).map((css) => rewriteCssText(css, context.load, context.signal, prefix))
+    );
+    rewrittenStyles.forEach((cssText, idx) => {
+      if (!cssText) return;
+      context.cssRules.push(`#xshot .${prefix}s${idx}{${cssText}}`);
+    });
+    for (const [pseudoId, kind, styleIdx] of render.pseudos || []) {
+      if (kind !== "before" && kind !== "after") continue;
+      const cssText = rewrittenStyles[styleIdx];
+      if (!cssText) continue;
+      context.cssRules.push(`#xshot [data-xshot-p="${prefix}_${pseudoId}"]::${kind}{${cssText}}`);
+    }
+    const extraClasses = [];
+    if (options.fitParentWidth) {
+      extraClasses.push(`${prefix}-fit`);
+      context.cssRules.push(`#xshot .${prefix}-fit{width:100%!important;max-width:100%!important;min-height:0!important;border:0!important;border-radius:0!important;}`);
+    }
+    if (options.addDivider) {
+      const rootCss = rewrittenStyles[render.root.s] || "";
+      if (!/border-bottom\s*:/.test(rootCss)) {
+        const dark = isDarkColor(render.background || context.background);
+        extraClasses.push(`${prefix}-divider`);
+        context.cssRules.push(`#xshot .${prefix}-divider{border-bottom:1px solid ${dark ? "rgb(47, 51, 54)" : "rgb(239, 243, 244)"};}`);
+      }
+    }
+
+    for (const font of render.fonts || []) {
+      const key = `${font.family}|${font.weight}|${font.style}|${font.src}`;
+      if (!context.fontJobs.has(key)) {
+        context.fontJobs.set(key, loadFontRule(font, context.signal));
+      }
+    }
+
+    if (Array.isArray(render.defs)) {
+      for (const defSpec of render.defs) {
+        const defEl = await buildDomTree(defSpec, prefix, context, null);
+        if (defEl) context.defs.push(defEl);
+      }
+    }
+
+    const rootEl = await buildDomTree(
+      render.root,
+      prefix,
+      context,
+      { post, extraClasses },
+      true
+    );
+    if (!rootEl) return null;
+
+    if (post.extraTranslation) {
+      const dark = isDarkColor(render.background || context.background);
+      const wrap = document.createElement("div");
+      wrap.setAttribute("class", `${prefix}-extra-tr`);
+      context.cssRules.push(
+        `#xshot .${prefix}-extra-tr{padding:10px 16px 12px;border-top:1px solid ${dark ? "rgb(47,51,54)" : "rgb(239,243,244)"};background:${dark ? "rgba(255,255,255,0.03)" : "rgba(15,20,25,0.02)"};color:${dark ? "rgb(231,233,234)" : "rgb(15,20,25)"};font:15px/1.45 system-ui,sans-serif;}`,
+        `#xshot .${prefix}-extra-tr-lbl{font-size:12px;margin-bottom:4px;color:${dark ? "rgb(113,118,123)" : "rgb(83,100,113)"};}`,
+        `#xshot .${prefix}-extra-tr-txt{white-space:pre-wrap;overflow-wrap:anywhere;}`
+      );
+      const lbl = node("div", `${prefix}-extra-tr-lbl`, "译文");
+      const txt = directionalText("div", `${prefix}-extra-tr-txt`, post.extraTranslation);
+      wrap.append(lbl, txt);
+      rootEl.append(wrap);
+    }
+
+    return rootEl;
+  }
+
+  async function renderFaithfulPosts(snapshot, load, signal) {
+    const sheetWidth = Math.max(
+      1,
+      ...snapshot.posts.map((post) => Number(post.render?.width) || 0)
+    );
+    const background = snapshot.background ||
+      snapshot.posts[0]?.render?.background ||
+      (snapshot.theme === "dark" ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)");
+    const context = {
+      load,
+      signal,
+      background,
+      cssRules: [
+        `#xshot{margin:0;padding:0;display:flex;flex-direction:column;width:${sheetWidth}px;background:${sanitizeCssDeclarations(background)};color:rgb(0,0,0);direction:ltr;}`
+      ],
+      defs: [],
+      fontJobs: new Map()
+    };
+
+    const cardNodes = [];
+    for (let i = 0; i < snapshot.posts.length; i++) {
+      const post = snapshot.posts[i];
+      const card = await renderCardEntry(post, post.render, `p${i}`, context, {
+        addDivider: Boolean(snapshot.multi && i < snapshot.posts.length - 1)
+      });
+      if (card) cardNodes.push(card);
+    }
+    if (!cardNodes.length) throw new Error("没有可截图的帖子内容");
+
+    const loadedFonts = (await Promise.all(context.fontJobs.values())).filter(Boolean);
+    const sheet = document.createElement("main");
+    sheet.id = "xshot";
+    const styleEl = document.createElement("style");
+    styleEl.textContent = [...loadedFonts, ...context.cssRules].join("\n");
+    sheet.append(styleEl);
+
+    if (context.defs.length) {
+      const defSvg = document.createElementNS(SVG_NS, "svg");
+      defSvg.setAttribute("width", "0");
+      defSvg.setAttribute("height", "0");
+      defSvg.setAttribute("aria-hidden", "true");
+      defSvg.setAttribute("style", "position:absolute;width:0;height:0;overflow:hidden;");
+      const defsEl = document.createElementNS(SVG_NS, "defs");
+      defsEl.append(...context.defs);
+      defSvg.append(defsEl);
+      sheet.append(defSvg);
+    }
+    sheet.append(...cardNodes);
+
+    let tempFontStyle = null;
+    try {
+      if (loadedFonts.length && document.head) {
+        tempFontStyle = document.createElement("style");
+        tempFontStyle.textContent = loadedFonts.join("\n");
+        document.head.append(tempFontStyle);
+        await Promise.race([
+          document.fonts?.ready || Promise.resolve(),
+          new Promise((resolve) => setTimeout(resolve, 500))
+        ]);
+      }
+      signal.throwIfAborted();
+      const logical = measure(sheet);
+      return { sheet, logical, background };
+    } finally {
+      tempFontStyle?.remove();
+    }
+  }
+
   function measure(sheet) {
     const host = document.createElement("div");
     host.style.cssText = "position:fixed;left:-10000px;top:0;visibility:hidden;pointer-events:none";
@@ -282,7 +676,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     document.body.append(host);
     try {
       const bounds = sheet.getBoundingClientRect();
-      return { width: Math.ceil(bounds.width), height: Math.ceil(bounds.height) };
+      return { width: Math.max(1, Math.ceil(bounds.width)), height: Math.max(1, Math.ceil(bounds.height)) };
     } finally {
       host.remove();
     }
@@ -316,18 +710,35 @@ globalThis.xShotRenderPostSnapshot = (() => {
     let canvas;
     try {
       const images = new Map();
-      const load = (src) => {
-        if (!images.has(src)) images.set(src, loadRaster(src, work.signal));
-        return images.get(src);
+      const load = (src, allowSvg = false) => {
+        const key = `${allowSvg ? "1" : "0"}:${src}`;
+        if (!images.has(key)) images.set(key, loadRaster(src, work.signal, allowSvg));
+        return images.get(key);
       };
-      const posts = await Promise.all(snapshot.posts.map((post) => buildPost(post, load, work.signal)));
-      work.signal.throwIfAborted();
-      const sheet = node("main", "x-shot-share-sheet");
-      sheet.dataset.theme = snapshot.theme === "dark" ? "dark" : "light";
-      sheet.append(node("style", "", STYLE), ...posts);
-      const logical = measure(sheet);
+
+      const useFaithful = snapshot.posts.every((post) => post?.render?.root);
+      let sheet;
+      let logical;
+      let canvasBg = null;
+      let baseScale = OUTPUT_SCALE;
+
+      if (useFaithful) {
+        const rendered = await renderFaithfulPosts(snapshot, load, work.signal);
+        sheet = rendered.sheet;
+        logical = rendered.logical;
+        canvasBg = rendered.background;
+        baseScale = Math.min(3, Math.max(OUTPUT_SCALE, Number(snapshot.dpr) || OUTPUT_SCALE));
+      } else {
+        const posts = await Promise.all(snapshot.posts.map((post) => buildPost(post, load, work.signal)));
+        work.signal.throwIfAborted();
+        sheet = node("main", "x-shot-share-sheet");
+        sheet.dataset.theme = snapshot.theme === "dark" ? "dark" : "light";
+        sheet.append(node("style", "", STYLE), ...posts);
+        logical = measure(sheet);
+      }
+
       const scale = Math.min(
-        OUTPUT_SCALE, MAX_SIDE / logical.width, MAX_SIDE / logical.height,
+        baseScale, MAX_SIDE / logical.width, MAX_SIDE / logical.height,
         Math.sqrt(MAX_PIXELS / (logical.width * logical.height))
       );
       const width = Math.max(1, Math.floor(logical.width * scale));
@@ -339,11 +750,15 @@ globalThis.xShotRenderPostSnapshot = (() => {
       canvas.height = height;
       const context = canvas.getContext("2d", { alpha: false });
       if (!context) throw new Error("无法创建 PNG 画布");
+      if (canvasBg) {
+        context.fillStyle = canvasBg;
+        context.fillRect(0, 0, width, height);
+      }
       context.drawImage(image, 0, 0);
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
       work.signal.throwIfAborted();
       if (!blob?.size) throw new Error("PNG 编码失败");
-      return { ok: true, blob, width, height, scaled: scale < OUTPUT_SCALE };
+      return { ok: true, blob, width, height, scaled: scale < baseScale };
     } finally {
       work.abort();
       signal?.removeEventListener("abort", abort);

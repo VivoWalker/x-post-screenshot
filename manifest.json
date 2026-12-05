@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "X 帖子截图",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "用快捷键截取 X/Twitter 帖子并复制 PNG 到剪贴板，可在选项中开启 MP4 录制。",
   "permissions": [
     "activeTab",
@@ -15,8 +15,7 @@
   "host_permissions": [
     "https://x.com/*",
     "https://twitter.com/*",
-    "https://pbs.twimg.com/*",
-    "https://abs.twimg.com/*"
+    "https://*.twimg.com/*"
   ],
   "background": {
     "service_worker": "background.js"

@@ -217,6 +217,31 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual(error, 'AbortError')
         self.assertEqual(self.page.locator('.gallery').evaluate('(element) => element.scrollLeft'), 120)
 
+    def test_captures_faithful_render_tree_styles_background_and_pseudos(self):
+        self.page.set_content(f'''<style>
+          body {{ background: rgb(21, 32, 43); margin: 0 }}
+          article {{ width: 598px; color: rgb(247, 249, 249); display: flex; flex-direction: column }}
+          .sep::before {{ content: "·"; color: rgb(139, 152, 165) }}
+          .mention {{ color: rgb(29, 155, 240) }}
+        </style><main><article id="post" data-testid="tweet">
+          <a href="/author/status/42"><time>Dec 5</time></a>
+          <div data-testid="tweetText">Hello <a class="mention" href="/user">@user</a><span class="sep"></span></div>
+          <div data-testid="quoteTweet" role="link" data-href="/q/status/55">
+            <div data-testid="tweetText">Quoted text</div>
+          </div>
+        </article></main>''')
+        before = self.page.content()
+        post = self.snapshot()
+        self.assertEqual(self.page.content(), before)
+        self.assertEqual(self.page.evaluate('xShotReadPostBackground(document.querySelector("#post"))'), 'rgb(21, 32, 43)')
+        render = post.get('render')
+        self.assertIsNotNone(render)
+        self.assertEqual(render['width'], 598)
+        self.assertEqual(render['background'], 'rgb(21, 32, 43)')
+        self.assertTrue(any('rgb(29, 155, 240)' in s for s in render['styles']))
+        self.assertEqual(len(render['pseudos']), 1)
+        self.assertIn('"q":1', self.page.evaluate('(r) => JSON.stringify(r.root)', render))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -476,6 +476,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       if (typeof xShotReadPost !== "function") throw new Error("后台截图组件未加载，请刷新 X 页面后重试");
       const snapshot = {
         theme: xShotReadPostTheme(),
+        multi: Boolean(selection.multi),
+        background: typeof xShotReadPostBackground === "function" ? xShotReadPostBackground(articles[0]) : "",
+        dpr: Math.min(3, Math.max(2, window.devicePixelRatio || 2)),
         posts: articles.map((article) => xShotReadPost(article))
       };
       job.clipboard = prepareBackgroundClipboard();
@@ -532,6 +535,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         const items = includeParents ? articles.slice(0, index + (posts.length ? 0 : 1)) : [articles[index]];
         const resolved = [];
         for (const article of items) {
+          if (typeof xShotWaitForCardImages === "function") {
+            await xShotWaitForCardImages(article, signal, 1500);
+          }
           const post = xShotReadPost(article);
           resolved.push(post.needsLoad ? await xShotLoadPost(article, signal) : post);
         }
