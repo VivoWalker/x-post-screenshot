@@ -1,8 +1,15 @@
 // Shared background logic. Only the browser-specific controller owns the output.
 const extensionApi = globalThis.browser ?? chrome;
 let activeCapture = null;
-let lastCaptureCallAt = -Infinity;
+const CAPTURE_WINDOW_MS = 1100;
+const captureCallTimes = [];
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function captureRateLimit() {
+  const reported = extensionApi.tabs?.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
+  if (Number.isFinite(reported) && reported > 0) return reported;
+  return globalThis.browser ? Infinity : 2;
+}
 
 function bounded(promise, ms, signal) {
   let timer;
@@ -113,18 +120,33 @@ async function ensureSelectedTab(job) {
 }
 
 async function captureVisibleFrame(job) {
+  const limit = captureRateLimit();
+  const pruneExpired = (now) => {
+    while (captureCallTimes.length && now - captureCallTimes[0] >= CAPTURE_WINDOW_MS) {
+      captureCallTimes.shift();
+    }
+  };
   for (let attempt = 0; ; attempt++) {
-    const wait = lastCaptureCallAt + 550 - performance.now();
-    if (wait > 0) await job.step(() => delay(Math.ceil(wait)));
+    if (Number.isFinite(limit)) {
+      while (captureCallTimes.length >= limit) {
+        pruneExpired(performance.now());
+        if (captureCallTimes.length < limit) break;
+        const target = captureCallTimes[captureCallTimes.length - limit] + CAPTURE_WINDOW_MS;
+        const wait = target - performance.now();
+        if (wait > 0) await job.step(() => delay(Math.ceil(wait)));
+        else break;
+      }
+    }
     await ensureSelectedTab(job);
-    lastCaptureCallAt = performance.now();
+    if (Number.isFinite(limit)) captureCallTimes.push(performance.now());
     try {
       const url = await job.step(() => extensionApi.tabs.captureVisibleTab(job.windowId, { format: "png" }));
       await ensureSelectedTab(job);
       return url;
     } catch (error) {
       if (attempt === 2 || !/MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND/i.test(readableError(error))) throw error;
-      await job.step(() => delay(1100));
+      captureCallTimes.length = 0;
+      await job.step(() => delay(CAPTURE_WINDOW_MS));
     }
   }
 }
@@ -133,29 +155,80 @@ async function captureFrames(job, capture, addFrame) {
   let scrollY = capture.scrollY;
   let outputTop = 0;
   let frameCount = 0;
+  let lastSnapshot = null;
+  let pendingStitch = null;
+  let stitchError = null;
+  const enqueueFrame = (url, frame) => {
+    const startStitch = async () => addFrame(url, frame);
+    const task = pendingStitch ? pendingStitch.then(startStitch) : startStitch();
+    pendingStitch = task.catch((error) => {
+      stitchError ||= error;
+      job.controller.abort(error);
+    });
+  };
+  const hasExplicitInset = Number.isFinite(capture.topInset);
+  const visibleInset = hasExplicitInset
+    ? Math.max(0, capture.topInset)
+    : Math.min(96, capture.viewportHeight * 0.15);
+  const scrollInset = hasExplicitInset
+    ? Math.min(Math.max(4, visibleInset), capture.viewportHeight * 0.25)
+    : Math.min(96, capture.viewportHeight * 0.15);
+  const step = Math.max(1, capture.viewportHeight - scrollInset);
+
   const regions = capture.regions || [capture];
   for (const [regionIndex, region] of regions.entries()) {
     const bottom = region.top + region.height;
     let next = region.top;
     while (next < bottom) {
-      const inset = Math.min(96, capture.viewportHeight * 0.15);
-      const fits = next >= scrollY + inset && bottom <= scrollY + capture.viewportHeight;
-      const y = fits ? scrollY : Math.max(0, Math.min(next - inset, capture.documentHeight - capture.viewportHeight));
-      const position = await job.page("X_SHOT_SCROLL", { y });
-      scrollY = position.scrollY;
-      const viewportBottom = scrollY + position.viewportHeight;
+      if (stitchError) throw stitchError;
+      const stayEnd = bottom <= scrollY + capture.viewportHeight + 0.5 ? bottom : scrollY + capture.viewportHeight;
+      const canStay = next >= scrollY + visibleInset && (stayEnd >= bottom || stayEnd > next + 1);
+      const moveY = Math.max(0, Math.min(next - scrollInset, capture.documentHeight - capture.viewportHeight));
+      const moveEnd = bottom <= moveY + capture.viewportHeight + 0.5 ? bottom : moveY + capture.viewportHeight;
+      const framesIfStay = 1 + Math.ceil(Math.max(0, bottom - stayEnd - 0.5) / step);
+      const framesIfMove = 1 + Math.ceil(Math.max(0, bottom - moveEnd - 0.5) / step);
+      const y = canStay && framesIfStay <= framesIfMove ? scrollY : moveY;
+      const unchangedViewport = Math.abs(y - scrollY) <= 0.5;
+
+      let position;
+      let url;
+      if (unchangedViewport && lastSnapshot && Math.abs(lastSnapshot.position.scrollY - scrollY) <= 0.5) {
+        ({ position, url } = lastSnapshot);
+      } else {
+        position = frameCount === 0 && unchangedViewport && hasExplicitInset
+          ? { scrollY: capture.scrollY, viewportWidth: capture.viewportWidth, viewportHeight: capture.viewportHeight }
+          : await job.page("X_SHOT_SCROLL", { y });
+        scrollY = position.scrollY;
+        const viewportBottom = scrollY + position.viewportHeight;
+        const testEnd = bottom <= viewportBottom + 0.5 ? bottom : viewportBottom;
+        if (scrollY > next + 0.5 || testEnd <= next || position.viewportWidth !== capture.viewportWidth ||
+            position.viewportHeight !== capture.viewportHeight) throw new Error("页面尺寸或滚动位置变化，请重试");
+        url = await captureVisibleFrame(job);
+        await job.page("X_SHOT_VERIFY", { position });
+        lastSnapshot = { position, url };
+      }
+
+      const viewportBottom = position.scrollY + position.viewportHeight;
       const end = bottom <= viewportBottom + 0.5 ? bottom : viewportBottom;
-      if (scrollY > next + 0.5 || end <= next || position.viewportWidth !== capture.viewportWidth ||
-          position.viewportHeight !== capture.viewportHeight) throw new Error("页面尺寸或滚动位置变化，请重试");
-      const url = await captureVisibleFrame(job);
-      await job.page("X_SHOT_VERIFY", { position });
-      await job.step(() => addFrame(url, { viewportWidth: position.viewportWidth, viewportHeight: position.viewportHeight,
-        scrollY, contentTop: next, contentBottom: end, regionIndex, outputTop }));
+      if (end <= next) throw new Error("页面尺寸或滚动位置变化，请重试");
+      enqueueFrame(url, {
+        viewportWidth: position.viewportWidth,
+        viewportHeight: position.viewportHeight,
+        scrollY,
+        contentTop: next,
+        contentBottom: end,
+        regionIndex,
+        outputTop
+      });
       next = end;
-      await job.step(() => notify(job.tabId, "progress", `正在截取第 ${++frameCount} 段…`));
+      frameCount += 1;
+      const hasMore = next < bottom || regionIndex < regions.length - 1;
+      if (hasMore) void notify(job.tabId, "progress", `正在截取第 ${frameCount} 段…`);
     }
     outputTop += region.height;
   }
+  if (pendingStitch) await pendingStitch;
+  if (stitchError) throw stitchError;
 }
 
 async function enterSelectionMode(tab, selectionOptions) {

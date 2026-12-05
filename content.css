@@ -188,6 +188,7 @@ html.x-shot-capturing {
 
 /* X can mount another sticky timeline notice while a segment is being captured. */
 html.x-shot-capturing :is(
+  .x-shot-sticky-hidden,
   .x-shot-new-posts-overlay,
   main [role="status"].sticky.h-0:has(button.bg-btn-brand.rounded-full):not(article *, :has(article))
 ) {

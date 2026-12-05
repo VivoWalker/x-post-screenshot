@@ -24,10 +24,13 @@ installCaptureController(async (job, selection, snapshot) => {
     await notifyPngReady(tabId, result);
     return;
   }
+  const offscreenReady = ensureOffscreenDocument(job);
+  offscreenReady.catch(() => {});
+  job.offscreenReady = offscreenReady;
   const settings = await job.step(() => chrome.storage.local.get("mp4Enabled"));
   const stillOnly = settings.mp4Enabled !== true;
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
-  await ensureOffscreenDocument(job);
+  await offscreenReady;
   const capture = prepared.capture;
   await offscreen("X_SHOT_BEGIN", { capture });
   await captureFrames(job, capture, (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame }));
@@ -71,7 +74,11 @@ installCaptureController(async (job, selection, snapshot) => {
   await job.page("X_SHOT_COPY", { dataUrl: result.dataUrl });
 
   await notifyPngReady(tabId, result);
-}, async () => {
+}, async (job) => {
+  await Promise.allSettled([
+    job?.offscreenReady ? bounded(job.offscreenReady.catch(() => {}), 3000) : undefined,
+    job?.offscreenCreating ? bounded(job.offscreenCreating.catch(() => {}), 3000) : undefined
+  ]);
   if (await bounded(hasOffscreenDocument(), 3000)) await bounded(chrome.offscreen.closeDocument(), 3000);
 }, chromeSelectionOptions);
 
@@ -265,9 +272,11 @@ async function ensureOffscreenDocument(job, reasons = ["BLOBS", "USER_MEDIA"]) {
   if (await job.step(() => hasOffscreenDocument())) {
     await job.step(() => chrome.offscreen.closeDocument());
   }
-  await job.step(() => chrome.offscreen.createDocument({
+  const creating = chrome.offscreen.createDocument({
     url: "offscreen.html",
     reasons,
     justification: job.independent ? "在后台生成帖子 PNG" : "拼接帖子截图，并在用户选择视频时录制带音轨的 MP4"
-  }));
+  });
+  job.offscreenCreating = creating;
+  await job.step(() => creating);
 }

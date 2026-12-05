@@ -99,6 +99,7 @@ function xShotVideoMediaSources(article, expandedMedia) {
 }
 
 function xShotHideProfilePreviews(root, hiddenTransient) {
+  let changed = false;
   const previews = root.querySelectorAll('[data-testid*="hovercard" i], [role="tooltip"]');
   for (const preview of previews) {
     const testId = preview.getAttribute("data-testid")?.toLowerCase() || "";
@@ -106,7 +107,9 @@ function xShotHideProfilePreviews(root, hiddenTransient) {
     if (preview.classList.contains("x-shot-transient-hidden")) continue;
     preview.classList.add("x-shot-transient-hidden");
     hiddenTransient.push(preview);
+    changed = true;
   }
+  return changed;
 }
 
 function xShotVideoGeometryChanged(expected, current) {
@@ -685,12 +688,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     if (!refreshedVideo) state.recordingVideo = null;
     // Eager images can still determine the full post height before capture.
     await waitForImages(false, signal);
+    hideTransientUi();
     await animationFrames(2, signal);
     signal.throwIfAborted();
 
     state.bounds = captureBounds();
+    const topInset = measureTopInset(state.bounds);
     return { ok: true, hasVideo: Boolean(state.recordingVideo), capture: {
-      ...state.bounds, scrollY: window.scrollY, viewportWidth: innerWidth,
+      ...state.bounds, topInset, scrollY: window.scrollY, viewportWidth: innerWidth,
       viewportHeight: innerHeight, documentHeight: document.documentElement.scrollHeight
     } };
   }
@@ -736,20 +741,19 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   async function scrollAndSettle(y, signal) {
     const previousScrollY = window.scrollY;
     window.scrollTo({ top: y, behavior: "instant" });
-    await animationFrames(2, signal);
-    signal.throwIfAborted();
-    // Image loading and X's scroll rendering can settle at the same time.
-    // An unchanged viewport only needs the paint frames, without a scroll delay.
-    await Promise.all([
-      waitForImages(true, signal),
-      Math.abs(window.scrollY - previousScrollY) > 0.5
-        ? new Promise((resolve) => setTimeout(resolve, 120))
-        : Promise.resolve()
-    ]);
-    signal.throwIfAborted();
-    // X may recreate its blue "new posts" pill after any scroll.
-    hideTransientUi();
-    await animationFrames(1, signal);
+    const scrolled = Math.abs(window.scrollY - previousScrollY) > 0.5;
+    if (!scrolled) {
+      const hid = hideTransientUi();
+      const waited = await waitForImages(true, signal);
+      if (hid || waited) await animationFrames(2, signal);
+    } else {
+      await animationFrames(1, signal);
+      signal.throwIfAborted();
+      // Image loading and X's sticky/new-posts chrome settle alongside scroll paint.
+      const hid = hideTransientUi();
+      const waited = await waitForImages(true, signal);
+      await animationFrames(hid || waited ? 2 : 1, signal);
+    }
     signal.throwIfAborted();
     return {
       ok: true,
@@ -798,8 +802,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     });
     state.originalMediaScrolls.reverse().forEach(({ element, left }) => { element.scrollLeft = left; });
     state.hiddenTransient.forEach((element) =>
-      element.classList.remove("x-shot-transient-hidden", "x-shot-new-posts-overlay"));
-    if (state.originalScroll) window.scrollTo({ ...state.originalScroll, behavior: "instant" });
+      element.classList.remove("x-shot-transient-hidden", "x-shot-new-posts-overlay", "x-shot-sticky-hidden"));
+    if (state.originalScroll && (Math.abs(window.scrollY - state.originalScroll.top) > 0.5 ||
+        Math.abs(window.scrollX - state.originalScroll.left) > 0.5)) {
+      window.scrollTo({ ...state.originalScroll, behavior: "instant" });
+    }
     state.originalScroll = null;
     state.selectedArticles = [];
     state.bounds = null;
@@ -992,24 +999,124 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function hideTransientUi() {
+    let changed = false;
     for (const article of state.selectedArticles) {
       const composer = xShotReplyComposer(article);
-      if (composer) hideForCapture(composer);
+      if (composer && hideForCapture(composer)) changed = true;
     }
-    xShotHideProfilePreviews(document, state.hiddenTransient);
+    if (xShotHideProfilePreviews(document, state.hiddenTransient)) changed = true;
     for (const overlay of document.querySelectorAll('#immersive-translate-popup, [data-testid="toast"]')) {
-      hideForCapture(overlay);
+      if (hideForCapture(overlay)) changed = true;
     }
-    hideNewPostsUi(document);
+    if (hideNewPostsUi(document)) changed = true;
+    if (hideTopStickyHeaders()) changed = true;
+    return changed;
   }
 
   function hideForCapture(element, className = "x-shot-transient-hidden") {
-    if (element.classList.contains(className)) return;
+    if (element.classList.contains(className)) return false;
     element.classList.add(className);
     state.hiddenTransient.push(element);
+    return true;
+  }
+
+  function horizontalSpanFromBounds(bounds) {
+    if (bounds?.regions?.length) {
+      const left = Math.max(0, Math.min(...bounds.regions.map((region) => region.left)));
+      const right = Math.min(window.innerWidth, Math.max(...bounds.regions.map((region) => region.left + region.width)));
+      if (right - left > 2) return { left, right };
+    } else if (bounds && Number.isFinite(bounds.left) && Number.isFinite(bounds.width)) {
+      const left = Math.max(0, bounds.left);
+      const right = Math.min(window.innerWidth, bounds.left + bounds.width);
+      if (right - left > 2) return { left, right };
+    }
+    return columnHorizontalBounds();
+  }
+
+  function columnHorizontalBounds() {
+    const column = postColumn(state.selectedArticles[0]);
+    const columnRect = column instanceof Element ? column.getBoundingClientRect() : null;
+    if (columnRect?.width > 0) {
+      return { left: Math.max(0, columnRect.left), right: Math.min(window.innerWidth, columnRect.right) };
+    }
+    const articleRect = state.selectedArticles[0]?.getBoundingClientRect();
+    if (articleRect?.width > 0) {
+      return { left: Math.max(0, articleRect.left), right: Math.min(window.innerWidth, articleRect.right) };
+    }
+    return { left: 0, right: window.innerWidth };
+  }
+
+  function findTopStickyOccluders({ left, right }, targets) {
+    const span = right - left;
+    const viewportH = window.innerHeight;
+    if (span <= 2 || viewportH <= 0 || typeof document.elementsFromPoint !== "function") return [];
+    const maxInset = Math.min(160, viewportH * 0.25);
+    const margin = Math.min(16, span * 0.1);
+    const xs = [...new Set([
+      left + margin,
+      left + span * 0.25,
+      left + span * 0.5,
+      left + span * 0.75,
+      right - margin
+    ].map((x) => Math.max(0, Math.min(window.innerWidth - 1, Math.round(x)))))];
+
+    const isProtected = (element) =>
+      !element ||
+      element === document.body ||
+      element === document.documentElement ||
+      element.matches?.(`main, #layers, ${PRIMARY_SELECTOR}`) ||
+      targets.some((target) => target === element || target.contains(element) || element.contains(target));
+
+    const occluders = new Set();
+    let allowedTop = 4;
+    let probeY = 12;
+    for (let pass = 0; pass < 3; pass += 1) {
+      const y = Math.min(viewportH - 1, Math.max(0, Math.round(probeY)));
+      let passBottom = 0;
+      for (const x of xs) {
+        for (const hit of document.elementsFromPoint(x, y)) {
+          let outermost = null;
+          for (let node = hit; node && !isProtected(node); node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (style.display === "none" || style.visibility !== "visible" || Number(style.opacity) === 0) continue;
+            if (style.position !== "sticky" && style.position !== "fixed") continue;
+            const rect = node.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0 && rect.top <= allowedTop && rect.bottom > 0 &&
+                rect.bottom <= maxInset && rect.right > left + 1 && rect.left < right - 1) {
+              outermost = node;
+            }
+          }
+          if (outermost && !occluders.has(outermost)) {
+            occluders.add(outermost);
+            passBottom = Math.max(passBottom, outermost.getBoundingClientRect().bottom);
+          }
+        }
+      }
+      if (!passBottom) break;
+      allowedTop = passBottom + 4;
+      probeY = passBottom + 12;
+      if (probeY >= maxInset) break;
+    }
+    return [...occluders];
+  }
+
+  function hideTopStickyHeaders() {
+    const occluders = findTopStickyOccluders(columnHorizontalBounds(), state.selectedArticles);
+    let changed = false;
+    for (const occluder of occluders) {
+      if (hideForCapture(occluder, "x-shot-sticky-hidden")) changed = true;
+    }
+    return changed;
+  }
+
+  function measureTopInset(bounds) {
+    const occluders = findTopStickyOccluders(horizontalSpanFromBounds(bounds), state.selectedArticles);
+    if (!occluders.length) return 0;
+    return Math.max(0, ...occluders.map((element) => Math.ceil(element.getBoundingClientRect().bottom)));
   }
 
   function hideNewPostsUi(root) {
+    let changed = false;
     const candidates = Array.from(root.querySelectorAll(POST_NOTICE_SELECTOR));
     const containingControl = root instanceof Element && root.closest(POST_NOTICE_SELECTOR);
     if (containingControl) candidates.unshift(containingControl);
@@ -1026,13 +1133,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       const labeled = NEW_POST_LABELS.some((pattern) => pattern.test(label));
       if (!labeled && !hasPillLabel) continue;
       if (!status && !hasPillLabel) {
-        hideForCapture(control);
+        if (hideForCapture(control)) changed = true;
         continue;
       }
       const overlay = newPostsOverlay(status || control);
       if (!labeled && !status && overlay === control && !isFloating(control)) continue;
-      hideForCapture(overlay, "x-shot-new-posts-overlay");
+      if (hideForCapture(overlay, "x-shot-new-posts-overlay")) changed = true;
     }
+    return changed;
   }
 
   function isFloating(element) {
@@ -1194,7 +1302,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
   }
 
-  function waitForImages(visibleOnly, signal) {
+  async function waitForImages(visibleOnly, signal) {
     // Wait for offscreen lazy images when their segment enters the viewport.
     // Eager images also settle layout during preparation; hidden gallery
     // originals never contribute to either the layout or the current frame.
@@ -1206,7 +1314,38 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         return rect.bottom >= 0 && rect.top < window.innerHeight &&
           rect.right >= 0 && rect.left < window.innerWidth;
       });
-    return waitForImageElements(images, 1500, signal);
+    const waitedLoad = await waitForImageElements(images, 1500, signal);
+    const waitedDecode = visibleOnly ? await decodeReadyImages(images, 350, signal) : false;
+    return waitedLoad || waitedDecode;
+  }
+
+  async function decodeReadyImages(images, timeout, signal) {
+    signal.throwIfAborted();
+    const decodable = images.filter((image) =>
+      image.complete && image.naturalWidth && typeof image.decode === "function"
+    );
+    if (!decodable.length) return false;
+    const started = performance.now();
+    let timer;
+    let onAbort;
+    try {
+      await Promise.race([
+        Promise.allSettled(decodable.map((image) => {
+          try { return Promise.resolve(image.decode()); }
+          catch { return Promise.resolve(); }
+        })),
+        new Promise((resolve, reject) => {
+          onAbort = () => reject(signal.reason);
+          timer = setTimeout(resolve, timeout);
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
+    signal.throwIfAborted();
+    return performance.now() - started > 8;
   }
 
   async function waitForImageElements(images, timeout, signal) {
@@ -1240,6 +1379,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     if (images.some((image) => !image.complete || !image.naturalWidth)) {
       throw new Error("帖子图片未完整加载，请等待图片显示后重试");
     }
+    return pending.length > 0;
   }
 
   function animationFrames(count, signal) {

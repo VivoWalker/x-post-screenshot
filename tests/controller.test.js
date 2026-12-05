@@ -83,13 +83,41 @@ test("capture pacing and quota retry budget survive wall clock changes", async (
       } else {
         for (let frame = 0; frame < 4; frame += 1) assert.equal(await grab(), "frame");
         assert.equal(starts.length, 4 + quotaFailures);
+        if (quotaFailures === 0) {
+          assert.equal(starts[1] - starts[0], 0);
+          assert.equal(starts[3], 1100);
+        }
       }
       for (let index = 1; index < starts.length; index += 1) {
         const gap = starts[index] - starts[index - 1];
-        assert.ok(gap >= 550 && gap <= 1100, JSON.stringify({ wallJump, quotaFailures, starts }));
+        assert.ok(gap >= 0 && gap <= 1100, JSON.stringify({ wallJump, quotaFailures, starts }));
+      }
+      for (let index = 2; index < starts.length; index += 1) {
+        const windowGap = starts[index] - starts[index - 2];
+        assert.ok(windowGap >= 1100, JSON.stringify({ wallJump, quotaFailures, starts }));
       }
     }
   }
+
+  const firefoxStarts = [];
+  let firefoxElapsed = 0;
+  const firefoxContext = vm.createContext({
+    browser: { tabs: {
+      query: async () => [{ id: 3 }],
+      captureVisibleTab: async () => {
+        firefoxStarts.push(firefoxElapsed);
+        return "frame";
+      }
+    } },
+    performance: { now: () => firefoxElapsed },
+    setTimeout: (callback, wait) => { firefoxElapsed += wait; callback(); }
+  });
+  vm.runInContext(source("capture-controller.js"), firefoxContext);
+  for (let frame = 0; frame < 4; frame += 1) {
+    assert.equal(await firefoxContext.captureVisibleFrame({ tabId: 3, windowId: 8, step: (fn) => fn(),
+      controller: new AbortController() }), "frame");
+  }
+  assert.deepEqual(firefoxStarts, [0, 0, 0, 0]);
 });
 
 test("scroll frame intervals cover each generated region once and preserve region order", async () => {
@@ -425,3 +453,195 @@ for (const mode of ["native", "unavailable", "rejected"]) {
     assert.match(success[0], /静态/);
   });
 }
+
+test("in-viewport post skips scrolling and progress notices", async () => {
+  const f = fixture();
+  let visibleCaptures = 0;
+  f.chrome.tabs.captureVisibleTab = async () => { visibleCaptures += 1; return "frame"; };
+  const page = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === "X_SHOT_PREPARE") {
+      return {
+        ok: true,
+        capture: { top: 100, left: 10, width: 100, height: 300, topInset: 0, scrollY: 0,
+          viewportWidth: 200, viewportHeight: 600, documentHeight: 1200 }
+      };
+    }
+    return page(id, message);
+  };
+  assert.equal((await f.start()).ok, true);
+  assert.equal(f.trace.filter((m) => m.type === "X_SHOT_SCROLL").length, 0);
+  assert.equal(visibleCaptures, 1);
+  assert.equal(f.trace.filter((m) => m.type === "X_SHOT_NOTICE" && m.kind === "progress").length, 0);
+  assert.deepEqual(f.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => [m.frame.contentTop, m.frame.contentBottom]), [[100, 400]]);
+});
+
+test("multi-selected posts inside the same viewport reuse a single verified capture", async () => {
+  const f = fixture();
+  let visibleCaptures = 0;
+  f.chrome.tabs.captureVisibleTab = async () => { visibleCaptures += 1; return "frame"; };
+  const page = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === "X_SHOT_PREPARE") {
+      return {
+        ok: true,
+        capture: {
+          top: 0, left: 0, width: 100, height: 300, topInset: 0, scrollY: 0,
+          viewportWidth: 200, viewportHeight: 800, documentHeight: 1600,
+          regions: [{ top: 40, left: 0, width: 100, height: 120 }, { top: 300, left: 0, width: 100, height: 180 }]
+        }
+      };
+    }
+    return page(id, message);
+  };
+  assert.equal((await f.start()).ok, true);
+  assert.equal(f.trace.filter((m) => m.type === "X_SHOT_SCROLL").length, 0);
+  assert.equal(visibleCaptures, 1);
+  assert.equal(f.trace.filter((m) => m.type === "X_SHOT_VERIFY").length, 1);
+  assert.deepEqual(
+    f.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => [m.frame.regionIndex, m.frame.contentTop, m.frame.contentBottom]),
+    [[0, 40, 160], [1, 300, 480]]
+  );
+});
+
+test("frame 1 stays put unless aligning saves a frame", async () => {
+  const runCase = async (capture) => {
+    const f = fixture();
+    const page = f.chrome.tabs.sendMessage;
+    f.chrome.tabs.sendMessage = async (id, message) => {
+      const response = await page(id, message);
+      if (message.type === "X_SHOT_PREPARE") return { ok: true, capture };
+      if (message.type === "X_SHOT_SCROLL") return { ...response, viewportWidth: capture.viewportWidth, viewportHeight: capture.viewportHeight };
+      return response;
+    };
+    assert.equal((await f.start()).ok, true);
+    return f;
+  };
+
+  const tall = await runCase({ top: 200, left: 0, width: 100, height: 1200, topInset: 0, scrollY: 150,
+    viewportWidth: 200, viewportHeight: 900, documentHeight: 3000 });
+  assert.deepEqual(tall.trace.filter((m) => m.type === "X_SHOT_SCROLL").map((m) => m.y), [1046]);
+  assert.deepEqual(
+    tall.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => [m.frame.contentTop, m.frame.contentBottom]),
+    [[200, 1050], [1050, 1400]]
+  );
+
+  const short = await runCase({ top: 800, left: 0, width: 100, height: 600, topInset: 0, scrollY: 0,
+    viewportWidth: 200, viewportHeight: 900, documentHeight: 3000 });
+  assert.deepEqual(short.trace.filter((m) => m.type === "X_SHOT_SCROLL").map((m) => m.y), [796]);
+  assert.deepEqual(
+    short.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => [m.frame.contentTop, m.frame.contentBottom]),
+    [[800, 1400]]
+  );
+});
+
+test("pipelined stitching overlaps frame 2 scroll cleanly and aborts on frame 1 failure", async () => {
+  const f = fixture();
+  const events = [];
+  let resolveFrame1;
+  const page = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === "X_SHOT_PREPARE") {
+      return {
+        ok: true,
+        capture: { top: 0, left: 0, width: 100, height: 220, topInset: 0, scrollY: 0,
+          viewportWidth: 200, viewportHeight: 120, documentHeight: 300 }
+      };
+    }
+    if (message.type === "X_SHOT_SCROLL") {
+      events.push(`scroll:${message.y}`);
+      if (resolveFrame1) resolveFrame1({ ok: true });
+    }
+    return page(id, message);
+  };
+  const send = f.chrome.runtime.sendMessage;
+  let frameIndex = 0;
+  f.chrome.runtime.sendMessage = async (message) => {
+    if (message.type === "X_SHOT_FRAME") {
+      const idx = ++frameIndex;
+      events.push(`frame-start:${idx}`);
+      f.trace.push(message);
+      if (idx === 1) return new Promise((resolve) => { resolveFrame1 = resolve; });
+      return { ok: true };
+    }
+    return send(message);
+  };
+  assert.equal((await f.start()).ok, true);
+  assert.equal(events.indexOf("frame-start:1") < events.indexOf("scroll:116"), true, JSON.stringify(events));
+  assert.equal(events.indexOf("scroll:116") < events.indexOf("frame-start:2"), true, JSON.stringify(events));
+
+  const errFixture = fixture();
+  const errPage = errFixture.chrome.tabs.sendMessage;
+  errFixture.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === "X_SHOT_PREPARE") {
+      return {
+        ok: true,
+        capture: { top: 0, left: 0, width: 100, height: 220, topInset: 0, scrollY: 0,
+          viewportWidth: 200, viewportHeight: 120, documentHeight: 300 }
+      };
+    }
+    return errPage(id, message);
+  };
+  const errSend = errFixture.chrome.runtime.sendMessage;
+  let rejectFrame1;
+  errFixture.chrome.runtime.sendMessage = (message) => {
+    if (message.type === "X_SHOT_FRAME") {
+      errFixture.trace.push(message);
+      return new Promise((resolve) => { rejectFrame1 = resolve; });
+    }
+    return errSend(message);
+  };
+  const errTabPage = errFixture.chrome.tabs.sendMessage;
+  errFixture.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === "X_SHOT_SCROLL") {
+      const result = errTabPage(id, message);
+      rejectFrame1({ ok: false, error: "frame-1-bad" });
+      return result;
+    }
+    return errTabPage(id, message);
+  };
+  const failure = await errFixture.start();
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error, "frame-1-bad");
+  assert.equal(errFixture.trace.filter((m) => m.type === "X_SHOT_FRAME").length, 1);
+  assert.equal(errFixture.chrome.offscreen.open, false);
+});
+
+test("offscreen document starts alongside X_SHOT_PREPARE and closes when prepare fails", async () => {
+  const f = fixture();
+  let offscreenCreatedBeforePrepareDone = false;
+  let resolvePrepare;
+  f.chrome.offscreen.createDocument = async () => { f.chrome.offscreen.open = true; };
+  const page = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === "X_SHOT_PREPARE") {
+      return new Promise((resolve) => {
+        resolvePrepare = resolve;
+        queueMicrotask(() => {
+          offscreenCreatedBeforePrepareDone = f.chrome.offscreen.open;
+          resolve({ ok: true, capture: { top: 0, left: 0, width: 100, height: 90, topInset: 0, scrollY: 0,
+            viewportWidth: 200, viewportHeight: 120, documentHeight: 240 } });
+        });
+      });
+    }
+    return page(id, message);
+  };
+  assert.equal((await f.start()).ok, true);
+  assert.equal(resolvePrepare !== undefined, true);
+  assert.equal(offscreenCreatedBeforePrepareDone, true);
+  assert.equal(f.chrome.offscreen.open, false);
+
+  const failed = fixture();
+  const failPage = failed.chrome.tabs.sendMessage;
+  failed.chrome.tabs.sendMessage = async (id, message) => {
+    if (message.type === "X_SHOT_PREPARE") {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return { ok: false, error: "prepare-failed" };
+    }
+    return failPage(id, message);
+  };
+  const result = await failed.start("fail-prepare");
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "prepare-failed");
+  assert.equal(failed.chrome.offscreen.open, false);
+});
