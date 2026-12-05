@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import unittest
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = """<meta charset="utf-8"><style>article{width:300px;min-height:140px}
@@ -94,6 +94,55 @@ class BrowserSmoke(unittest.TestCase):
 
     def script(self, name):
         self.page.add_script_tag(path=str(ROOT / name))
+
+    def test_mp4_setting_persists_in_the_shortcut_options(self):
+        url = "https://x.com/extension-options/options.html"
+        for file in ("options.html", "options.css", "options.js"):
+            self.page.route(f"https://x.com/extension-options/{file}*",
+                            lambda route, _request, asset=file: route.fulfill(path=ROOT / asset))
+        self.page.add_init_script("""(() => {
+          const firefox = location.search === "?firefox";
+          const listeners = [];
+          window.chrome = {
+            runtime: { getManifest: () => ({permissions: firefox ? [] : ["tabCapture", "storage"]}) },
+            commands: {
+              getAll: async () => [{name: "start-capture", shortcut: "Alt+Shift+S"}],
+              ...(firefox ? {openShortcutSettings: async () => { window.shortcutDestination = "firefox"; }} : {})
+            },
+            tabs: {create: async ({url}) => { window.shortcutDestination = url; }},
+            ...(firefox ? {} : {storage: {
+              onChanged: {addListener: (listener) => listeners.push(listener)},
+              local: {
+                get: async (key) => ({[key]: JSON.parse(localStorage.getItem(key))}),
+                set: async (settings) => {
+                  const [key, value] = Object.entries(settings)[0];
+                  localStorage.setItem(key, JSON.stringify(value));
+                  listeners.forEach(listener => listener({[key]: {newValue: value}}, "local"));
+                }
+              }
+            }})
+          };
+        })()""")
+        self.page.goto(url)
+        toggle = self.page.get_by_role("checkbox", name="录制视频帖为 MP4")
+        expect(toggle).to_be_enabled(timeout=2000)
+        expect(toggle).not_to_be_checked()
+        toggle.check()
+        expect(toggle).to_be_enabled()
+        self.page.reload()
+        expect(toggle).to_be_checked()
+        self.page.get_by_role("button", name="更改快捷键").click()
+        self.assertEqual(self.page.evaluate("shortcutDestination"), "chrome://extensions/shortcuts")
+        toggle.uncheck()
+        expect(toggle).to_be_enabled()
+        self.page.reload()
+        expect(toggle).to_be_enabled()
+        expect(toggle).not_to_be_checked()
+
+        self.page.goto(url + "?firefox")
+        expect(self.page.locator("#mp4-settings")).to_be_hidden()
+        self.page.get_by_role("button", name="更改快捷键").click()
+        self.assertEqual(self.page.evaluate("shortcutDestination"), "firefox")
 
     def select(self):
         self.script("content.js")

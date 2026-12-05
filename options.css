@@ -56,7 +56,7 @@ h1 {
 }
 
 .subtitle,
-.shortcut-panel p,
+.setting-panel p,
 .hint {
   color: #536471;
 }
@@ -65,7 +65,7 @@ h1 {
   margin-top: 4px;
 }
 
-.shortcut-panel {
+.setting-panel {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -131,6 +131,27 @@ button:focus-visible {
   line-height: 1.6;
 }
 
+#mp4-settings {
+  margin-top: 24px;
+}
+
+#mp4-enabled {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  accent-color: #1d9bf0;
+}
+
+#mp4-status {
+  min-height: 0;
+  margin: 0 2px;
+}
+
+#mp4-status:not(:empty) {
+  margin-top: 12px;
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     background: #000;
@@ -148,12 +169,12 @@ button:focus-visible {
   }
 
   .subtitle,
-  .shortcut-panel p,
+  .setting-panel p,
   .hint {
     color: #8b98a5;
   }
 
-  .shortcut-panel {
+  .setting-panel {
     background: #202327;
   }
 

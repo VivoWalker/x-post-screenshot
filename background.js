@@ -9,15 +9,18 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 
 installCaptureController(async (job, selection) => {
   const { tabId } = job;
-  const prepared = await job.page("X_SHOT_PREPARE", { selection }, 90000);
+  const settings = await job.step(() => chrome.storage.local.get("mp4Enabled"));
+  const stillOnly = settings.mp4Enabled !== true;
+  const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
   await ensureOffscreenDocument(job);
   const offscreen = (type, fields = {}, ms) => job.step(() =>
     chrome.runtime.sendMessage({ target: "offscreen", type, jobId: job.id, ...fields }), ms).then(requireSuccess);
   const capture = prepared.capture;
   await offscreen("X_SHOT_BEGIN", { capture });
   await captureFrames(job, capture, (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame }));
-  const result = await offscreen("X_SHOT_FINISH", { forVideo: prepared.hasVideo });
-  if (prepared.hasVideo) {
+  const forVideo = !stillOnly && prepared.hasVideo;
+  const result = await offscreen("X_SHOT_FINISH", { forVideo });
+  if (forVideo) {
     await notify(tabId, "progress", "正在准备 MP4 录制…");
     const layout = await job.page("X_SHOT_VIDEO_POSITION", { capture });
     const streamId = await job.step(() => chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }));

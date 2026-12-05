@@ -12,13 +12,14 @@ function event() {
     fire(...args) { for (const f of listeners) f(...args); }, listeners };
 }
 
-function fixture() {
+function fixture(settings = {}) {
   const capture = { top: 0, left: 0, width: 100, height: 240, viewportHeight: 120,
     viewportWidth: 200, documentHeight: 240, scrollY: 0 };
   const trace = [];
   const chrome = {
     windows: { onFocusChanged: event(), onRemoved: event(), get: async () => ({ focused: true }) },
     action: { onClicked: event() }, commands: { onCommand: event() },
+    storage: { local: { get: async (key) => Object.hasOwn(settings, key) ? { [key]: settings[key] } : {} } },
     tabs: { onActivated: event(), onRemoved: event(), onUpdated: event(), onDetached: event(),
       query: async () => [{ id: 3 }],
       captureVisibleTab: async () => "frame",
@@ -191,8 +192,29 @@ test("stitch failure releases offscreen owner and does not copy", async () => {
   assert.equal((await f.start("retry")).ok, true);
 });
 
-test("encoder failure interrupts pending playback and restores the tab", async () => {
-  const f = fixture();
+test("Chrome copies a video post as PNG by default and when MP4 is turned off", async () => {
+  for (const settings of [{}, { mp4Enabled: false }]) {
+    const f = fixture(settings);
+    const send = f.chrome.tabs.sendMessage;
+    f.chrome.tabs.sendMessage = async (id, message) => {
+      const result = await send(id, message);
+      if (message.type === "X_SHOT_PREPARE") {
+        result.hasVideo = true;
+        result.capture.height = 90;
+      }
+      return result;
+    };
+    const result = await f.start();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(f.trace.find((message) => message.type === "X_SHOT_PREPARE").stillOnly, true);
+    assert.equal(f.trace.find((message) => message.type === "X_SHOT_FINISH").forVideo, false);
+    assert.equal(f.trace.find((message) => message.type === "X_SHOT_COPY").dataUrl, "png");
+    assert.ok(!f.trace.some((message) => message.type === "X_SHOT_RECORD_BEGIN"));
+  }
+});
+
+test("enabled MP4 encoder failure interrupts pending playback and restores the tab", async () => {
+  const f = fixture({ mp4Enabled: true });
   const send = f.chrome.tabs.sendMessage;
   f.chrome.tabCapture = { getMediaStreamId: async () => "stream" };
   f.chrome.tabs.sendMessage = async (id, m) => {
@@ -206,6 +228,8 @@ test("encoder failure interrupts pending playback and restores the tab", async (
     return result;
   };
   assert.equal((await f.start()).error, "encoder failed");
+  assert.equal(f.trace.find((message) => message.type === "X_SHOT_PREPARE").stillOnly, false);
+  assert.equal(f.trace.find((message) => message.type === "X_SHOT_FINISH").forVideo, true);
   assert.equal(f.trace.at(-1).type, "X_SHOT_RESTORE");
   assert.equal(f.chrome.offscreen.open, false);
 });

@@ -34,5 +34,42 @@ openButton.addEventListener("click", async () => {
   }
 });
 
+async function setupMp4Setting() {
+  if (!chrome.runtime.getManifest().permissions?.includes("tabCapture")) return;
+  document.getElementById("mp4-settings").hidden = false;
+  const checkbox = document.getElementById("mp4-enabled");
+  const status = document.getElementById("mp4-status");
+  const storage = chrome.storage.local;
+  let saved;
+  try {
+    saved = (await storage.get("mp4Enabled")).mp4Enabled === true;
+  } catch {
+    status.textContent = "读取录制设置失败，请刷新页面后重试。";
+    return;
+  }
+
+  checkbox.checked = saved;
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !changes.mp4Enabled) return;
+    saved = changes.mp4Enabled.newValue === true;
+    checkbox.checked = saved;
+  });
+  checkbox.addEventListener("change", async () => {
+    checkbox.disabled = true;
+    status.textContent = "";
+    try {
+      await storage.set({ mp4Enabled: checkbox.checked });
+      saved = checkbox.checked;
+    } catch {
+      checkbox.checked = saved;
+      status.textContent = "保存录制设置失败，请重试。";
+    } finally {
+      checkbox.disabled = false;
+    }
+  });
+  checkbox.disabled = false;
+}
+
 window.addEventListener("focus", refreshShortcut);
 refreshShortcut();
+setupMp4Setting();

@@ -12,11 +12,11 @@
         <div class="brand-icon" aria-hidden="true">X</div>
         <div>
           <h1>X 帖子截图</h1>
-          <p class="subtitle">快捷键设置</p>
+          <p class="subtitle">截图设置</p>
         </div>
       </div>
 
-      <section class="shortcut-panel" aria-labelledby="shortcut-title">
+      <section class="setting-panel" aria-labelledby="shortcut-title">
         <div>
           <h2 id="shortcut-title">开始截图</h2>
           <p>在 X 页面按下快捷键，进入帖子选择模式。</p>
@@ -28,6 +28,17 @@
 
       <button id="open-shortcuts" type="button">更改快捷键</button>
       <p id="shortcut-hint" class="hint"></p>
+
+      <section id="mp4-settings" aria-labelledby="mp4-title" hidden>
+        <div class="setting-panel">
+          <div>
+            <h2 id="mp4-title"><label for="mp4-enabled">录制视频帖为 MP4</label></h2>
+            <p id="mp4-hint">关闭时，含视频的帖子也会复制为静态 PNG。</p>
+          </div>
+          <input id="mp4-enabled" type="checkbox" aria-describedby="mp4-hint" disabled>
+        </div>
+        <p id="mp4-status" class="status" aria-live="polite"></p>
+      </section>
     </main>
     <script src="options.js"></script>
   </body>
