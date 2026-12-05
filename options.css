@@ -36,13 +36,8 @@ body {
 .brand-icon {
   width: 54px;
   height: 54px;
-  display: grid;
-  place-items: center;
-  border-radius: 15px;
-  background: #0f1419;
-  color: #fff;
-  font-size: 25px;
-  font-weight: 700;
+  flex: 0 0 auto;
+  display: block;
 }
 
 h1,
@@ -161,11 +156,6 @@ button:focus-visible {
   .settings-card {
     border-color: #2f3336;
     background: #16181c;
-  }
-
-  .brand-icon {
-    background: #e7e9ea;
-    color: #0f1419;
   }
 
   .subtitle,

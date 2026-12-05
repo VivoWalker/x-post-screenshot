@@ -141,14 +141,29 @@ test("Firefox package is self-contained and both manifests reference shipped fil
     assert.match(description, /PNG/);
     assert.equal(browser_specific_settings.gecko.id, "x-post-screenshot@vivowalker.github.io");
     assert.deepEqual(browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);
+    const iconSizes = ["16", "32", "48", "128"];
+    const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    assert.deepEqual(Object.keys(chrome.icons).sort((a, b) => Number(a) - Number(b)), iconSizes);
+    assert.deepEqual(chrome.action.default_icon, chrome.icons);
     for (const [where, config] of [[dir, firefox], [root, chrome]]) {
       const files = [...(config.background.scripts || [config.background.service_worker]), config.options_ui.page,
         ...config.content_scripts.flatMap((c) => [...c.js, ...c.css])];
       for (const file of files) assert.equal(fs.readFileSync(path.join(where, file), "utf8"), source(file));
+      for (const iconMap of [config.icons, config.action.default_icon]) {
+        assert.deepEqual(iconMap, chrome.icons);
+        for (const [size, iconFile] of Object.entries(iconMap)) {
+          const buf = fs.readFileSync(path.join(where, iconFile));
+          assert.equal(Buffer.compare(buf, fs.readFileSync(path.join(root, iconFile))), 0);
+          assert.equal(Buffer.compare(buf.subarray(0, 8), pngSignature), 0);
+          assert.equal(buf.readUInt32BE(16), Number(size));
+          assert.equal(buf.readUInt32BE(20), Number(size));
+        }
+      }
       assert.equal(config.manifest_version, 3);
     }
     assert.deepEqual(fs.readdirSync(dir).sort(), ["capture-controller.js", "content.css", "content.js", "firefox-background.js",
-      "manifest.json", "options.css", "options.html", "options.js", "png-stitch.js"]);
+      "icons", "manifest.json", "options.css", "options.html", "options.js", "png-stitch.js"]);
+    assert.deepEqual(fs.readdirSync(path.join(dir, "icons")).sort(), ["icon-128.png", "icon-16.png", "icon-32.png", "icon-48.png"]);
     assert.ok(!/chrome\.(offscreen|tabCapture|downloads)/.test(source("firefox-background.js") + source("capture-controller.js")));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

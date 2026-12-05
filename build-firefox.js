@@ -15,12 +15,18 @@ const files = [
   "content.css",
   "options.html",
   "options.js",
-  "options.css"
+  "options.css",
+  "icons/icon-16.png",
+  "icons/icon-32.png",
+  "icons/icon-48.png",
+  "icons/icon-128.png"
 ];
 
 fs.mkdirSync(destination, { recursive: true });
 for (const file of files) {
-  fs.copyFileSync(path.join(root, file), path.join(destination, file));
+  const target = path.join(destination, file);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.copyFileSync(path.join(root, file), target);
 }
 const chromeManifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
 const firefoxManifest = {

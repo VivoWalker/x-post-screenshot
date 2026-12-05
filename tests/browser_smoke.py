@@ -97,7 +97,7 @@ class BrowserSmoke(unittest.TestCase):
 
     def test_mp4_setting_persists_in_the_shortcut_options(self):
         url = "https://x.com/extension-options/options.html"
-        for file in ("options.html", "options.css", "options.js"):
+        for file in ("options.html", "options.css", "options.js", "icons/icon-32.png", "icons/icon-128.png"):
             self.page.route(f"https://x.com/extension-options/{file}*",
                             lambda route, _request, asset=file: route.fulfill(path=ROOT / asset))
         self.page.add_init_script("""(() => {

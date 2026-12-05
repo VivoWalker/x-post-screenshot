@@ -3,6 +3,12 @@
   "name": "X 帖子截图",
   "version": "0.6.7",
   "description": "用快捷键截取 X/Twitter 帖子并复制 PNG 到剪贴板，可在选项中开启 MP4 录制。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "activeTab",
     "clipboardWrite",
@@ -41,7 +47,13 @@
     }
   },
   "action": {
-    "default_title": "选择并截图 X 帖子"
+    "default_title": "选择并截图 X 帖子",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "options_ui": {
     "page": "options.html",
