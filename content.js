@@ -180,7 +180,12 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     unmuteTimer: null,
     job: null,
     originalScroll: null,
-    toastTimer: null
+    toastTimer: null,
+    toastRemaining: 0,
+    toastStartedAt: 0,
+    toastPaused: false,
+    toastSwipe: null,
+    toastGlobalsBound: false
   };
 
   runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -1257,28 +1262,232 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     });
   }
 
-  function hideToast(toast) {
-    if (!toast?.classList.contains("visible")) return;
-    toast.classList.remove("visible");
-    // A notice hidden during capture should not flash when the page is restored.
-    toast.classList.toggle("x-shot-toast-leaving",
-      !document.documentElement.classList.contains("x-shot-capturing"));
+  function isDismissibleToast(kind) {
+    return kind === "success" || kind === "error" || kind === "info";
   }
 
-  function showToast(text, kind = "info") {
+  function showPopoverSafe(toast) {
+    if (typeof toast?.showPopover !== "function") return;
+    try {
+      if (!toast.matches?.(":popover-open")) toast.showPopover();
+    } catch { /* Ignore detached or unsupported popover states. */ }
+  }
+
+  function hidePopoverSafe(toast) {
+    if (typeof toast?.hidePopover !== "function") return;
+    try {
+      if (!toast.matches || toast.matches(":popover-open")) toast.hidePopover();
+    } catch { /* Ignore detached or unsupported popover states. */ }
+  }
+
+  function pauseToastTimer() {
+    if (state.toastTimer == null) return;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = null;
+    state.toastRemaining = Math.max(0, state.toastRemaining - (performance.now() - state.toastStartedAt));
+  }
+
+  function resumeToastTimer(toast) {
+    if (!toast?.classList.contains("visible") || state.toastPaused || document.hidden ||
+        state.toastRemaining <= 0 || state.toastTimer != null) return;
+    state.toastStartedAt = performance.now();
+    state.toastTimer = setTimeout(() => {
+      state.toastTimer = null;
+      state.toastRemaining = 0;
+      hideToast(toast);
+    }, state.toastRemaining);
+  }
+
+  function buildToastIcon(kind) {
+    const svgNS = "http://www.w3.org/2000/svg";
+    if (kind !== "success" && kind !== "error" && kind !== "progress") return null;
+    const wrapper = document.createElement("span");
+    wrapper.className = "x-shot-toast-icon";
+    wrapper.setAttribute("aria-hidden", "true");
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "24");
+    svg.setAttribute("height", "24");
+
+    if (kind === "success") {
+      svg.setAttribute("fill", "currentColor");
+      const path = document.createElementNS(svgNS, "path");
+      path.setAttribute("fill-rule", "evenodd");
+      path.setAttribute("clip-rule", "evenodd");
+      path.setAttribute("d", "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20m-1.37 11.54-1.96-1.78-1.34 1.48 3.54 3.22 5.41-6.84-1.56-1.24z");
+      svg.appendChild(path);
+    } else if (kind === "error") {
+      svg.setAttribute("fill", "currentColor");
+      const backing = document.createElementNS(svgNS, "circle");
+      backing.setAttribute("fill", "#ffffff");
+      backing.setAttribute("cx", "12");
+      backing.setAttribute("cy", "12");
+      backing.setAttribute("r", "10");
+      const path = document.createElementNS(svgNS, "path");
+      path.setAttribute("fill-rule", "evenodd");
+      path.setAttribute("clip-rule", "evenodd");
+      path.setAttribute("d", "M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20m0 8.59-2.3-2.3-1.4 1.42L10.57 12 8.3 14.3l1.42 1.4L12 13.42l2.3 2.3 1.4-1.42-2.28-2.3 2.3-2.3-1.42-1.4z");
+      svg.append(backing, path);
+    } else {
+      svg.setAttribute("class", "x-shot-toast-spinner");
+      svg.setAttribute("fill", "none");
+      const track = document.createElementNS(svgNS, "circle");
+      track.setAttribute("opacity", "0.2");
+      track.setAttribute("cx", "12");
+      track.setAttribute("cy", "12");
+      track.setAttribute("r", "10.75");
+      track.setAttribute("stroke", "currentColor");
+      track.setAttribute("stroke-width", "2.5");
+      const arc = document.createElementNS(svgNS, "circle");
+      arc.setAttribute("cx", "12");
+      arc.setAttribute("cy", "12");
+      arc.setAttribute("pathLength", "100");
+      arc.setAttribute("r", "10.75");
+      arc.setAttribute("stroke", "currentColor");
+      arc.setAttribute("stroke-dasharray", "25 75");
+      arc.setAttribute("stroke-linecap", "round");
+      arc.setAttribute("stroke-width", "2.5");
+      svg.append(track, arc);
+    }
+    wrapper.appendChild(svg);
+    return wrapper;
+  }
+
+  function ensureToast() {
     let toast = document.getElementById("x-shot-toast");
     if (!toast) {
       toast = document.createElement("div");
       toast.id = "x-shot-toast";
+      toast.setAttribute("role", "status");
+      toast.setAttribute("aria-live", "polite");
+      toast.setAttribute("aria-atomic", "true");
+      if ("popover" in toast) toast.popover = "manual";
+
+      toast.addEventListener("pointerenter", () => {
+        if (!toast.classList.contains("visible") || !isDismissibleToast(toast.dataset.kind)) return;
+        state.toastPaused = true;
+        pauseToastTimer();
+      });
+      toast.addEventListener("pointerleave", () => {
+        state.toastPaused = false;
+        resumeToastTimer(toast);
+      });
+      toast.addEventListener("pointerdown", (event) => {
+        if (event.button > 0 || !toast.classList.contains("visible") || !isDismissibleToast(toast.dataset.kind)) return;
+        pauseToastTimer();
+        toast.classList.remove("x-shot-toast-snapback");
+        state.toastSwipe = { pointerId: event.pointerId, startY: event.clientY, startTime: performance.now(), dy: 0 };
+        try { toast.setPointerCapture?.(event.pointerId); } catch { /* Ignore capture errors. */ }
+      });
+      toast.addEventListener("pointermove", (event) => {
+        if (!state.toastSwipe || event.pointerId !== state.toastSwipe.pointerId) return;
+        const dy = Math.max(0, event.clientY - state.toastSwipe.startY);
+        state.toastSwipe.dy = dy;
+        if (dy > 2) toast.classList.add("x-shot-toast-swiping");
+        toast.style.setProperty("--x-shot-swipe-y", `${dy}px`);
+      });
+      const endSwipe = (event) => {
+        if (!state.toastSwipe || event.pointerId !== state.toastSwipe.pointerId) return;
+        const { dy, startTime } = state.toastSwipe;
+        state.toastSwipe = null;
+        toast.classList.remove("x-shot-toast-swiping");
+        const velocity = dy / Math.max(1, performance.now() - startTime);
+        if (event.type === "pointerup" && (dy >= 45 || (dy > 8 && velocity > 0.11))) {
+          hideToast(toast, { swiped: true });
+          return;
+        }
+        toast.style.removeProperty("--x-shot-swipe-y");
+        if (dy > 2) toast.classList.add("x-shot-toast-snapback");
+        resumeToastTimer(toast);
+      };
+      toast.addEventListener("pointerup", endSwipe);
+      toast.addEventListener("pointercancel", endSwipe);
+      toast.addEventListener("animationend", (event) => {
+        if ((event.animationName === "x-shot-toast-leave" || event.animationName === "x-shot-toast-swipe-out") &&
+            !toast.classList.contains("visible")) {
+          toast.classList.remove("x-shot-toast-leaving", "x-shot-toast-swipe-out", "x-shot-toast-swiped");
+          toast.style.removeProperty("--x-shot-swipe-y");
+          hidePopoverSafe(toast);
+        }
+      });
+
       document.documentElement.appendChild(toast);
     }
+
+    if (!state.toastGlobalsBound) {
+      state.toastGlobalsBound = true;
+      document.addEventListener("visibilitychange", () => {
+        const current = document.getElementById("x-shot-toast");
+        if (document.hidden) pauseToastTimer();
+        else resumeToastTimer(current);
+      });
+      document.addEventListener("fullscreenchange", () => {
+        const current = document.getElementById("x-shot-toast");
+        if (current?.classList.contains("visible")) showPopoverSafe(current);
+      });
+    }
+    return toast;
+  }
+
+  function hideToast(toast, { swiped = false } = {}) {
+    clearTimeout(state.toastTimer);
+    state.toastTimer = null;
+    state.toastRemaining = 0;
+    state.toastSwipe = null;
+    if (!toast?.classList.contains("visible")) return;
+    toast.classList.remove("visible", "x-shot-toast-swiping", "x-shot-toast-snapback");
+    // A notice hidden during capture should not flash when the page is restored.
+    if (document.documentElement.classList.contains("x-shot-capturing")) {
+      toast.classList.remove("x-shot-toast-leaving", "x-shot-toast-swipe-out", "x-shot-toast-swiped");
+      toast.style.removeProperty("--x-shot-swipe-y");
+      hidePopoverSafe(toast);
+      return;
+    }
+    if (swiped) {
+      toast.classList.remove("x-shot-toast-leaving");
+      toast.classList.add("x-shot-toast-swipe-out", "x-shot-toast-swiped");
+    } else {
+      toast.classList.remove("x-shot-toast-swipe-out", "x-shot-toast-swiped");
+      toast.style.removeProperty("--x-shot-swipe-y");
+      toast.classList.add("x-shot-toast-leaving");
+    }
+    const animating = typeof toast.getAnimations === "function" && toast.getAnimations().some(
+      (animation) => animation.animationName === "x-shot-toast-leave" ||
+        animation.animationName === "x-shot-toast-swipe-out"
+    );
+    if (!animating) hidePopoverSafe(toast);
+  }
+
+  function showToast(text, kind = "info") {
+    const toast = ensureToast();
     const changedKind = toast.dataset.kind !== kind;
     toast.dataset.kind = kind;
-    toast.textContent = text;
-    toast.classList.remove("x-shot-toast-leaving");
+
+    let textEl = toast.querySelector(".x-shot-toast-text");
+    if (changedKind || !textEl) {
+      const children = [];
+      const icon = buildToastIcon(kind);
+      if (icon) children.push(icon);
+      textEl = document.createElement("span");
+      textEl.className = "x-shot-toast-text";
+      children.push(textEl);
+      toast.replaceChildren(...children);
+    }
+    textEl.textContent = text;
+
+    toast.classList.remove(
+      "x-shot-toast-leaving",
+      "x-shot-toast-swipe-out",
+      "x-shot-toast-swiping",
+      "x-shot-toast-swiped",
+      "x-shot-toast-snapback"
+    );
+    toast.style.removeProperty("--x-shot-swipe-y");
+    showPopoverSafe(toast);
     toast.classList.add("visible");
     // Reuse the animation when a new kind replaces the current notice in place.
-    if (changedKind) {
+    if (changedKind && typeof toast.getAnimations === "function") {
       const entrance = toast.getAnimations().find((animation) => animation.animationName === "x-shot-toast-arrive");
       if (entrance) {
         entrance.currentTime = 0;
@@ -1286,11 +1495,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       }
     }
     clearTimeout(state.toastTimer);
-    if (kind !== "progress" && kind !== "selection") {
-      state.toastTimer = setTimeout(
-        () => hideToast(toast),
-        kind === "error" ? 12000 : 2600
-      );
-    }
+    state.toastTimer = null;
+    state.toastRemaining = isDismissibleToast(kind) ? (kind === "error" ? 12000 : 4000) : 0;
+    resumeToastTimer(toast);
   }
 })();

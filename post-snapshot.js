@@ -13,7 +13,7 @@
   const HIDDEN = '[hidden], [aria-hidden="true"], .sr-only, .visually-hidden';
   const REPLY_CONTEXT = '[data-testid="replyContext"], [data-testid="replyingTo"], [data-slot="reply-context"], [data-slot="post-reply-context"]';
   const REPLY_LABEL = /^(?:replying to|正在回复|回复给|回覆給|返信先[:：]?)\s*@/i;
-  const TRANSIENT_EXCLUDE = '#x-shot-toast, .x-shot-selection-box, #immersive-translate-popup, [data-testid*="hovercard" i], [role="tooltip"], [role="dialog"], .x-shot-transient-hidden, .x-shot-original-media-hidden';
+  const TRANSIENT_EXCLUDE = '#x-shot-toast, .x-shot-selection-box, #immersive-translate-popup, [data-testid*="hovercard" i], [data-sonner-toaster], [data-sonner-toast], [role="tooltip"], [role="dialog"], .x-shot-transient-hidden, .x-shot-original-media-hidden';
   const SKIP_TAGS = new Set([
     "SCRIPT", "STYLE", "LINK", "META", "BASE", "NOSCRIPT",
     "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "AUDIO"

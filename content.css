@@ -27,105 +27,146 @@ html.x-shot-selecting::after {
 }
 
 #x-shot-toast {
+  --x-shot-toast-bottom: calc(var(--x-cookie-banner-clearance, 0px) + max(24px, calc(var(--safe-area-bottom, 0px) + var(--x-toast-clearance, var(--x-bottom-bar-clearance, 0px)))));
   position: fixed;
-  left: 50%;
-  bottom: 28px;
+  inset: auto auto var(--x-shot-toast-bottom) 50%;
   z-index: 2147483647;
-  transform: translate(-50%, 5px) scale(0.98);
-  padding: 10px 16px;
-  border-radius: 999px;
-  color: #fff;
-  background: rgba(15, 20, 25, 0.94);
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.28);
-  font: 600 14px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: max-content;
+  max-width: min(420px, calc(100vw - 32px));
+  height: auto;
+  margin: 0;
+  padding: 12px;
+  overflow: visible;
+  border: none;
+  border-radius: 16px;
+  color: var(--x-fg-on-color, #ffffff);
+  background: var(--x-toast-bg, rgba(34, 34, 34, 0.6));
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--x-shadow-toast, 0 8px 32px rgba(0, 0, 0, 0.349));
+  font: 500 15px/20px var(--x-font-brand, TwitterChirp), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  overflow-wrap: anywhere;
   opacity: 0;
+  transform: translate(-50%, 100%);
   pointer-events: none;
+  user-select: none;
+  touch-action: none;
+}
+
+#x-shot-toast::backdrop {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  #x-shot-toast {
+    --x-shot-toast-bottom: calc(max(var(--safe-area-bottom, 0px), var(--x-cookie-banner-clearance, 0px)) + var(--x-toast-clearance, calc(var(--x-bottom-bar-clearance, 0px) + 16px)));
+  }
+}
+
+@supports (corner-shape: squircle) {
+  #x-shot-toast {
+    border-radius: 28.8px;
+    corner-shape: squircle;
+  }
+}
+
+#x-shot-toast[data-kind="selection"] {
+  max-width: min(560px, calc(100vw - 32px));
 }
 
 #x-shot-toast.visible {
   opacity: 1;
-  transform: translate(-50%, 0);
+  transform: translate(-50%, var(--x-shot-swipe-y, 0px));
 }
 
-#x-shot-toast[data-kind="error"] {
-  background: rgba(200, 30, 45, 0.96);
+#x-shot-toast.visible:is([data-kind="success"], [data-kind="error"], [data-kind="info"]) {
+  pointer-events: auto;
+  cursor: grab;
 }
 
-#x-shot-toast[data-kind="success"] {
-  box-sizing: border-box;
-  width: max-content;
-  max-width: min(540px, calc(100vw - 24px));
-  padding-inline-start: 42px;
-  overflow-wrap: anywhere;
-  background: #136747;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24), inset 0 0 0 1px rgba(230, 255, 240, 0.16);
+#x-shot-toast.x-shot-toast-swiping {
+  cursor: grabbing;
+  transition: none !important;
+  animation: none !important;
 }
 
-#x-shot-toast[data-kind="success"]::before,
-#x-shot-toast[data-kind="success"]::after {
-  content: "";
-  position: absolute;
-  top: 50%;
+.x-shot-toast-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
 }
 
-#x-shot-toast[data-kind="success"]::before {
-  inset-inline-start: 11px;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #def8ea;
-  transform: translateY(-50%);
+.x-shot-toast-icon svg {
+  display: block;
+  width: 24px;
+  height: 24px;
 }
 
-#x-shot-toast[data-kind="success"]::after {
-  inset-inline-start: 17px;
-  box-sizing: content-box;
-  width: 5px;
-  height: 9px;
-  border: solid #135438;
-  border-width: 0 2px 2px 0;
-  transform: translateY(-62%) rotate(45deg);
+#x-shot-toast[data-kind="success"] .x-shot-toast-icon {
+  color: var(--x-fg-success, #00ba7c);
+}
+
+#x-shot-toast[data-kind="error"] .x-shot-toast-icon {
+  color: var(--x-fg-destructive, #f4212e);
+}
+
+#x-shot-toast[data-kind="progress"] .x-shot-toast-icon {
+  color: inherit;
+}
+
+.x-shot-toast-text {
+  min-width: 0;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  /* PNG success can arrive while the toast is still hidden for capture. */
-  html:not(.x-shot-capturing) #x-shot-toast.visible {
-    animation: x-shot-toast-arrive 240ms ease-out both;
-  }
-
-  html:not(.x-shot-capturing) #x-shot-toast.visible[data-kind="success"]::after {
-    animation: x-shot-success-check 145ms ease-out 85ms both;
+  /* Success/error toasts can arrive while still hidden for capture. */
+  html:not(.x-shot-capturing) #x-shot-toast.visible:not(.x-shot-toast-swiping):not(.x-shot-toast-swiped) {
+    animation: x-shot-toast-arrive 400ms ease both;
   }
 
   html:not(.x-shot-capturing) #x-shot-toast.x-shot-toast-leaving {
-    animation: x-shot-toast-leave 240ms ease-in both;
+    animation: x-shot-toast-leave 400ms ease both;
   }
 
-  html:not(.x-shot-capturing) #x-shot-toast.x-shot-toast-leaving[data-kind="success"]::after {
-    animation: x-shot-success-check-hide 145ms ease-in 10ms both;
+  html:not(.x-shot-capturing) #x-shot-toast.x-shot-toast-swipe-out {
+    animation: x-shot-toast-swipe-out 200ms ease-out forwards;
+  }
+
+  html:not(.x-shot-capturing) #x-shot-toast.x-shot-toast-snapback {
+    transition: transform 200ms ease-out;
+  }
+
+  html:not(.x-shot-capturing) #x-shot-toast.visible[data-kind="progress"] .x-shot-toast-spinner {
+    animation: x-shot-toast-spin 0.75s linear infinite;
   }
 }
 
 @keyframes x-shot-toast-arrive {
-  from { opacity: 0; transform: translate(-50%, 5px) scale(0.98); }
-  62% { opacity: 1; transform: translate(-50%, -1px) scale(1.02); }
-  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  from { opacity: 0; transform: translate(-50%, 100%); }
+  to { opacity: 1; transform: translate(-50%, 0); }
 }
 
 @keyframes x-shot-toast-leave {
-  from { opacity: 1; transform: translate(-50%, 0) scale(1); }
-  38% { opacity: 1; transform: translate(-50%, -1px) scale(1.02); }
-  to { opacity: 0; transform: translate(-50%, 5px) scale(0.98); }
+  from { opacity: 1; transform: translate(-50%, 0); }
+  to { opacity: 0; transform: translate(-50%, 100%); }
 }
 
-@keyframes x-shot-success-check {
-  from { opacity: 0; }
-  to { opacity: 1; }
+@keyframes x-shot-toast-swipe-out {
+  from { opacity: 1; transform: translate(-50%, var(--x-shot-swipe-y, 0px)); }
+  to { opacity: 0; transform: translate(-50%, calc(var(--x-shot-swipe-y, 0px) + 100%)); }
 }
 
-@keyframes x-shot-success-check-hide {
-  from { opacity: 1; }
-  to { opacity: 0; }
+@keyframes x-shot-toast-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
 }
 
 html.x-shot-capturing #x-shot-toast,
@@ -133,6 +174,7 @@ html.x-shot-capturing header[role="banner"],
 html.x-shot-capturing [data-testid="BottomBar"],
 html.x-shot-capturing [data-testid="mask"],
 html.x-shot-capturing [data-testid="toast"],
+html.x-shot-capturing [data-sonner-toaster],
 html.x-shot-capturing [data-testid*="hovercard" i],
 html.x-shot-capturing [role="tooltip"],
 html.x-shot-capturing #immersive-translate-popup,

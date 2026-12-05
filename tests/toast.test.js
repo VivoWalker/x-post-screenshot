@@ -1,0 +1,280 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const root = path.resolve(__dirname, "..");
+const readSource = (file) => fs.readFileSync(path.join(root, file), "utf8");
+
+function createToastEnv() {
+  let nowMs = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  let messageHandler = null;
+
+  class ClassList {
+    constructor(el) {
+      this.el = el;
+      this.set = new Set();
+    }
+    add(...names) { names.forEach((n) => this.set.add(n)); }
+    remove(...names) { names.forEach((n) => this.set.delete(n)); }
+    contains(name) { return this.set.has(name); }
+    toggle(name, force) {
+      if (force === undefined) {
+        if (this.set.has(name)) { this.set.delete(name); return false; }
+        this.set.add(name); return true;
+      }
+      if (force) this.set.add(name); else this.set.delete(name);
+      return force;
+    }
+  }
+
+  class MockElement {
+    constructor(tagName, namespaceURI = "http://www.w3.org/1999/xhtml") {
+      this.tagName = tagName;
+      this.namespaceURI = namespaceURI;
+      this.classList = new ClassList(this);
+      this.attributes = new Map();
+      this.dataset = {};
+      this.children = [];
+      this.listeners = new Map();
+      this.popover = "";
+      this._popoverOpen = false;
+      this._textContent = "";
+      this._animations = [];
+      this.style = {
+        props: new Map(),
+        setProperty(k, v) { this.props.set(k, String(v)); },
+        getPropertyValue(k) { return this.props.get(k) || ""; },
+        removeProperty(k) { this.props.delete(k); }
+      };
+    }
+    set className(val) {
+      this.classList.set = new Set(String(val).split(/\s+/).filter(Boolean));
+    }
+    get className() {
+      return [...this.classList.set].join(" ");
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "class") this.className = v;
+    }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    appendChild(child) { this.children.push(child); return child; }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+    set textContent(v) {
+      this._textContent = String(v);
+      this.children = [];
+    }
+    get textContent() {
+      if (this.children.length) return this.children.map((c) => c.textContent).join("");
+      return this._textContent;
+    }
+    querySelector(sel) {
+      if (sel.startsWith(".")) {
+        const cls = sel.slice(1);
+        const queue = [...this.children];
+        while (queue.length) {
+          const item = queue.shift();
+          if (item.classList?.contains(cls)) return item;
+          if (item.children) queue.push(...item.children);
+        }
+      }
+      return null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) || []) fn(event);
+    }
+    matches(sel) {
+      if (sel === ":popover-open") return this._popoverOpen;
+      return false;
+    }
+    showPopover() { this._popoverOpen = true; }
+    hidePopover() { this._popoverOpen = false; }
+    getAnimations() { return this._animations; }
+  }
+
+  const docListeners = new Map();
+  const doc = {
+    hidden: false,
+    documentElement: new MockElement("html"),
+    createElement: (tag) => new MockElement(tag),
+    createElementNS: (ns, tag) => new MockElement(tag, ns),
+    getElementById(id) {
+      return this.documentElement.children.find((el) => el.id === id) || null;
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of docListeners.get(event.type) || []) fn(event);
+    }
+  };
+
+  function setTimer(fn, delay) {
+    const id = nextTimerId++;
+    timers.set(id, { fn, runAt: nowMs + Math.max(0, delay) });
+    return id;
+  }
+  function clearTimer(id) { timers.delete(id); }
+  function advanceTime(ms) {
+    const target = nowMs + ms;
+    while (true) {
+      let nextId = null;
+      let nextRun = Infinity;
+      for (const [id, entry] of timers) {
+        if (entry.runAt <= target && entry.runAt < nextRun) {
+          nextId = id;
+          nextRun = entry.runAt;
+        }
+      }
+      if (nextId === null) break;
+      const entry = timers.get(nextId);
+      timers.delete(nextId);
+      nowMs = entry.runAt;
+      entry.fn();
+    }
+    nowMs = target;
+  }
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { messageHandler = fn; } },
+        sendMessage: async () => ({ ok: true })
+      }
+    },
+    performance: { now: () => nowMs },
+    setTimeout: setTimer,
+    clearTimeout: clearTimer,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    crypto: { randomUUID: () => "job-1" },
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
+  });
+  vm.runInContext(readSource("content.js"), ctx);
+
+  const sendNotice = (kind, text) => messageHandler({ type: "X_SHOT_NOTICE", kind, text }, {}, () => {});
+  return { doc, sendNotice, advanceTime, getNow: () => nowMs };
+}
+
+test("content.css matches latest X toast tokens, squircle radius, animations, and hides Sonner toasters", () => {
+  const css = readSource("content.css");
+  assert.match(css, /--x-toast-bg,\s*rgba\(34,\s*34,\s*34,\s*0\.6\)/);
+  assert.match(css, /backdrop-filter:\s*blur\(12px\)/);
+  assert.match(css, /border-radius:\s*16px/);
+  assert.match(css, /@supports\s*\(corner-shape:\s*squircle\)/);
+  assert.match(css, /border-radius:\s*28\.8px;\s*corner-shape:\s*squircle/);
+  assert.match(css, /animation:\s*x-shot-toast-arrive\s+400ms\s+ease\s+both/);
+  assert.match(css, /animation:\s*x-shot-toast-leave\s+400ms\s+ease\s+both/);
+  assert.match(css, /animation:\s*x-shot-toast-swipe-out\s+200ms\s+ease-out\s+forwards/);
+  assert.match(css, /animation:\s*x-shot-toast-spin\s+0\.75s\s+linear\s+infinite/);
+  assert.match(css, /--x-fg-success,\s*#00ba7c/);
+  assert.match(css, /--x-fg-destructive,\s*#f4212e/);
+  assert.match(css, /translate\(-50%,\s*100%\)/);
+  assert.match(css, /html\.x-shot-capturing\s+\[data-sonner-toaster\]/);
+  assert.match(readSource("post-snapshot.js"), /\[data-sonner-toaster\],\s*\[data-sonner-toast\]/);
+});
+
+test("toast renders X SVG icons without polluting textContent and auto-dismisses at 4000ms / 12000ms", () => {
+  const { doc, sendNotice, advanceTime } = createToastEnv();
+
+  sendNotice("success", "已复制到剪贴板");
+  const toast = doc.getElementById("x-shot-toast");
+  assert.ok(toast);
+  assert.equal(toast.popover, "manual");
+  assert.equal(toast._popoverOpen, true);
+  assert.equal(toast.textContent, "已复制到剪贴板");
+  assert.equal(toast.querySelector(".x-shot-toast-icon")?.children[0]?.tagName, "svg");
+  assert.equal(toast.classList.contains("visible"), true);
+
+  advanceTime(3999);
+  assert.equal(toast.classList.contains("visible"), true);
+  advanceTime(1);
+  assert.equal(toast.classList.contains("visible"), false);
+  assert.equal(toast.classList.contains("x-shot-toast-leaving"), true);
+
+  // Error toast renders error icon and lasts 12000ms
+  sendNotice("error", "截图失败");
+  assert.equal(toast.textContent, "截图失败");
+  assert.equal(toast.querySelector(".x-shot-toast-icon")?.children[0]?.children.length, 2);
+  advanceTime(11999);
+  assert.equal(toast.classList.contains("visible"), true);
+  advanceTime(1);
+  assert.equal(toast.classList.contains("visible"), false);
+
+  // Info & selection have no icon; progress has spinner and stays persistent while updating text in place
+  sendNotice("info", "已取消");
+  assert.equal(toast.querySelector(".x-shot-toast-icon"), null);
+
+  sendNotice("progress", "第 1 段");
+  const iconNode = toast.querySelector(".x-shot-toast-icon");
+  assert.ok(iconNode.children[0].classList.contains("x-shot-toast-spinner"));
+  let playCalls = 0;
+  toast._animations = [{ animationName: "x-shot-toast-arrive", play() { playCalls++; } }];
+  sendNotice("progress", "第 2 段");
+  assert.equal(toast.textContent, "第 2 段");
+  assert.equal(toast.querySelector(".x-shot-toast-icon"), iconNode);
+  assert.equal(playCalls, 0);
+  advanceTime(20000);
+  assert.equal(toast.classList.contains("visible"), true);
+});
+
+test("toast timer pauses on hover and hidden tab, and supports swipe-down to dismiss or snapback", () => {
+  const { doc, sendNotice, advanceTime } = createToastEnv();
+
+  sendNotice("success", "已复制到剪贴板");
+  const toast = doc.getElementById("x-shot-toast");
+
+  // Run 1500ms, then hover for 5000ms -> still visible, 2500ms remaining
+  advanceTime(1500);
+  toast.dispatchEvent({ type: "pointerenter" });
+  advanceTime(5000);
+  assert.equal(toast.classList.contains("visible"), true);
+  toast.dispatchEvent({ type: "pointerleave" });
+  advanceTime(2499);
+  assert.equal(toast.classList.contains("visible"), true);
+
+  // Hide document for 5000ms -> paused with 1ms left; resumes when visible
+  doc.hidden = true;
+  doc.dispatchEvent({ type: "visibilitychange" });
+  advanceTime(5000);
+  assert.equal(toast.classList.contains("visible"), true);
+  doc.hidden = false;
+  doc.dispatchEvent({ type: "visibilitychange" });
+  advanceTime(1);
+  assert.equal(toast.classList.contains("visible"), false);
+
+  // Small slow drag snaps back without dismissing
+  sendNotice("success", "再次成功");
+  toast.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 1, clientY: 500 });
+  toast.dispatchEvent({ type: "pointermove", pointerId: 1, clientY: 515 });
+  assert.equal(toast.classList.contains("x-shot-toast-swiping"), true);
+  assert.equal(toast.style.getPropertyValue("--x-shot-swipe-y"), "15px");
+  advanceTime(500);
+  toast.dispatchEvent({ type: "pointerup", pointerId: 1, clientY: 515 });
+  assert.equal(toast.classList.contains("visible"), true);
+  assert.equal(toast.classList.contains("x-shot-toast-snapback"), true);
+  assert.equal(toast.style.getPropertyValue("--x-shot-swipe-y"), "");
+
+  // Downward swipe >= 45px dismisses with swipe-out class
+  toast.dispatchEvent({ type: "pointerdown", button: 0, pointerId: 2, clientY: 500 });
+  toast.dispatchEvent({ type: "pointermove", pointerId: 2, clientY: 550 });
+  toast.dispatchEvent({ type: "pointerup", pointerId: 2, clientY: 550 });
+  assert.equal(toast.classList.contains("visible"), false);
+  assert.equal(toast.classList.contains("x-shot-toast-swipe-out"), true);
+  assert.equal(toast.classList.contains("x-shot-toast-swiped"), true);
+});

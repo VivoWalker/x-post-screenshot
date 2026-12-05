@@ -1054,25 +1054,27 @@ class BrowserSmoke(unittest.TestCase):
           const animatedWhileHidden = Boolean(animation());
           await request("X_SHOT_RESTORE");
           const entrance = animation();
-          const checkDelay = parseFloat(getComputedStyle(toast, "::after").animationDelay);
+          const icon = toast.querySelector(".x-shot-toast-icon");
           await entrance?.finished;
           const style = getComputedStyle(toast);
-          const [red, green, blue] = style.backgroundColor.match(/\\d+/g).map(Number);
+          const iconColor = getComputedStyle(icon).color.match(/\\d+/g).map(Number);
+          const bg = style.backgroundColor.match(/[\\d.]+/g).map(Number);
           return {
-            hidden, animatedWhileHidden, checkDelay,
+            hidden, animatedWhileHidden,
             duration: entrance?.effect.getTiming().duration || 0,
-            green: green > red && green > blue,
+            frosted: bg[0] === 34 && bg[1] === 34 && bg[2] === 34 && (bg[3] ?? 1) < 1 &&
+              (style.backdropFilter || style.webkitBackdropFilter || "").includes("blur(12px)"),
+            greenIcon: iconColor[1] > iconColor[0] && iconColor[1] > iconColor[2],
             visible: style.visibility === "visible" && style.opacity === "1",
             text: toast.textContent
           };
         }""")
         self.assertTrue(result["hidden"])
         self.assertFalse(result["animatedWhileHidden"])
-        self.assertTrue(result["green"])
+        self.assertTrue(result["frosted"])
+        self.assertTrue(result["greenIcon"])
         self.assertTrue(result["visible"])
-        self.assertGreater(result["duration"], 0)
-        self.assertLessEqual(result["duration"], 300)
-        self.assertGreater(result["checkDelay"], 0)
+        self.assertEqual(result["duration"], 400)
         self.assertEqual(result["text"], "已复制到剪贴板")
 
     def test_success_toast_exits_with_mirrored_motion(self):
@@ -1087,22 +1089,20 @@ class BrowserSmoke(unittest.TestCase):
           const frames = motion?.effect.getKeyframes().map(
             frame => [frame.computedOffset, frame.opacity, frame.transform]) || [];
           if (wait) await motion?.finished;
-          return {duration, frames, opacity: getComputedStyle(toast).opacity,
-            checkOpacity: getComputedStyle(toast, "::after").opacity};
+          return {duration, frames, opacity: getComputedStyle(toast).opacity};
         }"""
         entering = self.page.evaluate(read_motion, False)
         self.page.wait_for_function(
-            "!document.querySelector('#x-shot-toast').classList.contains('visible')", timeout=4500
+            "!document.querySelector('#x-shot-toast').classList.contains('visible')", timeout=6000
         )
         exiting = self.page.evaluate(read_motion, True)
-        self.assertGreater(entering["duration"], 0)
+        self.assertEqual(entering["duration"], 400)
         self.assertEqual(exiting["duration"], entering["duration"])
         self.assertEqual(len(exiting["frames"]), len(entering["frames"]))
         for incoming, outgoing in zip(reversed(entering["frames"]), exiting["frames"]):
             self.assertAlmostEqual(outgoing[0], 1 - incoming[0])
             self.assertEqual(outgoing[1:], incoming[1:])
         self.assertEqual(exiting["opacity"], "0")
-        self.assertEqual(exiting["checkOpacity"], "0")
 
     def test_success_toast_reduced_motion_preserves_green_and_checkmark(self):
         self.page.set_viewport_size({"width": 320, "height": 480})
@@ -1114,12 +1114,13 @@ class BrowserSmoke(unittest.TestCase):
             text:"MP4 已保存至下载目录/X-Post-Video/x-post-1790518104794.mp4，请在文件管理器按 Ctrl+C"});
           const toast = document.querySelector("#x-shot-toast");
           const style = getComputedStyle(toast);
-          const [red, green, blue] = style.backgroundColor.match(/\\d+/g).map(Number);
+          const icon = toast.querySelector(".x-shot-toast-icon");
+          const iconColor = getComputedStyle(icon).color.match(/\\d+/g).map(Number);
+          const svgBox = icon.querySelector("svg").getBoundingClientRect();
           const box = toast.getBoundingClientRect();
-          const check = getComputedStyle(toast, "::after");
           return {
-            green: green > red && green > blue,
-            checkVisible: parseFloat(check.borderRightWidth) > 0 && check.opacity === "1",
+            green: iconColor[1] > iconColor[0] && iconColor[1] > iconColor[2],
+            checkVisible: svgBox.width > 0 && svgBox.height > 0,
             visible: style.opacity === "1",
             fits: box.left >= 0 && box.right <= innerWidth && toast.scrollWidth <= toast.clientWidth,
             animations: toast.getAnimations({subtree:true}).length
@@ -1139,7 +1140,7 @@ class BrowserSmoke(unittest.TestCase):
           const results = [];
           for (const kind of ["selection", "progress", "error", "info"]) {
             await respond({type:"X_SHOT_NOTICE", kind, text:kind});
-            results.push([getComputedStyle(toast).opacity, toast.getAnimations().length]);
+            results.push([getComputedStyle(toast).opacity, toast.getAnimations({subtree:true}).length]);
           }
           return results;
         }""")
