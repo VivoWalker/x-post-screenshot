@@ -579,9 +579,36 @@
     }
   }
 
+  function measureAuthorHeaderHeights(cardBox) {
+    const heights = new Map();
+    for (const body of cardBox.querySelectorAll(BODY)) {
+      const header = body.previousElementSibling;
+      if (!header || body.closest(HIDDEN)) continue;
+      const links = header.querySelectorAll("a[href]");
+      if (!links.length) continue;
+      const headerBox = header.getBoundingClientRect();
+      const bodyBox = body.getBoundingClientRect();
+      let authorBottom = headerBox.bottom;
+      for (const link of links) {
+        if (!link.textContent.trim() || link.closest(HIDDEN) || !profileHandle(link.getAttribute("href"))) continue;
+        const nameBox = link.getBoundingClientRect();
+        if (nameBox.height > 0 && nameBox.bottom > bodyBox.top &&
+            nameBox.left < bodyBox.right && nameBox.right > bodyBox.left) {
+          authorBottom = Math.max(authorBottom, nameBox.bottom);
+        }
+      }
+      if (authorBottom <= headerBox.bottom) continue;
+      // X offsets the avatar row with a negative margin. A taller name can then
+      // extend below the header, so reserve its full height in the copy.
+      const height = parseFloat(getComputedStyle(header).height);
+      if (Number.isFinite(height)) heights.set(header, Math.ceil(height + authorBottom - headerBox.bottom));
+    }
+    return heights;
+  }
+
   function buildElementCss({
     el, computed, parentValues, parentMeta, defaultReader, isRoot, isSvg, wrapperBorderBottom,
-    usedFamilies, referencedIds
+    usedFamilies, referencedIds, headerMinHeight
   }) {
     const tag = isSvg ? el.localName : el.tagName.toLowerCase();
     const def = defaultReader.getDefault(tag, isSvg);
@@ -722,6 +749,8 @@
         if (h && h !== "auto") decls.push(`height:${h}`);
       }
     }
+
+    if (headerMinHeight) decls.push(`min-height:${headerMinHeight}px`);
 
     const parentContentWidth = Math.max(0, el.getBoundingClientRect().width -
       parseFloat(values["padding-left"] || 0) - parseFloat(values["padding-right"] || 0) -
@@ -896,6 +925,7 @@
     const background = xShotReadPostBackground(cardBox);
     const wrapperBorderBottom = resolveWrapperBorderBottom(cardBox);
     const cardRect = cardBox.getBoundingClientRect();
+    const headerHeights = measureAuthorHeaderHeights(cardBox);
 
     const styleIndex = new Map();
     const styles = [];
@@ -944,7 +974,7 @@
         const { cssText, values, meta } = buildElementCss({
           el: node, computed, parentValues, parentMeta, defaultReader,
           isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
-          usedFamilies, referencedIds
+          usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node)
         });
         const sIdx = internStyle(cssText);
 

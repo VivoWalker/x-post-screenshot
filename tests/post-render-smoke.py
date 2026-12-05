@@ -324,6 +324,54 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreater(result["spans"][0]["size"], 10)
         self.assertGreater(result["spans"][1]["size"], 10)
 
+    def test_dom_snapshot_keeps_annotated_author_clear_of_body(self):
+        self.page.set_content("""<style>
+          body { margin: 0; background: #000 }
+          article { width: 300px; padding-inline-start: 48px; box-sizing: border-box;
+            display: flex; flex-direction: column; gap: 2px; font: 15px/20px sans-serif }
+          .header, .profile, .name-row { display: flex; align-items: flex-start; gap: 8px }
+          .profile { margin-left: -48px; margin-bottom: -20px }
+          .avatar { display: block; width: 40px; height: 40px; background: #444 }
+          .name { display: block; min-width: 132px; background: rgb(203, 80, 42); color: black }
+          .whitespace-pre-wrap { white-space: pre-wrap; background: rgb(11, 125, 203) }
+          .annotated [data-furifont-tight] { line-height: 27.75px }
+        </style><article class="annotated">
+          <div class="header">
+            <div class="profile">
+              <a class="avatar" href="https://x.com/example" aria-label="Avatar"></a>
+              <div class="name-row">
+                <a class="name" href="https://x.com/example">
+                  <span data-furifont-japanese data-furifont-tight>ことね</span>
+                </a>
+                <a href="https://x.com/example">@example</a>
+              </div>
+            </div>
+          </div>
+          <div dir="auto" lang="ja" class="whitespace-pre-wrap"><span data-furifont-tight>お店だな</span></div>
+        </article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        positions = """() => {
+          const name = document.querySelector(".name").getBoundingClientRect();
+          const body = document.querySelector("[dir=auto]").getBoundingClientRect();
+          return {nameTop: name.top, nameBottom: name.bottom, bodyTop: body.top};
+        }"""
+        for annotated in (True, False):
+            with self.subTest(annotated=annotated):
+                self.page.evaluate("(value) => document.querySelector('article').classList.toggle('annotated', value)",
+                                   annotated)
+                source = self.page.evaluate(positions)
+                if annotated:
+                    self.assertLess(source["bodyTop"], source["nameBottom"], "Fixture must reproduce the overlap")
+                post = self.page.evaluate("xShotReadPost(document.querySelector('article'))")
+                result = self.render([post], theme="dark", scan_colors=[(203, 80, 42), (11, 125, 203)])
+                author, body = result["spans"]
+                self.assertGreater(author["size"], 35)
+                self.assertGreater(body["size"], 35)
+                self.assertGreaterEqual(body["first"] - author["last"], 4)
+                if not annotated:
+                    self.assertEqual(body["first"], round(source["bodyTop"] * 2))
+                self.assertEqual(self.page.evaluate(positions), source)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
