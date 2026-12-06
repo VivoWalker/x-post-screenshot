@@ -919,14 +919,22 @@
     return fonts;
   }
 
-  function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article)) {
+  function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article), options = {}) {
     const cardBox = resolvePostBox(article);
     if (!cardBox) return null;
     const background = xShotReadPostBackground(cardBox);
     const wrapperBorderBottom = resolveWrapperBorderBottom(cardBox);
     const cardRect = cardBox.getBoundingClientRect();
     const headerHeights = measureAuthorHeaderHeights(cardBox);
-    const composerInLayout = Boolean(composer?.getClientRects().length);
+    const engagementBars = options.hideMetrics && typeof xShotEngagementBars === "function"
+      ? new Set(xShotEngagementBars(article)) : null;
+    const reflowTargets = [];
+    if (composer?.getClientRects().length) reflowTargets.push(composer);
+    if (engagementBars) {
+      for (const bar of engagementBars) {
+        if (bar.getClientRects().length) reflowTargets.push(bar);
+      }
+    }
 
     const styleIndex = new Map();
     const styles = [];
@@ -958,7 +966,7 @@
         if (node.nodeType !== Node.ELEMENT_NODE) return null;
 
         const upperTag = node.tagName.toUpperCase();
-        if (node === composer || SKIP_TAGS.has(upperTag)) return null;
+        if (node === composer || SKIP_TAGS.has(upperTag) || engagementBars?.has(node)) return null;
         if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
 
         const isSvg = inSvg || node.namespaceURI === "http://www.w3.org/2000/svg" || upperTag === "SVG";
@@ -976,8 +984,8 @@
           el: node, computed, parentValues, parentMeta, defaultReader,
           isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
           usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node),
-          // Drop the source height of composer ancestors so the copy can shrink.
-          reflowHeight: composerInLayout && node.contains(composer)
+          // Drop the source height of excluded ancestors so the copy can shrink.
+          reflowHeight: reflowTargets.some((target) => node.contains(target))
         });
         const sIdx = internStyle(cssText);
 
@@ -1148,7 +1156,7 @@
     return typeof xShotReplyComposer === "function" ? xShotReplyComposer(article) : null;
   }
 
-  function readCard(root, frame, withRender = !frame) {
+  function readCard(root, frame, withRender = !frame, options = {}) {
     const article = root.closest("article");
     const embedded = quoteFrame(root);
     const composer = frame ? null : findReplyComposer(article);
@@ -1175,19 +1183,20 @@
       !node.contains(body) && (node.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING) &&
       node.querySelector("a[href]") && REPLY_LABEL.test(compactText(node))));
     const post = {
-      id, ...readAuthor(own, body, permalink), text, translation: readText(translationBody), time, metrics: readMetrics(own), images,
+      id, ...readAuthor(own, body, permalink), text, translation: readText(translationBody), time,
+      metrics: !frame && options.hideMetrics ? [] : readMetrics(own), images,
       quote: quote?.post || null,
       needsLoad: Boolean(more || emptyBody || entries.some((entry) => !entry.src || entry.scroller)),
       reply
     };
     if (!frame && withRender) {
-      post.render = captureCardRender(article || root, embedded, composer);
+      post.render = captureCardRender(article || root, embedded, composer, options);
     }
     return { root, embedded, post, more, quote, entries, readEntries: () => readMedia(own, root, id) };
   }
 
-  function xShotReadPost(article) {
-    return readCard(article, undefined, true).post;
+  function xShotReadPost(article, options = {}) {
+    return readCard(article, undefined, true, options).post;
   }
 
   function pause(milliseconds, signal) {
@@ -1395,7 +1404,7 @@
     return { ...card.post, images, quote, needsLoad: incomplete || (!card.post.text && !images.length && !quote) };
   }
 
-  async function xShotLoadPost(article, signal) {
+  async function xShotLoadPost(article, signal, options = {}) {
     signal.throwIfAborted();
     const deadline = performance.now() + WORK_TIMEOUT;
     const initial = readCard(article, undefined, false);
@@ -1451,7 +1460,8 @@
         await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())));
       }
       signal.throwIfAborted();
-      post.render = card.root.isConnected ? captureCardRender(card.root, card.embedded) : null;
+      if (options.hideMetrics) post.metrics = [];
+      post.render = card.root.isConnected ? captureCardRender(card.root, card.embedded, undefined, options) : null;
       return post;
     } finally {
       for (const { mediaBlock, gallery, hadVideo, prevDisplay } of expandedTemporarily) {

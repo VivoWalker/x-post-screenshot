@@ -1113,10 +1113,67 @@ test("xShotLoadPost expands carousel into grid render without rAF and post-rende
   assert.equal(scroller.style.display, "");
   assert.equal(article.children.length, 3);
 
-  // Legacy share-card fallback when render is missing
+  // hideMetrics strips engagement group from snapshot metrics and render tree
+  const metricGroup = doc.createElement("div");
+  metricGroup.setAttribute("role", "group");
+  const likeBtn = doc.createElement("button");
+  likeBtn.setAttribute("data-testid", "like");
+  likeBtn.textContent = "99";
+  metricGroup.append(likeBtn);
+  article.append(metricGroup);
+  ctx.xShotEngagementBars = (root) => root.querySelectorAll('[role="group"]');
+  const normalPost = ctx.xShotReadPost(article);
+  assert.equal(normalPost.metrics.length, 1);
+  assert.ok(JSON.stringify(normalPost.render.root).includes("99"));
+  const hiddenPost = ctx.xShotReadPost(article, { hideMetrics: true });
+  assert.deepEqual([...hiddenPost.metrics], []);
+  assert.ok(!JSON.stringify(hiddenPost.render.root).includes("99"));
+  metricGroup.remove();
+
+  // cardPadding wraps faithful sheet with 20px outer padding and card frame
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const { doc: pDoc } = createFakeDom("https://x.com/home");
+  let paddedSvg = "";
+  const pDocCreate = pDoc.createElement.bind(pDoc);
+  pDoc.createElement = (tag) => {
+    const el = pDocCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({ drawImage() {}, fillRect() {} });
+      el.toBlob = (cb) => cb(new Blob([pngBytes], { type: "image/png" }));
+    }
+    if (tag === "main") el.getBoundingClientRect = () => ({ width: 540, height: 240 });
+    return el;
+  };
+  const pCtx = vm.createContext({
+    document: pDoc,
+    Image: class {
+      set src(v) { if (v.startsWith("data:image/svg+xml")) paddedSvg = v; queueMicrotask(() => this.onload?.()); }
+    },
+    XMLSerializer: class { serializeToString(n) { return ser(n); } },
+    FileReader: class {},
+    fetch: async () => { throw new Error("unexpected fetch"); },
+    AbortController, URL, Blob, setTimeout, clearTimeout
+  });
+  vm.runInContext(readSource("post-render.js"), pCtx);
+  const paddedRes = await pCtx.xShotRenderPostSnapshot({
+    theme: "dark",
+    cardPadding: true,
+    background: "rgb(0, 0, 0)",
+    posts: [{
+      id: "1",
+      render: { width: 500, background: "rgb(0, 0, 0)", styles: ["width:500px"], pseudos: [], defs: [], fonts: [],
+        root: { t: "article", s: 0, c: [{ t: "div", c: ["Padded post"] }] } }
+    }]
+  }, new AbortController().signal);
+  assert.equal(paddedRes.ok, true);
+  const paddedDecoded = decodeURIComponent(paddedSvg);
+  assert.ok(paddedDecoded.includes("padding:20px"));
+  assert.ok(paddedDecoded.includes("width:540px"));
+  assert.ok(paddedDecoded.includes("x-shot-card-frame"));
+
+  // Legacy share-card fallback when render is missing & hideMetrics hides share metrics
   const { doc: rDoc } = createFakeDom("https://x.com/home");
   let svgOut = "";
-  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
   const rDocCreate = rDoc.createElement.bind(rDoc);
   rDoc.createElement = (tag) => {
     const el = rDocCreate(tag);
@@ -1149,8 +1206,12 @@ test("xShotLoadPost expands carousel into grid render without rAF and post-rende
   vm.runInContext(readSource("post-render.js"), rCtx);
   const legacyResult = await rCtx.xShotRenderPostSnapshot({
     theme: "light",
-    posts: [{ id: "1", name: "User", handle: "@u", text: "Legacy card", images: [] }]
+    hideMetrics: true,
+    posts: [{ id: "1", name: "User", handle: "@u", text: "Legacy card", metrics: [{ label: "like", value: "5" }], images: [] }]
   }, new AbortController().signal);
   assert.equal(legacyResult.ok, true);
-  assert.ok(decodeURIComponent(svgOut).includes("x-shot-share-sheet"));
+  const legacySvg = decodeURIComponent(svgOut);
+  assert.ok(legacySvg.includes("x-shot-share-sheet"));
+  assert.ok(!legacySvg.includes('<div class="x-shot-share-metrics"'));
+  assert.ok(!legacySvg.includes("喜欢"));
 });

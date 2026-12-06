@@ -30,6 +30,21 @@
       <button id="open-shortcuts" type="button">更改快捷键</button>
       <p id="shortcut-hint" class="hint"></p>
 
+      <section id="output-action-settings" class="capture-setting" aria-labelledby="output-action-title" hidden>
+        <div class="setting-panel">
+          <div>
+            <h2 id="output-action-title"><label for="output-action">截图输出方式</label></h2>
+            <p id="output-action-hint">选帖时也可按 D 切换，或按住 Alt 点击帖子附带下载 PNG。</p>
+          </div>
+          <select id="output-action" aria-describedby="output-action-hint" disabled>
+            <option value="copy">仅复制到剪贴板</option>
+            <option value="both">复制并下载 PNG</option>
+            <option value="download">仅下载 PNG</option>
+          </select>
+        </div>
+        <p id="output-action-status" class="status" aria-live="polite"></p>
+      </section>
+
       <section id="background-png-settings" class="capture-setting" aria-labelledby="background-png-title" hidden>
         <div class="setting-panel">
           <div>
@@ -39,6 +54,44 @@
           <input id="background-png-enabled" type="checkbox" aria-describedby="background-png-hint" disabled>
         </div>
         <p id="background-png-status" class="status" aria-live="polite"></p>
+      </section>
+
+      <section id="hide-metrics-settings" class="capture-setting" aria-labelledby="hide-metrics-title" hidden>
+        <div class="setting-panel">
+          <div>
+            <h2 id="hide-metrics-title"><label for="hide-metrics-enabled">隐藏底部互动栏</label></h2>
+            <p id="hide-metrics-hint">截取时自动隐藏评论、转发、点赞、浏览量和书签等互动计数。</p>
+          </div>
+          <input id="hide-metrics-enabled" type="checkbox" aria-describedby="hide-metrics-hint" disabled>
+        </div>
+        <p id="hide-metrics-status" class="status" aria-live="polite"></p>
+      </section>
+
+      <section id="card-padding-settings" class="capture-setting" aria-labelledby="card-padding-title" hidden>
+        <div class="setting-panel">
+          <div>
+            <h2 id="card-padding-title"><label for="card-padding-enabled">卡片留白与圆角</label></h2>
+            <p id="card-padding-hint">为输出的 PNG 添加外边距底色与圆角边框，适合分享发布。</p>
+          </div>
+          <input id="card-padding-enabled" type="checkbox" aria-describedby="card-padding-hint" disabled>
+        </div>
+        <p id="card-padding-status" class="status" aria-live="polite"></p>
+      </section>
+
+      <section id="export-scale-settings" class="capture-setting" aria-labelledby="export-scale-title" hidden>
+        <div class="setting-panel">
+          <div>
+            <h2 id="export-scale-title"><label for="export-scale">后台 PNG 清晰度</label></h2>
+            <p id="export-scale-hint">“自动”按屏幕倍率输出 2×–3×；长帖需要更小体积时可手动调整。</p>
+          </div>
+          <select id="export-scale" aria-describedby="export-scale-hint" disabled>
+            <option value="auto">自动 (2×–3×)</option>
+            <option value="1">1× 标准</option>
+            <option value="2">2× 高清</option>
+            <option value="3">3× 超清</option>
+          </select>
+        </div>
+        <p id="export-scale-status" class="status" aria-live="polite"></p>
       </section>
 
       <section id="mp4-settings" class="capture-setting" aria-labelledby="mp4-title" hidden>

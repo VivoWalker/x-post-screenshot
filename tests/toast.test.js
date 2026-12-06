@@ -98,6 +98,7 @@ function createToastEnv() {
     }
     showPopover() { this._popoverOpen = true; }
     hidePopover() { this._popoverOpen = false; }
+    remove() {}
     getAnimations() { return this._animations; }
   }
 
@@ -277,4 +278,58 @@ test("toast timer pauses on hover and hidden tab, and supports swipe-down to dis
   assert.equal(toast.classList.contains("visible"), false);
   assert.equal(toast.classList.contains("x-shot-toast-swipe-out"), true);
   assert.equal(toast.classList.contains("x-shot-toast-swiped"), true);
+});
+
+test("selection mode hotkeys B and D toggle background mode and output action in hint", () => {
+  const baseEnv = createToastEnv();
+  const doc = baseEnv.doc;
+  doc.body = { nodeType: 1 };
+  const body = doc.body;
+  let messageHandler = null;
+  const docListeners = new Map();
+  doc.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, new Set());
+    docListeners.get(type).add(fn);
+  };
+  doc.removeEventListener = (type, fn) => { docListeners.get(type)?.delete(fn); };
+  const fireDocKey = (key) => {
+    const evt = { key, preventDefault() {}, stopImmediatePropagation() {} };
+    for (const fn of docListeners.get("keydown") || []) fn(evt);
+  };
+  doc.body = body;
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    xShotReadPost: () => ({}),
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { messageHandler = fn; } },
+        sendMessage: async () => ({ ok: true })
+      }
+    },
+    performance: { now: () => 0 },
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    crypto: { randomUUID: () => "sel-1" },
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
+  });
+  vm.runInContext(readSource("content.js"), ctx);
+  messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
+  const toast = doc.getElementById("x-shot-toast");
+  assert.ok(toast.textContent.startsWith("单选模式"));
+  assert.ok(toast.textContent.includes("后台 PNG"));
+
+  fireDocKey("b");
+  assert.ok(toast.textContent.includes("原样截图"));
+
+  fireDocKey("d");
+  assert.ok(toast.textContent.includes("复制+下载"));
+
+  fireDocKey("d");
+  assert.ok(toast.textContent.includes("仅下载"));
+
+  fireDocKey("Escape");
+  assert.equal(toast.textContent, "已取消");
 });

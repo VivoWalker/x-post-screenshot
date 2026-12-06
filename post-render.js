@@ -356,7 +356,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return image;
   }
 
-  async function buildPost(post, load, signal, quoted = false) {
+  async function buildPost(post, load, signal, quoted = false, options = {}) {
     const avatar = post.avatar && load(post.avatar).catch(() => {
       signal.throwIfAborted();
       return null;
@@ -369,7 +369,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         throw new Error("无法加载帖子配图，请重试");
       }
     }));
-    const quote = post.quote && buildPost(post.quote, load, signal, true);
+    const quote = post.quote && buildPost(post.quote, load, signal, true, options);
     const [authorPhoto, photoNodes, quoteNode] = await Promise.all([avatar, photos, quote]);
 
     const card = node("article", quoted ? "x-shot-share-post x-shot-share-quote" : "x-shot-share-post");
@@ -402,12 +402,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
     }
     if (quoteNode) card.append(quoteNode);
 
-    if (post.time || post.metrics?.length) {
+    const metricsList = !quoted && options.hideMetrics ? null : post.metrics;
+    if (post.time || metricsList?.length) {
       const footer = node("footer", "x-shot-share-footer");
       if (post.time) footer.append(directionalText("div", "x-shot-share-time", post.time));
-      if (post.metrics?.length) {
+      if (metricsList?.length) {
         const metrics = node("div", "x-shot-share-metrics");
-        for (const { label, value } of post.metrics) {
+        for (const { label, value } of metricsList) {
           const item = node("span", "x-shot-share-metric");
           item.append(node("strong", "x-shot-share-count", value), node("span", "", METRIC_LABELS.get(label) || label));
           metrics.append(item);
@@ -642,16 +643,26 @@ globalThis.xShotRenderPostSnapshot = (() => {
     const background = snapshot.background ||
       snapshot.posts[0]?.render?.background ||
       (snapshot.theme === "dark" ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)");
+    const pad = snapshot.cardPadding ? 20 : 0;
+    const sheetDark = snapshot.theme === "dark" || isDarkColor(background);
+    const outerBg = snapshot.cardPadding
+      ? (sheetDark ? "rgb(13, 17, 21)" : "rgb(238, 242, 245)")
+      : background;
     const context = {
       load,
       signal,
       background,
       cssRules: [
-        `#xshot{margin:0;padding:0;display:flex;flex-direction:column;width:${sheetWidth}px;background:${sanitizeCssDeclarations(background)};color:rgb(0,0,0);direction:ltr;}`
+        `#xshot{margin:0;padding:${pad}px;box-sizing:border-box;display:flex;flex-direction:column;width:${sheetWidth + pad * 2}px;background:${sanitizeCssDeclarations(outerBg)};color:rgb(0,0,0);direction:ltr;}`
       ],
       defs: [],
       fontJobs: new Map()
     };
+    if (snapshot.cardPadding) {
+      context.cssRules.push(
+        `#xshot .x-shot-card-frame{display:flex;flex-direction:column;width:100%;border-radius:16px;overflow:hidden;border:1px solid ${sheetDark ? "rgb(47, 51, 54)" : "rgb(207, 217, 222)"};background:${sanitizeCssDeclarations(background)};}`
+      );
+    }
 
     const cardNodes = [];
     for (let i = 0; i < snapshot.posts.length; i++) {
@@ -681,7 +692,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
       defSvg.append(defsEl);
       sheet.append(defSvg);
     }
-    sheet.append(...cardNodes);
+    if (snapshot.cardPadding) {
+      const frame = node("div", "x-shot-card-frame");
+      frame.append(...cardNodes);
+      sheet.append(frame);
+    } else {
+      sheet.append(...cardNodes);
+    }
 
     let tempFontStyle = null;
     try {
@@ -696,7 +713,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
       }
       signal.throwIfAborted();
       const logical = measure(sheet);
-      return { sheet, logical, background };
+      return { sheet, logical, background: outerBg };
     } finally {
       tempFontStyle?.remove();
     }
@@ -763,7 +780,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
         canvasBg = rendered.background;
         baseScale = Math.min(3, Math.max(OUTPUT_SCALE, Number(snapshot.dpr) || OUTPUT_SCALE));
       } else {
-        const posts = await Promise.all(snapshot.posts.map((post) => buildPost(post, load, work.signal)));
+        const posts = await Promise.all(snapshot.posts.map((post) =>
+          buildPost(post, load, work.signal, false, { hideMetrics: Boolean(snapshot.hideMetrics) })
+        ));
         work.signal.throwIfAborted();
         sheet = node("main", "x-shot-share-sheet");
         sheet.dataset.theme = snapshot.theme === "dark" ? "dark" : "light";

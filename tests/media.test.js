@@ -272,3 +272,32 @@ test("XShotPngStitcher.finishBlob returns PNG blob and frees canvas on success a
   await assert.rejects(() => vm.runInContext("pngStitcher.finishBlob()", ctx), /PNG/);
   assert.equal(ctx.badCanvas.width, 0);
 });
+
+test("XShotPngStitcher cardPadding wraps canvas in padded rounded frame", () => {
+  const fills = [];
+  const framedCtx = vm.createContext({
+    document: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          fillStyle: "",
+          fillRect(x, y, w, h) { fills.push({ fill: this.fillStyle, x, y, w, h }); },
+          beginPath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, closePath() {},
+          save() {}, clip() {}, drawImage() {}, restore() {}, stroke() {}
+        }),
+        toDataURL: () => "data:image/png;base64,FRAMED"
+      })
+    }
+  });
+  vm.runInContext(source("png-stitch.js"), framedCtx);
+  vm.runInContext(`const s = new XShotPngStitcher();
+    s.begin({ width: 100, height: 80, cardPadding: true, theme: "dark" });
+    s.job.sourceScale = 1;
+    s.job.outputScale = 1;
+    s.job.canvas = { width: 100, height: 80 };
+    globalThis.out = s.finish();`, framedCtx);
+  assert.equal(framedCtx.out.width, 140);
+  assert.equal(framedCtx.out.height, 120);
+  assert.equal(fills[0].fill, "#0d1115");
+});

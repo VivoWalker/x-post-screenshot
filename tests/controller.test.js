@@ -727,3 +727,85 @@ test("background PNG Esc cancel aborts render and closes offscreen", async () =>
   assert.equal(result.ok, false);
   assert.equal(f.chrome.offscreen.open, false);
 });
+
+test("PNG outputAction supports download-only, both, and page fallback without chrome.downloads", async () => {
+  const f = fixture();
+  const downloaded = [];
+  const changed = event();
+  f.chrome.downloads = {
+    onChanged: changed,
+    search: async () => [{ state: "complete" }],
+    download: async (opts) => { downloaded.push(opts); return 77; }
+  };
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (m) => {
+    const res = await send(m);
+    if (m.type === "X_SHOT_RENDER_POSTS") return { ok: true, blobUrl: "blob://bg-png", width: 100, height: 100 };
+    return res;
+  };
+  Object.assign(f.context, { fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" }) }) });
+
+  const dlRes = await f.send("X_SHOT_SELECTION", "dl-only", {
+    selection: { ids: ["42"], outputAction: "download", filenameHint: { handle: "@alice", id: "42" } },
+    snapshot: { posts: [{ id: "42", handle: "@alice", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/alice/status/42" } });
+  assert.equal(dlRes.ok, true);
+  assert.equal(downloaded.length, 1);
+  assert.equal(downloaded[0].filename, "X-Post-Screenshot/x-alice-42.png");
+  assert.ok(!f.trace.some((m) => m.type === "X_SHOT_COPY"));
+
+  const copied = [];
+  Object.assign(f.context, {
+    ClipboardItem: class { constructor(data) { this.data = data; } },
+    navigator: { clipboard: { write: async (items) => { copied.push(...items); } } }
+  });
+  const bothRes = await f.send("X_SHOT_SELECTION", "dl-both", {
+    selection: { ids: ["42"], outputAction: "both", filenameHint: { handle: "@alice", id: "42" } },
+    snapshot: { posts: [{ id: "42", handle: "@alice", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/alice/status/42" } });
+  assert.equal(bothRes.ok, true);
+  assert.equal(downloaded.length, 2);
+  assert.equal(copied.length, 1);
+
+  // When chrome.downloads is unavailable, fall back to X_SHOT_DOWNLOAD in page
+  const fallback = fixture();
+  delete fallback.chrome.downloads;
+  const fSend = fallback.chrome.runtime.sendMessage;
+  fallback.chrome.runtime.sendMessage = async (m) => {
+    const res = await fSend(m);
+    if (m.type === "X_SHOT_RENDER_POSTS") return { ok: true, blobUrl: "blob://bg", width: 100, height: 100 };
+    return res;
+  };
+  Object.assign(fallback.context, {
+    btoa,
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([9, 8])], { type: "image/png" }) })
+  });
+  const pageDlRes = await fallback.send("X_SHOT_SELECTION", "page-dl", {
+    selection: { ids: ["99"], outputAction: "download" },
+    snapshot: { posts: [{ id: "99", handle: "@bob", text: "yo", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/bob/status/99" } });
+  assert.equal(pageDlRes.ok, true);
+  const pageDlMsg = fallback.trace.find((m) => m.type === "X_SHOT_DOWNLOAD");
+  assert.ok(pageDlMsg);
+  assert.equal(pageDlMsg.filename, "X-Post-Screenshot/x-bob-99.png");
+});
+
+test("chromeSelectionOptions returns outputAction, hideMetrics, cardPadding, and exportScale", async () => {
+  const f = fixture({
+    backgroundPng: false,
+    mp4Enabled: true,
+    outputAction: "both",
+    hideMetrics: true,
+    cardPadding: true,
+    exportScale: "1"
+  });
+  const opts = await f.context.chromeSelectionOptions();
+  assert.deepEqual({ ...opts }, {
+    backgroundPng: false,
+    recordMp4: true,
+    outputAction: "both",
+    hideMetrics: true,
+    cardPadding: true,
+    exportScale: "1"
+  });
+});

@@ -138,6 +138,18 @@ button:focus-visible {
   accent-color: #1d9bf0;
 }
 
+.capture-setting select {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border: 1px solid #aab8c2;
+  border-radius: 10px;
+  background: #fff;
+  color: #0f1419;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+}
+
 .capture-setting .status {
   min-height: 0;
   margin: 0 2px;
@@ -169,6 +181,12 @@ button:focus-visible {
   }
 
   kbd {
+    border-color: #536471;
+    background: #0f1419;
+    color: #e7e9ea;
+  }
+
+  .capture-setting select {
     border-color: #536471;
     background: #0f1419;
     color: #e7e9ea;
