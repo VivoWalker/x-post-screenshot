@@ -1376,7 +1376,7 @@
     return gallery;
   }
 
-  async function completeMedia(card, initial, deadline, signal, expansions = null) {
+  async function completeMedia(card, initial, deadline, signal, expansions) {
     const entries = [];
     const visited = new Set();
     let incomplete = Boolean(card.more || !card.root.isConnected);
@@ -1389,17 +1389,15 @@
         const scan = await scanCarousel(card, entry.scroller, deadline, signal);
         entries.push(...scan.entries);
         incomplete ||= scan.incomplete;
-        if (expansions) {
-          const validItems = scan.entries.filter((item) => item.src);
-          if (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video"))) {
-            expansions.push({ scroller: entry.scroller, items: validItems });
-          }
+        const validItems = scan.entries.filter((item) => item.src);
+        if (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video"))) {
+          expansions.push({ root: card.root, scroller: entry.scroller, items: validItems });
         }
       }
     }
     const photos = mediaImages(entries);
     const images = mediaImages([...photos, ...(initial?.post.images || [])]);
-    const quote = card.quote ? await completeMedia(card.quote, initial?.quote, deadline, signal, null) : initial?.post.quote || null;
+    const quote = card.quote ? await completeMedia(card.quote, initial?.quote, deadline, signal, expansions) : initial?.post.quote || null;
     signal.throwIfAborted();
     return { ...card.post, images, quote, needsLoad: incomplete || (!card.post.text && !images.length && !quote) };
   }
@@ -1446,9 +1444,9 @@
       }
       const expansions = [];
       const post = await completeMedia(card, initial, deadline, signal, expansions);
-      for (const { scroller, items } of expansions) {
-        if (!scroller.isConnected || !card.root.contains(scroller)) continue;
-        const mediaBlock = findCarouselMediaBlock(scroller, card.root);
+      for (const { root, scroller, items } of expansions) {
+        if (!scroller.isConnected || !root.contains(scroller) || !card.root.contains(root)) continue;
+        const mediaBlock = findCarouselMediaBlock(scroller, root);
         const gallery = buildTemporaryGallery(items);
         const hadVideo = Boolean(mediaBlock.querySelector("video"));
         const prevDisplay = mediaBlock.style.display;

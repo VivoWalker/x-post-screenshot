@@ -419,27 +419,36 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function refreshPicks() {
     let findPost;
-    for (const [key, pick] of Array.from(state.picks.entries())) {
-      if (!pick.article?.isConnected || !isSelectablePost(pick.article) ||
-          (typeof key === "string" && getStatusId(pick.article) !== key)) {
+    let picksWithNewLinks;
+    for (const [key, pick] of state.picks) {
+      const mounted = pick.article?.isConnected && isSelectablePost(pick.article);
+      const postId = mounted ? getStatusId(pick.article) : null;
+      if (!mounted || (typeof key === "string" && postId !== key)) {
         pick.article = typeof key === "string"
           ? (findPost ??= createPostFinder(selectablePosts(document)))(key) : null;
-      } else if (typeof key !== "string" && pick.article) {
-        const resolvedId = getStatusId(pick.article);
-        if (resolvedId) {
-          state.picks.delete(key);
-          const existing = state.picks.get(resolvedId);
-          if (existing) {
-            if (!existing.article?.isConnected) existing.article = pick.article;
-            pick.box.remove();
-            positionBox(existing.box, existing.article);
-            continue;
-          }
-          state.picks.set(resolvedId, pick);
-        }
+      } else if (typeof key !== "string" && postId) {
+        (picksWithNewLinks ??= []).push([key, postId, pick]);
       }
       positionBox(pick.box, pick.article);
     }
+    if (!picksWithNewLinks) return;
+
+    // Move provisional DOM keys once their permalinks have arrived.
+    const previousCount = state.picks.size;
+    for (const [key, postId, pick] of picksWithNewLinks) {
+      state.picks.delete(key);
+      const existing = state.picks.get(postId);
+      if (!existing) {
+        state.picks.set(postId, pick);
+        continue;
+      }
+      pick.box.remove();
+      if (!existing.article?.isConnected) {
+        existing.article = pick.article;
+        positionBox(existing.box, existing.article);
+      }
+    }
+    if (state.picks.size !== previousCount) showSelectionHint();
   }
 
   function scheduleSelectionPaint() {
@@ -535,6 +544,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     event.stopImmediatePropagation();
 
     if (state.multiSelect) {
+      refreshPicks();
       const key = getStatusId(article) || article;
       let existingEntry = state.picks.has(key) ? [key, state.picks.get(key)] : null;
       if (!existingEntry) {
@@ -870,18 +880,17 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const previousScrollY = window.scrollY;
     window.scrollTo({ top: y, behavior: "instant" });
     const scrolled = Math.abs(window.scrollY - previousScrollY) > 0.5;
-    if (!scrolled) {
-      const hid = hideTransientUi();
-      const waited = await waitForImages(true, signal);
-      if (hid || waited) await animationFrames(2, signal);
-    } else {
+    if (scrolled) {
       await animationFrames(1, signal);
+      // A scroll can mount photo elements after the first paint. Discover
+      // the visible images after that update so their loads are also awaited.
+      await new Promise((resolve) => setTimeout(resolve, 120));
       signal.throwIfAborted();
-      // Image loading and X's sticky/new-posts chrome settle alongside scroll paint.
-      const hid = hideTransientUi();
-      const waited = await waitForImages(true, signal);
-      await animationFrames(hid || waited ? 2 : 1, signal);
     }
+    const hid = hideTransientUi();
+    const waited = await waitForImages(true, signal);
+    if (hid || waited) await animationFrames(2, signal);
+    else if (scrolled) await animationFrames(1, signal);
     signal.throwIfAborted();
     return {
       ok: true,

@@ -153,12 +153,12 @@ async function captureVisibleFrame(job) {
   }
 }
 
-async function captureFrames(job, capture, addFrame) {
+async function captureFrames(job, capture, addFrame, stitchReady) {
   let scrollY = capture.scrollY;
   let outputTop = 0;
   let frameCount = 0;
   let lastSnapshot = null;
-  let pendingStitch = null;
+  let pendingStitch = stitchReady ?? null;
   let stitchError = null;
   const enqueueFrame = (url, frame) => {
     const startStitch = async () => addFrame(url, frame);
@@ -227,7 +227,11 @@ async function captureFrames(job, capture, addFrame) {
       next = end;
       frameCount += 1;
       const hasMore = next < bottom || regionIndex < regions.length - 1;
-      if (hasMore) void notify(job.tabId, "progress", `正在截取第 ${frameCount} 段…`);
+      if (hasMore) {
+        void notify(job.tabId, "progress", `正在截取第 ${frameCount} 段…`);
+        // Capture at most one viewport before the stitcher can consume frames.
+        if (frameCount === 1 && stitchReady) await stitchReady;
+      }
     }
     outputTop += region.height;
   }
@@ -342,6 +346,13 @@ function mergePostSnapshot(original, loaded) {
   const keepOriginalRender = !original.needsLoad && Boolean(original.render);
   const extraTranslation = !keepOriginalRender && original.translation && !loaded.translation
     ? original.translation : original.extraTranslation;
+  let quote = loaded.quote || original.quote;
+  if (keepOriginalRender && original.quote) {
+    // The original render still contains its original quote. Keep its load state too.
+    quote = original.quote;
+  } else if (original.quote && loaded.quote && original.quote.id === loaded.quote.id) {
+    quote = mergePostSnapshot(original.quote, loaded.quote);
+  }
   return {
     ...original,
     ...loaded,
@@ -352,8 +363,7 @@ function mergePostSnapshot(original, loaded) {
     translation: original.translation || loaded.translation,
     ...(extraTranslation ? { extraTranslation } : {}),
     render: keepOriginalRender ? original.render : (loaded.render || original.render),
-    quote: original.quote && loaded.quote && original.quote.id === loaded.quote.id
-      ? mergePostSnapshot(original.quote, loaded.quote) : loaded.quote || original.quote
+    quote
   };
 }
 

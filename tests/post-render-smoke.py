@@ -78,9 +78,9 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertEqual(self.page.evaluate("typeof xShotRenderPostSnapshot"), "function",
                          "The offscreen PNG renderer is missing")
 
-    def render(self, posts, theme="light", scan_colors=()):
+    def render(self, posts, theme="light", scan_colors=(), scan_x=0.5):
         self.check_renderer_exists()
-        return self.page.evaluate("""async ({snapshot, scanColors}) => {
+        return self.page.evaluate("""async ({snapshot, scanColors, scanX}) => {
           const result = await xShotRenderPostSnapshot(snapshot, new AbortController().signal);
           const image = new Image();
           const url = URL.createObjectURL(result.blob);
@@ -92,7 +92,7 @@ class PostRenderSmoke(unittest.TestCase):
           canvas.height = image.naturalHeight;
           const context = canvas.getContext("2d");
           context.drawImage(image, 0, 0);
-          const data = context.getImageData(Math.floor(canvas.width / 2), 0, 1, canvas.height).data;
+          const data = context.getImageData(Math.floor(canvas.width * scanX), 0, 1, canvas.height).data;
           const spans = scanColors.map(color => {
             const matches = (pixels, offset) => color.every((component, i) => pixels[offset + i] === component);
             const rows = [];
@@ -112,7 +112,7 @@ class PostRenderSmoke(unittest.TestCase):
             imageWidth: canvas.width, imageHeight: canvas.height, png: result.blob.type === "image/png",
             paper: Array.from(context.getImageData(0, 0, 1, 1).data), spans
           };
-        }""", {"snapshot": {"theme": theme, "posts": posts}, "scanColors": scan_colors})
+        }""", {"snapshot": {"theme": theme, "posts": posts}, "scanColors": scan_colors, "scanX": scan_x})
 
     def test_full_photos_in_original_reply_and_quote_order(self):
         red, gold = (201, 20, 48), (239, 175, 24)
@@ -284,6 +284,40 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreater(result["spans"][0]["size"], 30)
         self.assertGreater(result["spans"][1]["size"], 50)
         self.assertEqual(self.requests, [PHOTO])
+
+    def test_main_post_reload_places_all_quoted_carousel_photos_in_png(self):
+        red, cyan = (220, 32, 60), (17, 170, 232)
+        first = image_data(120, [(60, red)])
+        second = image_data(120, [(60, cyan)])
+        self.page.set_content(f"""<style>
+          body {{ margin: 0; background: #000; color: #fff }}
+          article {{ width: 120px }}
+          .slides {{ display: flex; width: 120px; overflow-x: auto; overflow-y: hidden }}
+          .slides a {{ flex: none; width: 120px; display: block }}
+          .slides img {{ display: block; width: 120px; height: 60px }}
+        </style><article id="main-post">
+          <a href="https://x.com/main/status/12"><time>Today</time></a>
+          <div data-testid="tweetText">Short…</div>
+          <button data-testid="tweet-text-show-more-link"
+            onclick="this.previousElementSibling.textContent='Full post'; this.remove()">Show more</button>
+          <div data-slot="embedded-tweet-frame" role="link" data-href="https://x.com/quoted/status/34">
+            <article><div data-testid="tweetText">Quoted post</div>
+              <div class="slides">
+                <a href="https://x.com/quoted/status/34/photo/1"><img src="{first}"></a>
+                <a href="https://x.com/quoted/status/34/photo/2"><img src="{second}"></a>
+              </div>
+            </article>
+          </div>
+        </article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.locator("#main-post").evaluate("post => xShotLoadPost(post, new AbortController().signal)")
+        self.assertFalse(post["needsLoad"])
+        self.assertFalse(post["quote"]["needsLoad"])
+        self.assertEqual([image["src"] for image in post["quote"]["images"]], [first, second])
+        self.assertEqual(self.page.locator(".slides").evaluate("slides => [slides.scrollLeft, slides.style.display]"), [0, ""])
+        for sample, color in [(0.25, red), (0.75, cyan)]:
+            result = self.render([post], theme="dark", scan_colors=[color], scan_x=sample)
+            self.assertGreater(result["spans"][0]["size"], 25, f"Missing quote image with color {color}")
 
     def test_dom_snapshot_keeps_zero_width_and_visible_borders(self):
         self.page.set_content("""<style>

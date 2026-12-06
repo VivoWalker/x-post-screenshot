@@ -482,9 +482,14 @@ for (const mode of ["native", "unavailable", "rejected"]) {
   });
 }
 
-test("in-viewport post skips scrolling and progress notices", async () => {
+test("in-viewport post captures during offscreen startup without scrolling", async () => {
   const f = fixture();
   let visibleCaptures = 0;
+  const offscreenReady = Promise.withResolvers();
+  f.chrome.offscreen.createDocument = async () => {
+    await offscreenReady.promise;
+    f.chrome.offscreen.open = true;
+  };
   f.chrome.tabs.captureVisibleTab = async () => { visibleCaptures += 1; return "frame"; };
   const page = f.chrome.tabs.sendMessage;
   f.chrome.tabs.sendMessage = async (id, message) => {
@@ -497,7 +502,14 @@ test("in-viewport post skips scrolling and progress notices", async () => {
     }
     return page(id, message);
   };
-  assert.equal((await f.start()).ok, true);
+  const result = f.start();
+  await new Promise(setImmediate);
+  const capturedBeforeOffscreenReady = visibleCaptures;
+  const earlyStitch = f.trace.some((m) => m.type === "X_SHOT_BEGIN" || m.type === "X_SHOT_FRAME");
+  offscreenReady.resolve();
+  assert.equal((await result).ok, true);
+  assert.equal(capturedBeforeOffscreenReady, 1);
+  assert.equal(earlyStitch, false);
   assert.equal(f.trace.filter((m) => m.type === "X_SHOT_SCROLL").length, 0);
   assert.equal(visibleCaptures, 1);
   assert.equal(f.trace.filter((m) => m.type === "X_SHOT_NOTICE" && m.kind === "progress").length, 0);
@@ -987,6 +999,44 @@ test("post overhanging viewport by 0.25px scrolls to capture in 1 frame instead 
   assert.deepEqual(
     f.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => [m.frame.contentTop, m.frame.contentBottom]),
     [[100, 900.25]]
+  );
+});
+
+test("long capture buffers only the first frame during offscreen startup", async () => {
+  const f = fixture();
+  const offscreenReady = Promise.withResolvers();
+  f.chrome.offscreen.createDocument = async () => {
+    await offscreenReady.promise;
+    f.chrome.offscreen.open = true;
+  };
+  let captured = 0;
+  f.chrome.tabs.captureVisibleTab = async () => {
+    captured += 1;
+    return "frame";
+  };
+  const page = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    const result = await page(id, message);
+    if (message.type === "X_SHOT_PREPARE") {
+      result.capture.height = 180;
+      result.capture.topInset = 0;
+    }
+    return result;
+  };
+
+  const result = f.start();
+  await new Promise(setImmediate);
+  const earlyCaptures = captured;
+  const scrolledEarly = f.trace.some(({ type }) => type === "X_SHOT_SCROLL");
+  offscreenReady.resolve();
+
+  assert.equal((await result).ok, true);
+  assert.equal(earlyCaptures, 1);
+  assert.equal(scrolledEarly, false);
+  assert.equal(captured, 2);
+  assert.deepEqual(
+    f.trace.filter(({ type }) => type === "X_SHOT_BEGIN" || type === "X_SHOT_FRAME").map(({ type }) => type),
+    ["X_SHOT_BEGIN", "X_SHOT_FRAME", "X_SHOT_FRAME"]
   );
 });
 

@@ -28,16 +28,16 @@ installCaptureController(async (job, selection, snapshot) => {
     return canRecordMp4(mp4Enabled);
   }));
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
-  const capture = prepared.capture;
-  let stitcherInitialized = false;
-  const stitcherReady = offscreenReady.then(() => offscreen("X_SHOT_BEGIN", { capture }));
-  stitcherReady.then(() => { stitcherInitialized = true; }, () => {});
-  await captureFrames(job, capture, async (dataUrl, frame) => {
-    if (!stitcherInitialized) await stitcherReady;
-    return offscreen("X_SHOT_FRAME", { dataUrl, frame });
-  });
-  await stitcherReady;
+  const { capture } = prepared;
   const forVideo = !stillOnly && prepared.hasVideo;
+  const stitchReady = offscreenReady.then(() => offscreen("X_SHOT_BEGIN", { capture }));
+  const stitchFrame = (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame });
+  if (forVideo) {
+    await stitchReady;
+    await captureFrames(job, capture, stitchFrame);
+  } else {
+    await Promise.all([stitchReady, captureFrames(job, capture, stitchFrame, stitchReady)]);
+  }
   const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
   const wantsCopy = action !== "download";
   const wantsDownload = action === "download" || action === "both";
