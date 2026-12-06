@@ -454,9 +454,14 @@ for (const mode of ["native", "unavailable", "rejected"]) {
   });
 }
 
-test("in-viewport post skips scrolling and progress notices", async () => {
+test("in-viewport post captures during offscreen startup without scrolling", async () => {
   const f = fixture();
   let visibleCaptures = 0;
+  const offscreenReady = Promise.withResolvers();
+  f.chrome.offscreen.createDocument = async () => {
+    await offscreenReady.promise;
+    f.chrome.offscreen.open = true;
+  };
   f.chrome.tabs.captureVisibleTab = async () => { visibleCaptures += 1; return "frame"; };
   const page = f.chrome.tabs.sendMessage;
   f.chrome.tabs.sendMessage = async (id, message) => {
@@ -469,7 +474,14 @@ test("in-viewport post skips scrolling and progress notices", async () => {
     }
     return page(id, message);
   };
-  assert.equal((await f.start()).ok, true);
+  const result = f.start();
+  await new Promise(setImmediate);
+  const capturedBeforeOffscreenReady = visibleCaptures;
+  const earlyStitch = f.trace.some((m) => m.type === "X_SHOT_BEGIN" || m.type === "X_SHOT_FRAME");
+  offscreenReady.resolve();
+  assert.equal((await result).ok, true);
+  assert.equal(capturedBeforeOffscreenReady, 1);
+  assert.equal(earlyStitch, false);
   assert.equal(f.trace.filter((m) => m.type === "X_SHOT_SCROLL").length, 0);
   assert.equal(visibleCaptures, 1);
   assert.equal(f.trace.filter((m) => m.type === "X_SHOT_NOTICE" && m.kind === "progress").length, 0);

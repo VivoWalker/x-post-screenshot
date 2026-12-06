@@ -386,14 +386,28 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function refreshPicks() {
     let findPost;
+    let picksWithNewLinks;
     for (const [key, pick] of state.picks) {
-      if (!pick.article?.isConnected || !isSelectablePost(pick.article) ||
-          (typeof key === "string" && getStatusId(pick.article) !== key)) {
+      const mounted = pick.article?.isConnected && isSelectablePost(pick.article);
+      const postId = mounted ? getStatusId(pick.article) : null;
+      if (!mounted || (typeof key === "string" && postId !== key)) {
         pick.article = typeof key === "string"
           ? (findPost ??= createPostFinder(selectablePosts(document)))(key) : null;
+      } else if (typeof key !== "string" && postId) {
+        (picksWithNewLinks ??= []).push([key, postId, pick]);
       }
       positionBox(pick.box, pick.article);
     }
+    if (!picksWithNewLinks) return;
+
+    // Move provisional DOM keys once their permalinks have arrived.
+    const previousCount = state.picks.size;
+    for (const [key, postId, pick] of picksWithNewLinks) {
+      state.picks.delete(key);
+      if (state.picks.has(postId)) pick.box.remove();
+      else state.picks.set(postId, pick);
+    }
+    if (state.picks.size !== previousCount) showSelectionHint();
   }
 
   function scheduleSelectionPaint() {
@@ -470,6 +484,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     event.stopImmediatePropagation();
 
     if (state.multiSelect) {
+      refreshPicks();
       const key = getStatusId(article) || article;
       const pick = state.picks.get(key);
       if (pick) {
@@ -742,18 +757,17 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const previousScrollY = window.scrollY;
     window.scrollTo({ top: y, behavior: "instant" });
     const scrolled = Math.abs(window.scrollY - previousScrollY) > 0.5;
-    if (!scrolled) {
-      const hid = hideTransientUi();
-      const waited = await waitForImages(true, signal);
-      if (hid || waited) await animationFrames(2, signal);
-    } else {
+    if (scrolled) {
       await animationFrames(1, signal);
+      // A scroll can mount photo elements after the first paint. Discover
+      // the visible images after that update so their loads are also awaited.
+      await new Promise((resolve) => setTimeout(resolve, 120));
       signal.throwIfAborted();
-      // Image loading and X's sticky/new-posts chrome settle alongside scroll paint.
-      const hid = hideTransientUi();
-      const waited = await waitForImages(true, signal);
-      await animationFrames(hid || waited ? 2 : 1, signal);
     }
+    const hid = hideTransientUi();
+    const waited = await waitForImages(true, signal);
+    if (hid || waited) await animationFrames(2, signal);
+    else if (scrolled) await animationFrames(1, signal);
     signal.throwIfAborted();
     return {
       ok: true,
