@@ -95,23 +95,87 @@ class XShotPngStitcher {
     job.context.imageSmoothingQuality = "high";
   }
 
-  finish() {
+  finalizeCanvas() {
     const job = this.job;
+    if (!job?.canvas) throw new Error("没有可复制的截图内容");
+    const scaled = job.outputScale < job.sourceScale - 0.001;
+    if (!job.capture?.cardPadding) {
+      return { canvas: job.canvas, width: job.canvas.width, height: job.canvas.height, scaled };
+    }
+    const maxSide = 16_000;
+    const maxPixels = 100_000_000;
+    const scale = job.outputScale || 1;
+    const pad = Math.max(8, Math.round(20 * scale));
+    const radius = Math.max(6, Math.round(16 * scale));
+    const rawW = job.canvas.width + pad * 2;
+    const rawH = job.canvas.height + pad * 2;
+    const limitScale = Math.min(1, maxSide / rawW, maxSide / rawH, Math.sqrt(maxPixels / (rawW * rawH)));
+    const outW = Math.min(maxSide, Math.max(1, Math.floor(rawW * limitScale)));
+    const outH = Math.min(maxSide, Math.floor(maxPixels / outW), Math.max(1, Math.floor(rawH * limitScale)));
+    const actualPadX = Math.max(1, Math.floor(pad * (outW / rawW)));
+    const actualPadY = Math.max(1, Math.floor(pad * (outH / rawH)));
+    const innerW = Math.max(1, outW - actualPadX * 2);
+    const innerH = Math.max(1, outH - actualPadY * 2);
+    const innerRadius = Math.max(1, Math.round(radius * Math.min(outW / rawW, outH / rawH)));
+    const dark = job.capture.theme === "dark";
+
+    const framed = document.createElement("canvas");
+    framed.width = outW;
+    framed.height = outH;
+    const ctx = framed.getContext("2d", { alpha: false });
+    ctx.fillStyle = dark ? "#0d1115" : "#eef2f5";
+    ctx.fillRect(0, 0, outW, outH);
+    const traceRoundRect = (x, y, w, h, r) => {
+      const cr = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + cr, y);
+      ctx.lineTo(x + w - cr, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + cr);
+      ctx.lineTo(x + w, y + h - cr);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - cr, y + h);
+      ctx.lineTo(x + cr, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - cr);
+      ctx.lineTo(x, y + cr);
+      ctx.quadraticCurveTo(x, y, x + cr, y);
+      ctx.closePath();
+    };
+    ctx.save();
+    traceRoundRect(actualPadX, actualPadY, innerW, innerH, innerRadius);
+    ctx.clip();
+    ctx.drawImage(job.canvas, actualPadX, actualPadY, innerW, innerH);
+    ctx.restore();
+    traceRoundRect(actualPadX + 0.5, actualPadY + 0.5, innerW - 1, innerH - 1, innerRadius);
+    ctx.strokeStyle = dark ? "rgb(47, 51, 54)" : "rgb(207, 217, 222)";
+    ctx.lineWidth = Math.max(1, Math.round(scale));
+    ctx.stroke();
+    job.framedCanvas = framed;
+    return { canvas: framed, width: outW, height: outH, scaled: scaled || limitScale < 0.999 };
+  }
+
+  finish() {
     try {
-      if (!job?.canvas) throw new Error("没有可复制的截图内容");
-      const dataUrl = job.canvas.toDataURL("image/png");
+      const { canvas, width, height, scaled } = this.finalizeCanvas();
+      const dataUrl = canvas.toDataURL("image/png");
       if (!dataUrl || dataUrl === "data:,") throw new Error("PNG 编码失败");
-      return {
-        ok: true, dataUrl,
-        width: job.canvas.width, height: job.canvas.height,
-        scaled: job.outputScale < job.sourceScale - 0.001
-      };
+      return { ok: true, dataUrl, width, height, scaled };
+    } finally {
+      this.abort();
+    }
+  }
+
+  async finishBlob() {
+    try {
+      const { canvas, width, height, scaled } = this.finalizeCanvas();
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!blob?.size) throw new Error("PNG 编码失败");
+      return { ok: true, blob, width, height, scaled };
     } finally {
       this.abort();
     }
   }
 
   abort() {
+    if (this.job?.framedCanvas) this.job.framedCanvas.width = this.job.framedCanvas.height = 0;
     if (this.job?.canvas) this.job.canvas.width = this.job.canvas.height = 0;
     this.job = null;
   }

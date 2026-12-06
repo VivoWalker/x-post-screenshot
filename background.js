@@ -1,8 +1,5 @@
 importScripts("capture-controller.js");
 
-const WORK_TAB_PREFIX = "backgroundWorkTab:";
-const staleWorkTabCleanup = removeInterruptedWorkTabs().catch(() => {});
-
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.url !== chrome.runtime.getURL("offscreen.html") || !activeCapture ||
       message?.jobId !== activeCapture.id) return;
@@ -20,35 +17,46 @@ installCaptureController(async (job, selection, snapshot) => {
     const result = await offscreen("X_SHOT_RENDER_POSTS", { snapshot: complete }, 60000);
     const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
     if (!blob.size) throw new Error("后台截图未生成有效的 PNG");
-    if (!(await tryWorkerClipboard(job, blob))) await copyPngThroughPage(job, blob);
-    await notifyPngReady(tabId, result);
+    await deliverPngOutput(job, { blob, blobUrl: result.blobUrl, result, selection, snapshot: complete });
     return;
   }
   const offscreenReady = ensureOffscreenDocument(job);
   offscreenReady.catch(() => {});
   job.offscreenReady = offscreenReady;
-  const settings = await job.step(() => chrome.storage.local.get("mp4Enabled"));
-  const stillOnly = settings.mp4Enabled !== true;
+  const stillOnly = Boolean(selection.multi) || !(await job.step(async () => {
+    const { mp4Enabled } = await chrome.storage.local.get("mp4Enabled");
+    return canRecordMp4(mp4Enabled);
+  }));
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
   const { capture } = prepared;
   const forVideo = !stillOnly && prepared.hasVideo;
-  const fitsViewport = Number.isFinite(capture.topInset) && (capture.regions || [capture]).every(({ top, height }) =>
-    top >= capture.scrollY + Math.max(0, capture.topInset) && top + height <= capture.scrollY + capture.viewportHeight);
   const stitchReady = offscreenReady.then(() => offscreen("X_SHOT_BEGIN", { capture }));
   const stitchFrame = (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame });
-  // One viewport can be captured while the offscreen page starts without
-  // queuing multiple viewport images before the stitcher is ready.
-  if (!forVideo && fitsViewport) {
-    await Promise.all([
-      stitchReady,
-      captureFrames(job, capture, (dataUrl, frame) => stitchReady.then(() => stitchFrame(dataUrl, frame)))
-    ]);
-  } else {
+  if (forVideo) {
     await stitchReady;
     await captureFrames(job, capture, stitchFrame);
+  } else {
+    await Promise.all([stitchReady, captureFrames(job, capture, stitchFrame, stitchReady)]);
   }
-  const result = await offscreen("X_SHOT_FINISH", { forVideo });
+  const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
+  const wantsCopy = action !== "download";
+  const wantsDownload = action === "download" || action === "both";
+  let asBlob = false;
+  if (!forVideo) {
+    if (wantsCopy) {
+      asBlob = canUseWorkerClipboard();
+    } else if (wantsDownload) {
+      asBlob = typeof chrome.downloads?.download === "function" && await hasOptionalPermission("downloads");
+    }
+  }
+  const result = await offscreen("X_SHOT_FINISH", { forVideo, asBlob });
   if (forVideo) {
+    if (!(await hasOptionalPermission("tabCapture"))) {
+      throw new Error("请在扩展选项中重新开启 MP4 录制以授予录屏权限");
+    }
+    if (!(await hasOptionalPermission("downloads"))) {
+      throw new Error("请在扩展选项中重新开启 MP4 录制以授予下载权限");
+    }
     await notify(tabId, "progress", "正在准备 MP4 录制…");
     const layout = await job.page("X_SHOT_VIDEO_POSITION", { capture });
     const streamId = await job.step(() => chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }));
@@ -80,12 +88,7 @@ installCaptureController(async (job, selection, snapshot) => {
     return;
   }
 
-  // Offscreen documents cannot receive focus, so Chrome rejects their
-  // Clipboard API calls. Return the PNG to the focused X tab for copying.
-  await ensureSelectedTab(job);
-  await job.page("X_SHOT_COPY", { dataUrl: result.dataUrl });
-
-  await notifyPngReady(tabId, result);
+  await deliverPngOutput(job, { blobUrl: result.blobUrl, dataUrl: result.dataUrl, result, selection });
 }, async (job) => {
   await Promise.allSettled([
     job?.offscreenReady ? bounded(job.offscreenReady.catch(() => {}), 3000) : undefined,
@@ -94,17 +97,99 @@ installCaptureController(async (job, selection, snapshot) => {
   if (await bounded(hasOffscreenDocument(), 3000)) await bounded(chrome.offscreen.closeDocument(), 3000);
 }, chromeSelectionOptions);
 
+async function hasOptionalPermission(name) {
+  if (typeof chrome.permissions?.contains !== "function") return true;
+  if (chrome.runtime.getManifest?.()?.permissions?.includes(name)) return true;
+  return Boolean(await chrome.permissions.contains({ permissions: [name] }));
+}
+
+async function canRecordMp4(mp4Enabled) {
+  return mp4Enabled === true && await hasOptionalPermission("tabCapture") &&
+    await hasOptionalPermission("downloads");
+}
+
 async function chromeSelectionOptions() {
-  const settings = await chrome.storage.local.get(["backgroundPng", "mp4Enabled"]);
+  const settings = await chrome.storage.local.get([
+    "backgroundPng", "mp4Enabled", "outputAction", "hideMetrics", "cardPadding", "exportScale"
+  ]);
   return {
     backgroundPng: settings.backgroundPng !== false,
-    recordMp4: settings.mp4Enabled === true
+    recordMp4: await canRecordMp4(settings.mp4Enabled),
+    outputAction: ["copy", "download", "both"].includes(settings.outputAction) ? settings.outputAction : "copy",
+    hideMetrics: settings.hideMetrics === true,
+    cardPadding: settings.cardPadding === true,
+    exportScale: ["auto", "1", "2", "3"].includes(settings.exportScale) ? settings.exportScale : "auto"
   };
 }
 
+async function deliverPngOutput(job, { blob, blobUrl, dataUrl, result, selection, snapshot }) {
+  const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
+  const wantsCopy = action !== "download";
+  const wantsDownload = action === "download" || action === "both";
+  let resolvedBlob = blob || null;
+  const ensureBlob = async () => {
+    if (resolvedBlob) return resolvedBlob;
+    if (!blobUrl) return null;
+    resolvedBlob = await job.step(() => fetch(blobUrl).then((response) => response.blob()));
+    if (!resolvedBlob.size) throw new Error("原样截图未生成有效的 PNG");
+    return resolvedBlob;
+  };
+  let resolvedDataUrl = dataUrl || null;
+  const ensureDataUrl = async () => {
+    if (resolvedDataUrl) return resolvedDataUrl;
+    const sourceBlob = await ensureBlob();
+    if (!sourceBlob) throw new Error("没有可导出的截图数据");
+    resolvedDataUrl = await job.step(() => blobToDataUrl(sourceBlob));
+    return resolvedDataUrl;
+  };
+
+  if (wantsCopy) {
+    if (blobUrl || resolvedBlob) {
+      const copyBlob = await ensureBlob();
+      if (!(await tryWorkerClipboard(job, copyBlob))) {
+        if (!job.independent) await ensureSelectedTab(job);
+        if (job.copyInPage) {
+          await copyPngThroughPage(job, copyBlob);
+        } else {
+          await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
+        }
+      }
+    } else {
+      await ensureSelectedTab(job);
+      await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
+    }
+  }
+
+  let filename = "";
+  if (wantsDownload) {
+    filename = buildPngFilename(selection, snapshot);
+    if (typeof chrome.downloads?.download === "function" && await hasOptionalPermission("downloads")) {
+      const downloadUrl = blobUrl || await ensureDataUrl();
+      job.downloading = true;
+      try {
+        const downloadId = await job.step(() => chrome.downloads.download({
+          url: downloadUrl, filename, saveAs: false, conflictAction: "uniquify"
+        }));
+        await waitForDownload(downloadId);
+      } finally {
+        job.downloading = false;
+      }
+    } else {
+      await job.page("X_SHOT_DOWNLOAD", { dataUrl: await ensureDataUrl(), filename });
+    }
+  }
+
+  await notifyPngReady(job.tabId, result, { wantsCopy, wantsDownload, filename });
+}
+
+function canUseWorkerClipboard() {
+  return typeof globalThis.navigator?.clipboard?.write === "function" &&
+    typeof ClipboardItem === "function";
+}
+
 async function tryWorkerClipboard(job, blob) {
-  const clipboard = globalThis.navigator?.clipboard;
-  if (typeof clipboard?.write !== "function" || typeof ClipboardItem !== "function") return false;
+  if (!canUseWorkerClipboard()) return false;
+  const clipboard = globalThis.navigator.clipboard;
   return job.step(async () => {
     try {
       await clipboard.write([new ClipboardItem({ "image/png": blob })]);
@@ -113,138 +198,6 @@ async function tryWorkerClipboard(job, blob) {
       return false;
     }
   });
-}
-
-async function copyPngThroughPage(job, blob) {
-  if (!job.copyInPage) throw new Error("浏览器无法复制后台 PNG，请刷新 X 页面后重试");
-  // Bound each extension message even when the encoded PNG is very large.
-  const partSize = 256 * 1024;
-  for (let start = 0; start < blob.size; start += partSize) {
-    const end = Math.min(start + partSize, blob.size);
-    const part = await job.step(() => blob.slice(start, end).arrayBuffer());
-    const bytes = new Uint8Array(part);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 8192) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    }
-    try {
-      await job.page("X_SHOT_BACKGROUND_PNG_PART", { data: btoa(binary), last: end === blob.size });
-    } catch (error) {
-      if (/receiving end does not exist|message (?:port|channel) closed/i.test(error?.message)) {
-        throw new Error("原标签页已关闭或刷新，请保持它打开后重新截图");
-      }
-      throw error;
-    }
-  }
-}
-
-function notifyPngReady(tabId, result) {
-  return notify(tabId, "success",
-    result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板");
-}
-
-function mergePostSnapshot(original, loaded) {
-  const images = new Map();
-  for (const image of [...(loaded.images || []), ...(original.images || [])]) {
-    const url = new URL(image.src);
-    if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
-    if (!images.has(url.href)) images.set(url.href, image);
-  }
-  const keepOriginalRender = !original.needsLoad && Boolean(original.render);
-  const extraTranslation = !keepOriginalRender && original.translation && !loaded.translation
-    ? original.translation : original.extraTranslation;
-  let quote = loaded.quote || original.quote;
-  if (keepOriginalRender && original.quote) {
-    // The original render still contains its original quote. Keep its load state too.
-    quote = original.quote;
-  } else if (original.quote && loaded.quote && original.quote.id === loaded.quote.id) {
-    quote = mergePostSnapshot(original.quote, loaded.quote);
-  }
-  return {
-    ...original,
-    ...loaded,
-    images: [...images.values()],
-    avatar: loaded.avatar || original.avatar,
-    text: loaded.text || original.text,
-    metrics: loaded.metrics?.length ? loaded.metrics : original.metrics,
-    translation: original.translation || loaded.translation,
-    ...(extraTranslation ? { extraTranslation } : {}),
-    render: keepOriginalRender ? original.render : (loaded.render || original.render),
-    quote
-  };
-}
-
-async function completePostSnapshot(job, selection, snapshot) {
-  const posts = [...snapshot.posts];
-  if (!posts.length) throw new Error("没有读到所选帖子，请重新选择");
-  if (!selection.multi && posts[0].reply) {
-    const ancestors = await readPostInWorkTab(job, posts[0].id, true);
-    if (ancestors.length < 2) throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
-    posts.splice(0, 1, ...ancestors.slice(0, -1), mergePostSnapshot(posts[0], ancestors.at(-1)));
-  }
-
-  async function complete(original) {
-    let post = original;
-    if (post.needsLoad) {
-      const [loaded] = await readPostInWorkTab(job, post.id);
-      if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
-      post = mergePostSnapshot(original, loaded);
-    }
-    if (!post.quote) return post;
-    const completedQuote = await complete(post.quote);
-    if (completedQuote !== post.quote) {
-      return { ...post, quote: completedQuote, quoteReplaced: true };
-    }
-    return post;
-  }
-
-  const completed = [];
-  for (const post of posts) completed.push(await complete(post));
-  return { ...snapshot, posts: completed };
-}
-
-async function readPostInWorkTab(job, postId, includeParents = false) {
-  if (!/^\d+$/.test(postId || "")) throw new Error("找不到未加载帖子的链接，请打开帖子详情后重试");
-  await job.step(() => staleWorkTabCleanup);
-  await notify(job.tabId, "progress", "正在后台加载帖子内容…");
-  const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
-  const opening = chrome.tabs.create({ url: `${origin}/i/web/status/${postId}`, active: false, windowId: job.windowId });
-  try {
-    const { id } = await job.step(() => opening);
-    await job.step(() => chrome.storage.session.set({ [WORK_TAB_PREFIX + id]: postId }));
-    // The initial message may race document_idle, or X may still be loading the post.
-    const deadline = performance.now() + 16000;
-    do {
-      const result = await job.step(() => chrome.tabs.sendMessage(id, {
-        type: "X_SHOT_READ_WORK_POST", postId, includeParents
-      }).catch(() => null), 45000);
-      if (result) {
-        requireSuccess(result);
-        if (result.posts?.length && result.posts.at(-1).id === postId) return result.posts;
-      }
-      await job.step(() => delay(350));
-    } while (performance.now() < deadline);
-    throw new Error("X 未能在后台加载所选帖子，请打开帖子详情后重试");
-  } finally {
-    await bounded(opening.then(async ({ id }) => {
-      try { await chrome.tabs.remove(id); }
-      finally { await chrome.storage.session.remove(WORK_TAB_PREFIX + id); }
-    }), 3000).catch(() => {});
-  }
-}
-
-async function removeInterruptedWorkTabs() {
-  const records = await chrome.storage.session.get();
-  const workTabs = Object.entries(records).filter(([key]) => key.startsWith(WORK_TAB_PREFIX));
-  await Promise.all(workTabs.map(async ([key, postId]) => {
-    const id = Number(key.slice(WORK_TAB_PREFIX.length));
-    const tab = await chrome.tabs.get(id).catch(() => null);
-    const url = tab?.pendingUrl || tab?.url;
-    if (isSupportedUrl(url) && new URL(url).pathname.match(/\/status\/(\d+)\/?$/)?.[1] === postId) {
-      await chrome.tabs.remove(id).catch(() => {});
-    }
-    await chrome.storage.session.remove(key);
-  }));
 }
 
 function waitForDownload(id) {

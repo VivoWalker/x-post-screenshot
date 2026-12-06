@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "X 帖子截图",
-  "version": "0.6.9",
+  "version": "0.7.0",
   "description": "用快捷键截取 X/Twitter 帖子并复制 PNG 到剪贴板，可在选项中开启 MP4 录制。",
   "icons": {
     "16": "icons/icon-16.png",
@@ -12,10 +12,12 @@
   "permissions": [
     "activeTab",
     "clipboardWrite",
-    "downloads",
     "offscreen",
     "scripting",
-    "storage",
+    "storage"
+  ],
+  "optional_permissions": [
+    "downloads",
     "tabCapture"
   ],
   "host_permissions": [

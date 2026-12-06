@@ -1,5 +1,7 @@
 // Shared background logic. Only the browser-specific controller owns the output.
 const extensionApi = globalThis.browser ?? chrome;
+const WORK_TAB_PREFIX = "backgroundWorkTab:";
+const staleWorkTabCleanup = removeInterruptedWorkTabs().catch(() => {});
 let activeCapture = null;
 const CAPTURE_WINDOW_MS = 1100;
 const captureCallTimes = [];
@@ -151,12 +153,12 @@ async function captureVisibleFrame(job) {
   }
 }
 
-async function captureFrames(job, capture, addFrame) {
+async function captureFrames(job, capture, addFrame, stitchReady) {
   let scrollY = capture.scrollY;
   let outputTop = 0;
   let frameCount = 0;
   let lastSnapshot = null;
-  let pendingStitch = null;
+  let pendingStitch = stitchReady ?? null;
   let stitchError = null;
   const enqueueFrame = (url, frame) => {
     const startStitch = async () => addFrame(url, frame);
@@ -176,17 +178,21 @@ async function captureFrames(job, capture, addFrame) {
   const step = Math.max(1, capture.viewportHeight - scrollInset);
 
   const regions = capture.regions || [capture];
+  const atDocBottom = (s) => s >= capture.documentHeight - capture.viewportHeight - 0.5;
   for (const [regionIndex, region] of regions.entries()) {
     const bottom = region.top + region.height;
+    const snapBottom = (s, vh) =>
+      bottom <= s + vh + 0.01 || (atDocBottom(s) && bottom <= s + vh + 0.5) ? bottom : s + vh;
     let next = region.top;
     while (next < bottom) {
       if (stitchError) throw stitchError;
-      const stayEnd = bottom <= scrollY + capture.viewportHeight + 0.5 ? bottom : scrollY + capture.viewportHeight;
+      const stayEnd = snapBottom(scrollY, capture.viewportHeight);
       const canStay = next >= scrollY + visibleInset && (stayEnd >= bottom || stayEnd > next + 1);
       const moveY = Math.max(0, Math.min(next - scrollInset, capture.documentHeight - capture.viewportHeight));
-      const moveEnd = bottom <= moveY + capture.viewportHeight + 0.5 ? bottom : moveY + capture.viewportHeight;
-      const framesIfStay = 1 + Math.ceil(Math.max(0, bottom - stayEnd - 0.5) / step);
-      const framesIfMove = 1 + Math.ceil(Math.max(0, bottom - moveEnd - 0.5) / step);
+      const moveEnd = snapBottom(moveY, capture.viewportHeight);
+      const framesFrom = (end) => end >= bottom ? 1 : 1 + Math.max(1, Math.ceil((bottom - end - 0.01) / step));
+      const framesIfStay = framesFrom(stayEnd);
+      const framesIfMove = framesFrom(moveEnd);
       const y = canStay && framesIfStay <= framesIfMove ? scrollY : moveY;
       const unchangedViewport = Math.abs(y - scrollY) <= 0.5;
 
@@ -199,8 +205,7 @@ async function captureFrames(job, capture, addFrame) {
           ? { scrollY: capture.scrollY, viewportWidth: capture.viewportWidth, viewportHeight: capture.viewportHeight }
           : await job.page("X_SHOT_SCROLL", { y });
         scrollY = position.scrollY;
-        const viewportBottom = scrollY + position.viewportHeight;
-        const testEnd = bottom <= viewportBottom + 0.5 ? bottom : viewportBottom;
+        const testEnd = snapBottom(scrollY, position.viewportHeight);
         if (scrollY > next + 0.5 || testEnd <= next || position.viewportWidth !== capture.viewportWidth ||
             position.viewportHeight !== capture.viewportHeight) throw new Error("页面尺寸或滚动位置变化，请重试");
         url = await captureVisibleFrame(job);
@@ -208,8 +213,7 @@ async function captureFrames(job, capture, addFrame) {
         lastSnapshot = { position, url };
       }
 
-      const viewportBottom = position.scrollY + position.viewportHeight;
-      const end = bottom <= viewportBottom + 0.5 ? bottom : viewportBottom;
+      const end = snapBottom(position.scrollY, position.viewportHeight);
       if (end <= next) throw new Error("页面尺寸或滚动位置变化，请重试");
       enqueueFrame(url, {
         viewportWidth: position.viewportWidth,
@@ -223,7 +227,11 @@ async function captureFrames(job, capture, addFrame) {
       next = end;
       frameCount += 1;
       const hasMore = next < bottom || regionIndex < regions.length - 1;
-      if (hasMore) void notify(job.tabId, "progress", `正在截取第 ${frameCount} 段…`);
+      if (hasMore) {
+        void notify(job.tabId, "progress", `正在截取第 ${frameCount} 段…`);
+        // Capture at most one viewport before the stitcher can consume frames.
+        if (frameCount === 1 && stitchReady) await stitchReady;
+      }
     }
     outputTop += region.height;
   }
@@ -265,4 +273,181 @@ function isSupportedUrl(url = "") {
 
 function readableError(error) {
   return error?.message || String(error || "未知错误");
+}
+
+function bytesToBase64(bytes) {
+  if (typeof bytes.toBase64 === "function") return bytes.toBase64();
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 8192) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+  }
+  return btoa(chunks.join(""));
+}
+
+async function blobToDataUrl(blob) {
+  if (typeof FileReader === "function") {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("无法读取 PNG 数据"));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return `data:${blob.type || "image/png"};base64,${bytesToBase64(bytes)}`;
+}
+
+async function copyPngThroughPage(job, blob) {
+  if (!job.copyInPage) throw new Error("浏览器无法复制后台 PNG，请刷新 X 页面后重试");
+  // Bound each extension message even when the encoded PNG is very large.
+  const partSize = 256 * 1024;
+  for (let start = 0; start < blob.size; start += partSize) {
+    const end = Math.min(start + partSize, blob.size);
+    const part = await job.step(() => blob.slice(start, end).arrayBuffer());
+    try {
+      await job.page("X_SHOT_BACKGROUND_PNG_PART", { data: bytesToBase64(new Uint8Array(part)), last: end === blob.size });
+    } catch (error) {
+      if (/receiving end does not exist|message (?:port|channel) closed/i.test(error?.message)) {
+        throw new Error("原标签页已关闭或刷新，请保持它打开后重新截图");
+      }
+      throw error;
+    }
+  }
+}
+
+function buildPngFilename(selection, snapshot) {
+  const rawHandle = snapshot?.posts?.at(-1)?.handle || selection?.filenameHint?.handle || "";
+  const handle = rawHandle.replace(/^@/, "").replace(/[^\w-]/g, "");
+  const rawId = snapshot?.posts?.at(-1)?.id || selection?.filenameHint?.id ||
+    selection?.selectedId || selection?.ids?.at(-1) || "";
+  const id = /^\d+$/.test(String(rawId)) ? String(rawId) : String(Date.now());
+  return `X-Post-Screenshot/x-${handle || "post"}-${id}.png`;
+}
+
+function notifyPngReady(tabId, result, { wantsCopy = true, wantsDownload = false, filename = "" } = {}) {
+  let text;
+  if (wantsCopy && wantsDownload) {
+    text = `已复制到剪贴板并保存至下载目录/${filename}`;
+  } else if (wantsDownload) {
+    text = `PNG 已保存至下载目录/${filename}`;
+  } else {
+    text = result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板";
+  }
+  return notify(tabId, "success", text);
+}
+
+function mergePostSnapshot(original, loaded) {
+  const images = new Map();
+  for (const image of [...(loaded.images || []), ...(original.images || [])]) {
+    const url = new URL(image.src);
+    if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
+    if (!images.has(url.href)) images.set(url.href, image);
+  }
+  const keepOriginalRender = !original.needsLoad && Boolean(original.render);
+  const extraTranslation = !keepOriginalRender && original.translation && !loaded.translation
+    ? original.translation : original.extraTranslation;
+  let quote = loaded.quote || original.quote;
+  if (keepOriginalRender && original.quote) {
+    // The original render still contains its original quote. Keep its load state too.
+    quote = original.quote;
+  } else if (original.quote && loaded.quote && original.quote.id === loaded.quote.id) {
+    quote = mergePostSnapshot(original.quote, loaded.quote);
+  }
+  return {
+    ...original,
+    ...loaded,
+    images: [...images.values()],
+    avatar: loaded.avatar || original.avatar,
+    text: loaded.text || original.text,
+    metrics: loaded.metrics?.length ? loaded.metrics : original.metrics,
+    translation: original.translation || loaded.translation,
+    ...(extraTranslation ? { extraTranslation } : {}),
+    render: keepOriginalRender ? original.render : (loaded.render || original.render),
+    quote
+  };
+}
+
+async function completePostSnapshot(job, selection, snapshot) {
+  const posts = [...snapshot.posts];
+  if (!posts.length) throw new Error("没有读到所选帖子，请重新选择");
+  if (!selection.multi && posts[0].reply) {
+    const ancestors = await readPostInWorkTab(job, posts[0].id, true, selection.hideMetrics);
+    if (ancestors.length < 2) throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
+    posts.splice(0, 1, ...ancestors.slice(0, -1), mergePostSnapshot(posts[0], ancestors.at(-1)));
+  }
+
+  async function complete(original) {
+    let post = original;
+    if (post.needsLoad) {
+      const [loaded] = await readPostInWorkTab(job, post.id, false, selection.hideMetrics);
+      if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
+      post = mergePostSnapshot(original, loaded);
+    }
+    if (!post.quote) return post;
+    const completedQuote = await complete(post.quote);
+    if (completedQuote !== post.quote) {
+      return { ...post, quote: completedQuote, quoteReplaced: true };
+    }
+    return post;
+  }
+
+  const completed = new Array(posts.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(2, posts.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < posts.length) {
+      const idx = nextIndex++;
+      completed[idx] = await complete(posts[idx]);
+    }
+  }));
+  return { ...snapshot, posts: completed };
+}
+
+async function readPostInWorkTab(job, postId, includeParents = false, hideMetrics = false) {
+  if (!/^\d+$/.test(postId || "")) throw new Error("找不到未加载帖子的链接，请打开帖子详情后重试");
+  await job.step(() => staleWorkTabCleanup);
+  await notify(job.tabId, "progress", "正在后台加载帖子内容…");
+  const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
+  const opening = extensionApi.tabs.create({ url: `${origin}/i/web/status/${postId}`, active: false, windowId: job.windowId });
+  try {
+    const { id } = await job.step(() => opening);
+    if (extensionApi.storage?.session?.set) {
+      await job.step(() => extensionApi.storage.session.set({ [WORK_TAB_PREFIX + id]: postId }));
+    }
+    // The initial message may race document_idle, or X may still be loading the post.
+    const deadline = performance.now() + 16000;
+    do {
+      const result = await job.step(() => extensionApi.tabs.sendMessage(id, {
+        type: "X_SHOT_READ_WORK_POST", postId, includeParents, hideMetrics: Boolean(hideMetrics)
+      }).catch(() => null), 45000);
+      if (result) {
+        requireSuccess(result);
+        if (result.posts?.length && result.posts.at(-1).id === postId) return result.posts;
+      }
+      await job.step(() => delay(350));
+    } while (performance.now() < deadline);
+    throw new Error("X 未能在后台加载所选帖子，请打开帖子详情后重试");
+  } finally {
+    await bounded(opening.then(async ({ id }) => {
+      try { await extensionApi.tabs.remove(id); }
+      finally {
+        if (extensionApi.storage?.session?.remove) await extensionApi.storage.session.remove(WORK_TAB_PREFIX + id);
+      }
+    }), 3000).catch(() => {});
+  }
+}
+
+async function removeInterruptedWorkTabs() {
+  if (!extensionApi.storage?.session?.get) return;
+  const records = await extensionApi.storage.session.get();
+  const workTabs = Object.entries(records).filter(([key]) => key.startsWith(WORK_TAB_PREFIX));
+  await Promise.all(workTabs.map(async ([key, postId]) => {
+    const id = Number(key.slice(WORK_TAB_PREFIX.length));
+    const tab = await extensionApi.tabs.get(id).catch(() => null);
+    const url = tab?.pendingUrl || tab?.url;
+    if (isSupportedUrl(url) && new URL(url).pathname.match(/\/status\/(\d+)\/?$/)?.[1] === postId) {
+      await extensionApi.tabs.remove(id).catch(() => {});
+    }
+    await extensionApi.storage.session.remove(key);
+  }));
 }

@@ -37,7 +37,7 @@ async function handleMessage(message) {
   }
   if (!jobId || jobId !== message.jobId) throw new Error("截图任务已结束");
   if (message.type === "X_SHOT_FRAME") return pngStitcher.addFrame(message.dataUrl, message.frame);
-  if (message.type === "X_SHOT_FINISH") return finish(Boolean(message.forVideo));
+  if (message.type === "X_SHOT_FINISH") return finish(Boolean(message.forVideo), Boolean(message.asBlob));
   if (message.type === "X_SHOT_RECORD_BEGIN") return beginRecording(message);
   if (message.type === "X_SHOT_RECORD_CALIBRATE") return calibrateRecording(message.markers);
   if (message.type === "X_SHOT_RECORD_START") return startRecording(message.videoRect);
@@ -59,9 +59,17 @@ function dispose() {
 }
 window.addEventListener("pagehide", dispose);
 
-function finish(forVideo) {
+async function finish(forVideo, asBlob = false) {
   try {
-    if (!forVideo) return pngStitcher.finish();
+    if (!forVideo) {
+      if (asBlob && typeof pngStitcher.finishBlob === "function" && typeof URL?.createObjectURL === "function") {
+        const { blob, ...result } = await pngStitcher.finishBlob();
+        if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
+        renderedPostUrl = URL.createObjectURL(blob);
+        return { ...result, blobUrl: renderedPostUrl };
+      }
+      return pngStitcher.finish();
+    }
     const source = pngStitcher.job?.canvas;
     if (!source) throw new Error("没有可录制的截图内容");
     const ratio = Math.min(0.5, VIDEO_LIMITS.width / source.width, VIDEO_LIMITS.height / source.height);
@@ -272,44 +280,78 @@ async function waitForTabCalibration(tabVideo, markers) {
 
 function calibrateTabStream(imageData, markers) {
   const { data, width, height } = imageData;
+  const matchesMarker = (offset, first) => {
+    const red = data[offset];
+    const green = data[offset + 1];
+    const blue = data[offset + 2];
+    return first ? red > 190 && green < 75 && blue > 190 : red < 75 && green > 190 && blue > 190;
+  };
   function locate(kind) {
     const first = kind === "first";
     const fromX = first ? 0 : Math.floor(width * 0.65);
     const toX = first ? Math.ceil(width * 0.35) : width;
     const fromY = first ? 0 : Math.floor(height * 0.65);
     const toY = first ? Math.ceil(height * 0.35) : height;
-    let count = 0;
-    let totalX = 0;
-    let totalY = 0;
-    let minX = width;
-    let minY = height;
-    let maxX = -1;
-    let maxY = -1;
-    for (let y = fromY; y < toY; y += 1) {
-      for (let x = fromX; x < toX; x += 1) {
-        const offset = (y * width + x) * 4;
-        const [red, green, blue] = [data[offset], data[offset + 1], data[offset + 2]];
-        const matches = first
-          ? red > 190 && green < 75 && blue > 190
-          : red < 75 && green > 190 && blue > 190;
-        if (!matches) continue;
-        count += 1;
-        totalX += x + 0.5;
-        totalY += y + 0.5;
-        minX = Math.min(minX, x);
-        minY = Math.min(minY, y);
-        maxX = Math.max(maxX, x);
-        maxY = Math.max(maxY, y);
+    const qw = toX - fromX;
+    const qh = toY - fromY;
+    if (qw <= 0 || qh <= 0) throw new Error("无法校准录屏位置：校准点不可见");
+    const visited = new Uint8Array(qw * qh);
+    const targetX = first ? 0 : width;
+    const targetY = first ? 0 : height;
+    let totalMatched = 0;
+    let best = null;
+
+    for (let sy = fromY; sy < toY; sy += 1) {
+      for (let sx = fromX; sx < toX; sx += 1) {
+        const startIdx = (sy - fromY) * qw + (sx - fromX);
+        if (visited[startIdx] || !matchesMarker((sy * width + sx) * 4, first)) continue;
+        visited[startIdx] = 1;
+        const stack = [sx, sy];
+        let count = 0;
+        let totalX = 0;
+        let totalY = 0;
+        let minX = sx;
+        let minY = sy;
+        let maxX = sx;
+        let maxY = sy;
+        while (stack.length) {
+          const y = stack.pop();
+          const x = stack.pop();
+          count += 1;
+          totalX += x + 0.5;
+          totalY += y + 0.5;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+
+          const neighbors = [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]];
+          for (const [nx, ny] of neighbors) {
+            if (nx < fromX || nx >= toX || ny < fromY || ny >= toY) continue;
+            const nIdx = (ny - fromY) * qw + (nx - fromX);
+            if (visited[nIdx] || !matchesMarker((ny * width + nx) * 4, first)) continue;
+            visited[nIdx] = 1;
+            stack.push(nx, ny);
+          }
+        }
+        totalMatched += count;
+        const boxW = maxX - minX + 1;
+        const boxH = maxY - minY + 1;
+        const coverage = count / (boxW * boxH);
+        const aspect = boxW / boxH;
+        if (count >= 16 && coverage >= 0.8 && aspect >= 0.8 && aspect <= 1.2) {
+          const cx = totalX / count;
+          const cy = totalY / count;
+          const dist = Math.hypot(cx - targetX, cy - targetY);
+          if (!best || dist < best.dist) {
+            best = { x: cx, y: cy, width: boxW, height: boxH, coverage, dist };
+          }
+        }
       }
     }
-    if (count < 16) throw new Error("无法校准录屏位置：校准点不可见");
-    return {
-      x: totalX / count,
-      y: totalY / count,
-      width: maxX - minX + 1,
-      height: maxY - minY + 1,
-      coverage: count / ((maxX - minX + 1) * (maxY - minY + 1))
-    };
+    if (totalMatched < 16) throw new Error("无法校准录屏位置：校准点不可见");
+    if (!best) throw new Error("无法校准录屏位置：校准点被遮挡或混入页面颜色");
+    return best;
   }
   const first = locate("first");
   const second = locate("second");
@@ -317,6 +359,9 @@ function calibrateTabStream(imageData, markers) {
   const scaleY = (second.y - first.y) / (markers.second.y - markers.first.y);
   if (!Number.isFinite(scaleX) || !Number.isFinite(scaleY) || scaleX <= 0 || scaleY <= 0) {
     throw new Error("无法校准录屏位置：坐标无效");
+  }
+  if (Math.abs(scaleX - scaleY) > 0.15 * Math.max(scaleX, scaleY)) {
+    throw new Error("无法校准录屏位置：校准比例异常");
   }
   for (const marker of [first, second]) {
     const widthRatio = marker.width / (24 * scaleX);
@@ -364,22 +409,24 @@ function startRecording(videoRect) {
 }
 
 function createVideoComposition(capture, layout, limits, sourceWidth = capture.width) {
+  const maxEvenHeight = Math.max(2, Math.floor(limits.height / 2) * 2);
   if (layout.preservePostLayout) {
     const scale = Math.min(sourceWidth / capture.width, limits.width / capture.width, limits.height / capture.height);
     const width = Math.max(2, Math.floor(capture.width * scale / 2) * 2);
-    const height = Math.max(2, Math.floor(capture.height * width / capture.width / 2) * 2);
-    const actualScale = width / capture.width;
+    const height = Math.min(maxEvenHeight, Math.max(2, Math.floor(capture.height * width / capture.width / 2) * 2));
+    const actualScaleX = width / capture.width;
+    const actualScaleY = height / capture.height;
     const source = layout.documentVideoRect;
-    const x = Math.round(source.left * actualScale);
-    const y = Math.round(source.top * actualScale);
+    const x = Math.min(width - 1, Math.max(0, Math.round(source.left * actualScaleX)));
+    const y = Math.min(height - 1, Math.max(0, Math.round(source.top * actualScaleY)));
     return {
       preservePostLayout: true,
       width,
       height,
       video: {
         x, y,
-        width: Math.min(width - x, Math.round(source.width * actualScale)),
-        height: Math.min(height - y, Math.round(source.height * actualScale))
+        width: Math.max(1, Math.min(width - x, Math.round(source.width * actualScaleX))),
+        height: Math.max(1, Math.min(height - y, Math.round(source.height * actualScaleY)))
       }
     };
   }
@@ -395,14 +442,16 @@ function createVideoComposition(capture, layout, limits, sourceWidth = capture.w
   const scale = Math.min(sourceWidth / capture.width, limits.width / capture.width, limits.height / totalHeight);
   const width = Math.max(2, Math.floor(capture.width * scale / 2) * 2);
   const actualScale = width / capture.width;
-  const height = Math.max(2, Math.floor(totalHeight * actualScale / 2) * 2);
-  const topHeight = Math.round(mediaTop * actualScale);
-  const videoBottom = Math.round((mediaTop + videoHeight) * actualScale);
+  const rawHeight = Math.max(2, Math.floor(totalHeight * actualScale / 2) * 2);
+  const height = Math.min(maxEvenHeight, rawHeight);
+  const actualScaleY = rawHeight > maxEvenHeight ? height / totalHeight : actualScale;
+  const topHeight = Math.round(mediaTop * actualScaleY);
+  const videoBottom = Math.round((mediaTop + videoHeight) * actualScaleY);
   const videoX = Math.round(contentLeft * actualScale);
   const videoWidth = Math.min(width - videoX, Math.round(contentWidth * actualScale));
-  const video = { x: videoX, y: topHeight, width: videoWidth, height: videoBottom - topHeight };
-  const gap = Math.max(1, Math.round(4 * actualScale));
-  const thumbHeight = Math.round(rowHeight * actualScale);
+  const video = { x: videoX, y: topHeight, width: videoWidth, height: Math.max(1, Math.min(height - topHeight, videoBottom - topHeight)) };
+  const gap = Math.max(1, Math.round(4 * actualScaleY));
+  const thumbHeight = Math.round(rowHeight * actualScaleY);
   const thumbWidth = Math.floor((videoWidth - gap) / 2);
   const thumbnails = layout.photoRects.map((source, index) => ({
     source,
@@ -411,7 +460,7 @@ function createVideoComposition(capture, layout, limits, sourceWidth = capture.w
     width: thumbWidth,
     height: thumbHeight
   }));
-  const footerY = rowCount ? thumbnails.at(-1).y + thumbHeight : videoBottom;
+  const footerY = Math.min(height, rowCount ? thumbnails.at(-1).y + thumbHeight : videoBottom);
   return {
     width,
     height,

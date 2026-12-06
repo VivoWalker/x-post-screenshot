@@ -4,6 +4,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const OUTPUT_SCALE = 2;
   const IMAGE_TIMEOUT = 12_000;
   const FONT_TIMEOUT = 5_000;
+  const FONT_CACHE_NAME = "x-shot-fonts-v1";
+  const MAX_FONT_CACHE_ENTRIES = 24;
+  const fontRuleCache = new Map();
   const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const METRIC_LABELS = new Map([
     ["reply", "回复"], ["repost", "转发"], ["like", "喜欢"], ["view", "浏览"], ["bookmark", "书签"]
@@ -269,6 +272,15 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return String(value || "").replace(/[;{}<>\r\n]/g, "").trim();
   }
 
+  function rememberFontRule(key, ruleText) {
+    if (!ruleText) return;
+    if (fontRuleCache.has(key)) fontRuleCache.delete(key);
+    fontRuleCache.set(key, ruleText);
+    if (fontRuleCache.size > MAX_FONT_CACHE_ENTRIES) {
+      fontRuleCache.delete(fontRuleCache.keys().next().value);
+    }
+  }
+
   async function loadFontRule(font, signal) {
     signal.throwIfAborted();
     let parsed;
@@ -280,30 +292,52 @@ globalThis.xShotRenderPostSnapshot = (() => {
     if (parsed.protocol !== "https:" || !isAllowedHost(parsed.hostname) || parsed.port || parsed.username || parsed.password) {
       return "";
     }
+    const family = sanitizeCssToken(font.family).replace(/["']/g, "");
+    if (!family) return "";
+    const weight = sanitizeCssToken(font.weight) || "normal";
+    const style = sanitizeCssToken(font.style) || "normal";
+    const unicodeRange = sanitizeCssToken(font.unicodeRange);
+    const cacheKey = `${parsed.href}|${family}|${weight}|${style}|${unicodeRange}`;
+    const memoryHit = fontRuleCache.get(cacheKey);
+    if (memoryHit) return memoryHit;
+
     const request = new AbortController();
     const abort = () => request.abort(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
     const timer = setTimeout(() => request.abort(new DOMException("字体加载超时", "TimeoutError")), FONT_TIMEOUT);
     try {
-      const response = await fetch(parsed.href, {
-        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
-      });
-      if (!response.ok) return "";
-      const blob = await response.blob();
+      let blob = null;
+      let cache = null;
+      if (typeof globalThis.caches?.open === "function") {
+        try {
+          cache = await globalThis.caches.open(FONT_CACHE_NAME);
+          const cached = await cache?.match?.(parsed.href);
+          if (cached) blob = await cached.blob();
+        } catch {
+          cache = null;
+        }
+      }
+      if (!blob) {
+        const response = await fetch(parsed.href, {
+          credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
+        });
+        if (!response.ok) return "";
+        if (cache && typeof response.clone === "function") {
+          try { await cache.put(parsed.href, response.clone()); } catch { /* ignore cache storage limits */ }
+        }
+        blob = await response.blob();
+      }
       const header = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
       const mime = fontMime(header);
       if (!mime) return "";
       const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
-      const family = sanitizeCssToken(font.family).replace(/["']/g, "");
-      if (!family) return "";
-      const weight = sanitizeCssToken(font.weight) || "normal";
-      const style = sanitizeCssToken(font.style) || "normal";
-      const unicodeRange = sanitizeCssToken(font.unicodeRange);
       const formatHint = mime === "font/woff2" ? ' format("woff2")'
         : mime === "font/woff" ? ' format("woff")'
         : mime === "font/ttf" ? ' format("truetype")'
         : mime === "font/otf" ? ' format("opentype")' : "";
-      return `@font-face{font-family:"${family}";src:url("${dataUrl}")${formatHint};font-weight:${weight};font-style:${style};${unicodeRange ? `unicode-range:${unicodeRange};` : ""}}`;
+      const rule = `@font-face{font-family:"${family}";src:url("${dataUrl}")${formatHint};font-weight:${weight};font-style:${style};${unicodeRange ? `unicode-range:${unicodeRange};` : ""}}`;
+      rememberFontRule(cacheKey, rule);
+      return rule;
     } catch {
       signal.throwIfAborted();
       return "";
@@ -322,7 +356,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return image;
   }
 
-  async function buildPost(post, load, signal, quoted = false) {
+  async function buildPost(post, load, signal, quoted = false, options = {}) {
     const avatar = post.avatar && load(post.avatar).catch(() => {
       signal.throwIfAborted();
       return null;
@@ -335,7 +369,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         throw new Error("无法加载帖子配图，请重试");
       }
     }));
-    const quote = post.quote && buildPost(post.quote, load, signal, true);
+    const quote = post.quote && buildPost(post.quote, load, signal, true, options);
     const [authorPhoto, photoNodes, quoteNode] = await Promise.all([avatar, photos, quote]);
 
     const card = node("article", quoted ? "x-shot-share-post x-shot-share-quote" : "x-shot-share-post");
@@ -368,12 +402,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
     }
     if (quoteNode) card.append(quoteNode);
 
-    if (post.time || post.metrics?.length) {
+    const metricsList = !quoted && options.hideMetrics ? null : post.metrics;
+    if (post.time || metricsList?.length) {
       const footer = node("footer", "x-shot-share-footer");
       if (post.time) footer.append(directionalText("div", "x-shot-share-time", post.time));
-      if (post.metrics?.length) {
+      if (metricsList?.length) {
         const metrics = node("div", "x-shot-share-metrics");
-        for (const { label, value } of post.metrics) {
+        for (const { label, value } of metricsList) {
           const item = node("span", "x-shot-share-metric");
           item.append(node("strong", "x-shot-share-count", value), node("span", "", METRIC_LABELS.get(label) || label));
           metrics.append(item);
@@ -608,16 +643,26 @@ globalThis.xShotRenderPostSnapshot = (() => {
     const background = snapshot.background ||
       snapshot.posts[0]?.render?.background ||
       (snapshot.theme === "dark" ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)");
+    const pad = snapshot.cardPadding ? 20 : 0;
+    const sheetDark = snapshot.theme === "dark" || isDarkColor(background);
+    const outerBg = snapshot.cardPadding
+      ? (sheetDark ? "rgb(13, 17, 21)" : "rgb(238, 242, 245)")
+      : background;
     const context = {
       load,
       signal,
       background,
       cssRules: [
-        `#xshot{margin:0;padding:0;display:flex;flex-direction:column;width:${sheetWidth}px;background:${sanitizeCssDeclarations(background)};color:rgb(0,0,0);direction:ltr;}`
+        `#xshot{margin:0;padding:${pad}px;box-sizing:border-box;display:flex;flex-direction:column;width:${sheetWidth + pad * 2}px;background:${sanitizeCssDeclarations(outerBg)};color:rgb(0,0,0);direction:ltr;}`
       ],
       defs: [],
       fontJobs: new Map()
     };
+    if (snapshot.cardPadding) {
+      context.cssRules.push(
+        `#xshot .x-shot-card-frame{display:flex;flex-direction:column;width:100%;border-radius:16px;overflow:hidden;border:1px solid ${sheetDark ? "rgb(47, 51, 54)" : "rgb(207, 217, 222)"};background:${sanitizeCssDeclarations(background)};}`
+      );
+    }
 
     const cardNodes = [];
     for (let i = 0; i < snapshot.posts.length; i++) {
@@ -647,7 +692,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
       defSvg.append(defsEl);
       sheet.append(defSvg);
     }
-    sheet.append(...cardNodes);
+    if (snapshot.cardPadding) {
+      const frame = node("div", "x-shot-card-frame");
+      frame.append(...cardNodes);
+      sheet.append(frame);
+    } else {
+      sheet.append(...cardNodes);
+    }
 
     let tempFontStyle = null;
     try {
@@ -662,7 +713,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
       }
       signal.throwIfAborted();
       const logical = measure(sheet);
-      return { sheet, logical, background };
+      return { sheet, logical, background: outerBg };
     } finally {
       tempFontStyle?.remove();
     }
@@ -720,16 +771,16 @@ globalThis.xShotRenderPostSnapshot = (() => {
       let sheet;
       let logical;
       let canvasBg = null;
-      let baseScale = OUTPUT_SCALE;
 
       if (useFaithful) {
         const rendered = await renderFaithfulPosts(snapshot, load, work.signal);
         sheet = rendered.sheet;
         logical = rendered.logical;
         canvasBg = rendered.background;
-        baseScale = Math.min(3, Math.max(OUTPUT_SCALE, Number(snapshot.dpr) || OUTPUT_SCALE));
       } else {
-        const posts = await Promise.all(snapshot.posts.map((post) => buildPost(post, load, work.signal)));
+        const posts = await Promise.all(snapshot.posts.map((post) =>
+          buildPost(post, load, work.signal, false, { hideMetrics: Boolean(snapshot.hideMetrics) })
+        ));
         work.signal.throwIfAborted();
         sheet = node("main", "x-shot-share-sheet");
         sheet.dataset.theme = snapshot.theme === "dark" ? "dark" : "light";
@@ -737,6 +788,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         logical = measure(sheet);
       }
 
+      const baseScale = Math.min(3, Math.max(1, Number(snapshot.dpr) || OUTPUT_SCALE));
       const scale = Math.min(
         baseScale, MAX_SIDE / logical.width, MAX_SIDE / logical.height,
         Math.sqrt(MAX_PIXELS / (logical.width * logical.height))

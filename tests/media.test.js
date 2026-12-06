@@ -131,13 +131,16 @@ test("Firefox package is self-contained and both manifests reference shipped fil
     const firefox = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
     const { background, permissions, description, browser_specific_settings, host_permissions, content_scripts, ...common } = firefox;
     assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
-    assert.deepEqual(Object.keys(firefox).sort(), [...Object.keys(chrome), "browser_specific_settings"].sort());
-    assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "firefox-background.js"]);
-    assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting"]);
-    assert.deepEqual(host_permissions, ["https://x.com/*", "https://twitter.com/*"]);
-    assert.deepEqual(content_scripts, [{
-      matches: host_permissions, js: ["content.js"], css: ["content.css"], run_at: "document_idle"
-    }]);
+    assert.deepEqual(chrome.optional_permissions, ["downloads", "tabCapture"]);
+    assert.ok(!("optional_permissions" in firefox));
+    assert.deepEqual(
+      Object.keys(firefox).sort(),
+      [...Object.keys(chrome).filter((key) => key !== "optional_permissions"), "browser_specific_settings"].sort()
+    );
+    assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "post-render.js", "firefox-background.js"]);
+    assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting", "storage"]);
+    assert.deepEqual(host_permissions, ["https://x.com/*", "https://twitter.com/*", "https://*.twimg.com/*"]);
+    assert.deepEqual(content_scripts, chrome.content_scripts);
     assert.match(description, /PNG/);
     assert.equal(browser_specific_settings.gecko.id, "x-post-screenshot@vivowalker.github.io");
     assert.deepEqual(browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);
@@ -162,7 +165,7 @@ test("Firefox package is self-contained and both manifests reference shipped fil
       assert.equal(config.manifest_version, 3);
     }
     assert.deepEqual(fs.readdirSync(dir).sort(), ["capture-controller.js", "content.css", "content.js", "firefox-background.js",
-      "icons", "manifest.json", "options.css", "options.html", "options.js", "png-stitch.js"]);
+      "icons", "manifest.json", "options.css", "options.html", "options.js", "png-stitch.js", "post-render.js", "post-snapshot.js"]);
     assert.deepEqual(fs.readdirSync(path.join(dir, "icons")).sort(), ["icon-128.png", "icon-16.png", "icon-32.png", "icon-48.png"]);
     assert.ok(!/chrome\.(offscreen|tabCapture|downloads)/.test(source("firefox-background.js") + source("capture-controller.js")));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -211,4 +214,93 @@ test("PNG encoder failure frees the canvas even before the caller retries", () =
   assert.throws(() => vm.runInContext("pngStitcher.finish()", ctx), /PNG/);
   assert.equal(ctx.canvas.width, 0);
   assert.equal(vm.runInContext("pngStitcher.job", ctx), null);
+});
+
+test("extreme narrow tall card composition stays within encoder height limits", () => {
+  const ctx = context();
+  const comp = vm.runInContext(`createVideoComposition(
+    { width: 400, height: 520000 },
+    { preservePostLayout: true, documentVideoRect: { left: 10, top: 1000, width: 380, height: 400 } },
+    { width: 1440, height: 2560 },
+    2
+  )`, ctx);
+  assert.equal(comp.width, 2);
+  assert.ok(comp.height <= 2560, `height ${comp.height} exceeded limit`);
+  assert.ok(comp.video.y + comp.video.height <= comp.height);
+});
+
+test("calibrateTabStream ignores stray same-color artwork in quadrant and locks corner marker", () => {
+  const ctx = context();
+  const width = 200;
+  const height = 200;
+  const data = new Uint8ClampedArray(width * height * 4);
+  const paint = (x0, y0, size, r, g, b) => {
+    for (let y = y0; y < y0 + size; y++) {
+      for (let x = x0; x < x0 + size; x++) {
+        const i = (y * width + x) * 4;
+        data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+      }
+    }
+  };
+  paint(8, 8, 24, 255, 0, 255);
+  paint(40, 40, 24, 255, 0, 255);
+  paint(168, 168, 24, 0, 255, 255);
+  ctx.testImageData = { data, width, height };
+  const cal = vm.runInContext(
+    "calibrateTabStream(testImageData, { first: { x: 20, y: 20 }, second: { x: 180, y: 180 } })",
+    ctx
+  );
+  assert.equal(cal.scaleX, 1);
+  assert.equal(cal.scaleY, 1);
+  assert.equal(Math.round(cal.offsetX), 0);
+  assert.equal(Math.round(cal.offsetY), 0);
+});
+
+test("XShotPngStitcher.finishBlob returns PNG blob and frees canvas on success and error", async () => {
+  const ctx = context({ Blob });
+  vm.runInContext(`pngStitcher.begin({ width: 100, height: 80 });
+    globalThis.canvas = { width: 100, height: 80, toBlob: (cb) => cb(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" })) };
+    pngStitcher.job.sourceScale = 1;
+    pngStitcher.job.outputScale = 1;
+    pngStitcher.job.canvas = canvas;`, ctx);
+  const res = await vm.runInContext("pngStitcher.finishBlob()", ctx);
+  assert.equal(res.ok, true);
+  assert.equal(res.blob.size, 3);
+  assert.equal(ctx.canvas.width, 0);
+  assert.equal(vm.runInContext("pngStitcher.job", ctx), null);
+
+  vm.runInContext(`pngStitcher.begin({ width: 100, height: 80 });
+    globalThis.badCanvas = { width: 100, height: 80, toBlob: (cb) => cb(null) };
+    pngStitcher.job.canvas = badCanvas;`, ctx);
+  await assert.rejects(() => vm.runInContext("pngStitcher.finishBlob()", ctx), /PNG/);
+  assert.equal(ctx.badCanvas.width, 0);
+});
+
+test("XShotPngStitcher cardPadding wraps canvas in padded rounded frame", () => {
+  const fills = [];
+  const framedCtx = vm.createContext({
+    document: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          fillStyle: "",
+          fillRect(x, y, w, h) { fills.push({ fill: this.fillStyle, x, y, w, h }); },
+          beginPath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {}, closePath() {},
+          save() {}, clip() {}, drawImage() {}, restore() {}, stroke() {}
+        }),
+        toDataURL: () => "data:image/png;base64,FRAMED"
+      })
+    }
+  });
+  vm.runInContext(source("png-stitch.js"), framedCtx);
+  vm.runInContext(`const s = new XShotPngStitcher();
+    s.begin({ width: 100, height: 80, cardPadding: true, theme: "dark" });
+    s.job.sourceScale = 1;
+    s.job.outputScale = 1;
+    s.job.canvas = { width: 100, height: 80 };
+    globalThis.out = s.finish();`, framedCtx);
+  assert.equal(framedCtx.out.width, 140);
+  assert.equal(framedCtx.out.height, 120);
+  assert.equal(fills[0].fill, "#0d1115");
 });

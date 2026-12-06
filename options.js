@@ -34,44 +34,134 @@ openButton.addEventListener("click", async () => {
   }
 });
 
-async function setupCaptureSetting(prefix, key, enabledByDefault) {
-  if (!chrome.runtime.getManifest().permissions?.includes("tabCapture")) return;
+async function setupSettingControl({ prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave }) {
+  if (!enabled) return;
   document.getElementById(`${prefix}-settings`).hidden = false;
-  const checkbox = document.getElementById(`${prefix}-enabled`);
+  const control = document.getElementById(controlId);
   const status = document.getElementById(`${prefix}-status`);
   const storage = chrome.storage.local;
-  const isEnabled = (value) => enabledByDefault ? value !== false : value === true;
   let saved;
   try {
-    saved = isEnabled((await storage.get(key))[key]);
+    saved = parse((await storage.get(key))[key]);
   } catch {
     status.textContent = "读取设置失败，请刷新页面后重试。";
     return;
   }
 
-  checkbox.checked = saved;
+  writeControl(control, saved);
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes[key]) return;
-    saved = isEnabled(changes[key].newValue);
-    checkbox.checked = saved;
+    saved = parse(changes[key].newValue);
+    writeControl(control, saved);
   });
-  checkbox.addEventListener("change", async () => {
-    checkbox.disabled = true;
+  control.addEventListener("change", async () => {
+    control.disabled = true;
     status.textContent = "";
+    const nextValue = readControl(control);
     try {
-      await storage.set({ [key]: checkbox.checked });
-      saved = checkbox.checked;
+      if (beforeSave) {
+        const check = await beforeSave(nextValue);
+        if (check?.cancel) {
+          writeControl(control, saved);
+          if (check.message) status.textContent = check.message;
+          return;
+        }
+        if (check?.message) status.textContent = check.message;
+      }
+      await storage.set({ [key]: nextValue });
+      saved = nextValue;
     } catch {
-      checkbox.checked = saved;
+      writeControl(control, saved);
       status.textContent = "保存设置失败，请重试。";
     } finally {
-      checkbox.disabled = false;
+      control.disabled = false;
     }
   });
-  checkbox.disabled = false;
+  control.disabled = false;
+}
+
+const checkboxSetting = {
+  readControl: (el) => el.checked,
+  writeControl: (el, val) => { el.checked = val; }
+};
+
+const selectSetting = (allowed, fallback) => ({
+  parse: (val) => allowed.includes(val) ? val : fallback,
+  readControl: (el) => el.value,
+  writeControl: (el, val) => { el.value = val; }
+});
+
+const manifest = chrome.runtime.getManifest();
+const permissions = manifest.permissions || [];
+const optionalPermissions = manifest.optional_permissions || [];
+const hasStorage = permissions.includes("storage") && Boolean(chrome.storage?.local);
+const supportsMp4 = (permissions.includes("tabCapture") || optionalPermissions.includes("tabCapture")) && hasStorage;
+
+async function ensureOptionalPermissions(needed) {
+  const missing = needed.filter((name) => !permissions.includes(name));
+  if (!missing.length || typeof chrome.permissions?.request !== "function") return true;
+  return Boolean(await chrome.permissions.request({ permissions: missing }));
 }
 
 window.addEventListener("focus", refreshShortcut);
 refreshShortcut();
-setupCaptureSetting("background-png", "backgroundPng", true);
-setupCaptureSetting("mp4", "mp4Enabled", false);
+setupSettingControl({
+  prefix: "output-action",
+  controlId: "output-action",
+  key: "outputAction",
+  ...selectSetting(["copy", "both", "download"], "copy"),
+  enabled: hasStorage,
+  beforeSave: async (value) => {
+    if ((value === "download" || value === "both") && optionalPermissions.includes("downloads")) {
+      const granted = await ensureOptionalPermissions(["downloads"]);
+      if (!granted) return { cancel: false, message: "未授予扩展下载权限，将使用页面方式直接下载 PNG。" };
+    }
+    return null;
+  }
+});
+setupSettingControl({
+  prefix: "background-png",
+  controlId: "background-png-enabled",
+  key: "backgroundPng",
+  parse: (v) => v !== false,
+  ...checkboxSetting,
+  enabled: hasStorage
+});
+setupSettingControl({
+  prefix: "hide-metrics",
+  controlId: "hide-metrics-enabled",
+  key: "hideMetrics",
+  parse: (v) => v === true,
+  ...checkboxSetting,
+  enabled: hasStorage
+});
+setupSettingControl({
+  prefix: "card-padding",
+  controlId: "card-padding-enabled",
+  key: "cardPadding",
+  parse: (v) => v === true,
+  ...checkboxSetting,
+  enabled: hasStorage
+});
+setupSettingControl({
+  prefix: "export-scale",
+  controlId: "export-scale",
+  key: "exportScale",
+  ...selectSetting(["auto", "1", "2", "3"], "auto"),
+  enabled: hasStorage
+});
+setupSettingControl({
+  prefix: "mp4",
+  controlId: "mp4-enabled",
+  key: "mp4Enabled",
+  parse: (v) => v === true,
+  ...checkboxSetting,
+  enabled: supportsMp4,
+  beforeSave: async (value) => {
+    if (value === true) {
+      const granted = await ensureOptionalPermissions(["tabCapture", "downloads"]);
+      if (!granted) return { cancel: true, message: "未授予录屏和下载权限，无法开启 MP4 录制。" };
+    }
+    return null;
+  }
+});
