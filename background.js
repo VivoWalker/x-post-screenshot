@@ -30,11 +30,23 @@ installCaptureController(async (job, selection, snapshot) => {
   const settings = await job.step(() => chrome.storage.local.get("mp4Enabled"));
   const stillOnly = settings.mp4Enabled !== true;
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
-  await offscreenReady;
-  const capture = prepared.capture;
-  await offscreen("X_SHOT_BEGIN", { capture });
-  await captureFrames(job, capture, (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame }));
+  const { capture } = prepared;
   const forVideo = !stillOnly && prepared.hasVideo;
+  const fitsViewport = Number.isFinite(capture.topInset) && (capture.regions || [capture]).every(({ top, height }) =>
+    top >= capture.scrollY + Math.max(0, capture.topInset) && top + height <= capture.scrollY + capture.viewportHeight);
+  const stitchReady = offscreenReady.then(() => offscreen("X_SHOT_BEGIN", { capture }));
+  const stitchFrame = (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame });
+  // One viewport can be captured while the offscreen page starts without
+  // queuing multiple viewport images before the stitcher is ready.
+  if (!forVideo && fitsViewport) {
+    await Promise.all([
+      stitchReady,
+      captureFrames(job, capture, (dataUrl, frame) => stitchReady.then(() => stitchFrame(dataUrl, frame)))
+    ]);
+  } else {
+    await stitchReady;
+    await captureFrames(job, capture, stitchFrame);
+  }
   const result = await offscreen("X_SHOT_FINISH", { forVideo });
   if (forVideo) {
     await notify(tabId, "progress", "正在准备 MP4 录制…");
