@@ -408,6 +408,39 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(card.evaluate("(card) => getComputedStyle(card).outlineWidth"), "2px")
         self.assertEqual(colors, [[83, 100, 113], [16, 24, 32]])
 
+    def test_multiselect_uses_one_pick_when_a_permalink_appears(self):
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          for (const card of document.querySelectorAll("main article")) {
+            card.setAttribute("data-testid", "tweet");
+            card.textContent = "Post with permalink still loading";
+          }
+          window.loadPermalink = card => card.insertAdjacentHTML(
+            "beforeend", '<a href="/fixture/status/7"><time>Today</time></a>');
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER'})")
+        self.page.keyboard.press("Shift")
+        reply_card = self.page.locator("#reply")
+        picks = self.page.locator(".x-shot-picked-box")
+
+        reply_card.click(position={"x": 20, "y": 35})
+        self.assertEqual(picks.count(), 1)
+        reply_card.evaluate("card => loadPermalink(card)")
+        reply_card.click(position={"x": 20, "y": 35})
+        self.assertEqual(picks.count(), 0)
+        self.page.keyboard.press("Enter")
+        self.assertTrue(self.page.evaluate("typeof selection === 'undefined'"))
+
+        reply_card.click(position={"x": 20, "y": 35})
+        other_copy = self.page.locator("#parent")
+        other_copy.click(position={"x": 20, "y": 35})
+        self.assertEqual(picks.count(), 2)
+        other_copy.evaluate("card => loadPermalink(card)")
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["7"])
+        self.page.evaluate("complete({ok:true})")
+
     def test_redesigned_capture_rejects_a_dom_node_reused_for_another_post(self):
         self.select_redesigned_layout("/home")
         self.page.locator("#modern-reply").click()
