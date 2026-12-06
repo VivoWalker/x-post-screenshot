@@ -809,3 +809,71 @@ test("chromeSelectionOptions returns outputAction, hideMetrics, cardPadding, and
     exportScale: "1"
   });
 });
+
+test("Firefox background PNG path completes snapshot, copies via browser.clipboard, and downloads", async () => {
+  const notices = [];
+  const pageMessages = [];
+  const clipboardWrites = [];
+  const ctx = vm.createContext({
+    browser: {
+      storage: { local: { get: async () => ({ hideMetrics: true, outputAction: "both" }) } },
+      clipboard: { async setImageData(buf, fmt) { clipboardWrites.push({ len: buf.byteLength, fmt }); } }
+    },
+    fetch, btoa, Blob,
+    completePostSnapshot: async (_job, _sel, snap) => snap,
+    xShotRenderPostSnapshot: async () => ({ ok: true, blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "image/png" }), width: 100, height: 100 }),
+    blobToDataUrl: async () => "data:image/png;base64,AQIDBA==",
+    buildPngFilename: () => "X-Post-Screenshot/x-ff-12.png",
+    notifyPngReady: (_id, _res, meta) => notices.push(meta),
+    installCaptureController: (run, _cleanup, optsFn) => { ctx.run = run; ctx.optsFn = optsFn; }
+  });
+  vm.runInContext(source("firefox-background.js"), ctx);
+  const opts = await ctx.optsFn();
+  assert.equal(opts.backgroundPng, true);
+  assert.equal(opts.recordMp4, false);
+  assert.equal(opts.hideMetrics, true);
+  assert.equal(opts.outputAction, "both");
+
+  await ctx.run({
+    id: "ff-1", tabId: 3, independent: true,
+    controller: new AbortController(),
+    step: (fn) => fn(),
+    page: async (type, fields) => { pageMessages.push({ type, ...fields }); return { ok: true }; }
+  }, { ids: ["12"], outputAction: "both" }, { posts: [{ id: "12", text: "hello" }] });
+
+  assert.deepEqual(clipboardWrites, [{ len: 4, fmt: "png" }]);
+  assert.deepEqual(pageMessages, [{ type: "X_SHOT_DOWNLOAD", dataUrl: "data:image/png;base64,AQIDBA==", filename: "X-Post-Screenshot/x-ff-12.png" }]);
+  assert.deepEqual(notices.map((m) => ({ ...m })), [{ wantsCopy: true, wantsDownload: true, filename: "X-Post-Screenshot/x-ff-12.png" }]);
+});
+
+test("Chrome optional permissions gate MP4 and native downloads.download cleanly", async () => {
+  const f = fixture({ mp4Enabled: true });
+  const granted = new Set();
+  f.chrome.runtime.getManifest = () => ({ permissions: ["storage"], optional_permissions: ["downloads", "tabCapture"] });
+  f.chrome.permissions = { contains: async ({ permissions }) => permissions.every((p) => granted.has(p)) };
+
+  assert.equal((await f.context.chromeSelectionOptions()).recordMp4, false);
+  granted.add("tabCapture");
+  assert.equal((await f.context.chromeSelectionOptions()).recordMp4, true);
+
+  // Without downloads permission, deliverPngOutput falls back to X_SHOT_DOWNLOAD
+  const dlCalls = [];
+  f.chrome.downloads = { download: async () => { dlCalls.push(1); return 1; } };
+  Object.assign(f.context, {
+    btoa,
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([5, 6])], { type: "image/png" }) })
+  });
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (m) => {
+    const res = await send(m);
+    if (m.type === "X_SHOT_RENDER_POSTS") return { ok: true, blobUrl: "blob://x", width: 10, height: 10 };
+    return res;
+  };
+  const dlRes = await f.send("X_SHOT_SELECTION", "opt-dl", {
+    selection: { ids: ["8"], outputAction: "download" },
+    snapshot: { posts: [{ id: "8", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/u/status/8" } });
+  assert.equal(dlRes.ok, true);
+  assert.equal(dlCalls.length, 0);
+  assert.ok(f.trace.some((m) => m.type === "X_SHOT_DOWNLOAD"));
+});

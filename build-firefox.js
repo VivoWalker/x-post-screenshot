@@ -10,6 +10,8 @@ if (destination.toLowerCase() === root.toLowerCase()) {
 const files = [
   "capture-controller.js",
   "png-stitch.js",
+  "post-render.js",
+  "post-snapshot.js",
   "firefox-background.js",
   "content.js",
   "content.css",
@@ -29,15 +31,14 @@ for (const file of files) {
   fs.copyFileSync(path.join(root, file), target);
 }
 const chromeManifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+const { optional_permissions: _optionalPermissions, ...baseChrome } = chromeManifest;
 const firefoxManifest = {
-  ...chromeManifest,
-  description: "用快捷键截取 X/Twitter 帖子，并将完整 PNG 复制到剪贴板。",
-  permissions: ["activeTab", "clipboardWrite", "scripting"],
-  host_permissions: chromeManifest.content_scripts.flatMap(({ matches }) => matches),
-  content_scripts: chromeManifest.content_scripts.map((script) => ({
-    ...script, js: script.js.filter((file) => file !== "post-snapshot.js")
-  })),
-  background: { scripts: ["capture-controller.js", "png-stitch.js", "firefox-background.js"] },
+  ...baseChrome,
+  description: "用快捷键截取 X/Twitter 帖子，支持后台生成 PNG 与原样截图，并复制或下载 PNG。",
+  permissions: ["activeTab", "clipboardWrite", "scripting", "storage"],
+  host_permissions: baseChrome.host_permissions,
+  content_scripts: baseChrome.content_scripts,
+  background: { scripts: ["capture-controller.js", "png-stitch.js", "post-render.js", "firefox-background.js"] },
   browser_specific_settings: {
     gecko: {
       id: "x-post-screenshot@vivowalker.github.io",

@@ -131,13 +131,16 @@ test("Firefox package is self-contained and both manifests reference shipped fil
     const firefox = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
     const { background, permissions, description, browser_specific_settings, host_permissions, content_scripts, ...common } = firefox;
     assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
-    assert.deepEqual(Object.keys(firefox).sort(), [...Object.keys(chrome), "browser_specific_settings"].sort());
-    assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "firefox-background.js"]);
-    assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting"]);
-    assert.deepEqual(host_permissions, ["https://x.com/*", "https://twitter.com/*"]);
-    assert.deepEqual(content_scripts, [{
-      matches: host_permissions, js: ["content.js"], css: ["content.css"], run_at: "document_idle"
-    }]);
+    assert.deepEqual(chrome.optional_permissions, ["downloads", "tabCapture"]);
+    assert.ok(!("optional_permissions" in firefox));
+    assert.deepEqual(
+      Object.keys(firefox).sort(),
+      [...Object.keys(chrome).filter((key) => key !== "optional_permissions"), "browser_specific_settings"].sort()
+    );
+    assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "post-render.js", "firefox-background.js"]);
+    assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting", "storage"]);
+    assert.deepEqual(host_permissions, ["https://x.com/*", "https://twitter.com/*", "https://*.twimg.com/*"]);
+    assert.deepEqual(content_scripts, chrome.content_scripts);
     assert.match(description, /PNG/);
     assert.equal(browser_specific_settings.gecko.id, "x-post-screenshot@vivowalker.github.io");
     assert.deepEqual(browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);
@@ -162,7 +165,7 @@ test("Firefox package is self-contained and both manifests reference shipped fil
       assert.equal(config.manifest_version, 3);
     }
     assert.deepEqual(fs.readdirSync(dir).sort(), ["capture-controller.js", "content.css", "content.js", "firefox-background.js",
-      "icons", "manifest.json", "options.css", "options.html", "options.js", "png-stitch.js"]);
+      "icons", "manifest.json", "options.css", "options.html", "options.js", "png-stitch.js", "post-render.js", "post-snapshot.js"]);
     assert.deepEqual(fs.readdirSync(path.join(dir, "icons")).sort(), ["icon-128.png", "icon-16.png", "icon-32.png", "icon-48.png"]);
     assert.ok(!/chrome\.(offscreen|tabCapture|downloads)/.test(source("firefox-background.js") + source("capture-controller.js")));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

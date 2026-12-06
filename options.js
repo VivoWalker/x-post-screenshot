@@ -34,7 +34,7 @@ openButton.addEventListener("click", async () => {
   }
 });
 
-async function setupSettingControl({ prefix, controlId, key, parse, readControl, writeControl, enabled }) {
+async function setupSettingControl({ prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave }) {
   if (!enabled) return;
   document.getElementById(`${prefix}-settings`).hidden = false;
   const control = document.getElementById(controlId);
@@ -59,6 +59,15 @@ async function setupSettingControl({ prefix, controlId, key, parse, readControl,
     status.textContent = "";
     const nextValue = readControl(control);
     try {
+      if (beforeSave) {
+        const check = await beforeSave(nextValue);
+        if (check?.cancel) {
+          writeControl(control, saved);
+          if (check.message) status.textContent = check.message;
+          return;
+        }
+        if (check?.message) status.textContent = check.message;
+      }
       await storage.set({ [key]: nextValue });
       saved = nextValue;
     } catch {
@@ -84,8 +93,15 @@ const selectSetting = (allowed, fallback) => ({
 
 const manifest = chrome.runtime.getManifest();
 const permissions = manifest.permissions || [];
+const optionalPermissions = manifest.optional_permissions || [];
 const hasStorage = permissions.includes("storage") && Boolean(chrome.storage?.local);
-const supportsMp4 = permissions.includes("tabCapture") && hasStorage;
+const supportsMp4 = (permissions.includes("tabCapture") || optionalPermissions.includes("tabCapture")) && hasStorage;
+
+async function ensureOptionalPermissions(needed) {
+  const missing = needed.filter((name) => !permissions.includes(name));
+  if (!missing.length || typeof chrome.permissions?.request !== "function") return true;
+  return Boolean(await chrome.permissions.request({ permissions: missing }));
+}
 
 window.addEventListener("focus", refreshShortcut);
 refreshShortcut();
@@ -94,7 +110,14 @@ setupSettingControl({
   controlId: "output-action",
   key: "outputAction",
   ...selectSetting(["copy", "both", "download"], "copy"),
-  enabled: hasStorage
+  enabled: hasStorage,
+  beforeSave: async (value) => {
+    if ((value === "download" || value === "both") && optionalPermissions.includes("downloads")) {
+      const granted = await ensureOptionalPermissions(["downloads"]);
+      if (!granted) return { cancel: false, message: "未授予扩展下载权限，将使用页面方式直接下载 PNG。" };
+    }
+    return null;
+  }
 });
 setupSettingControl({
   prefix: "background-png",
@@ -102,7 +125,7 @@ setupSettingControl({
   key: "backgroundPng",
   parse: (v) => v !== false,
   ...checkboxSetting,
-  enabled: supportsMp4
+  enabled: hasStorage
 });
 setupSettingControl({
   prefix: "hide-metrics",
@@ -125,7 +148,7 @@ setupSettingControl({
   controlId: "export-scale",
   key: "exportScale",
   ...selectSetting(["auto", "1", "2", "3"], "auto"),
-  enabled: supportsMp4
+  enabled: hasStorage
 });
 setupSettingControl({
   prefix: "mp4",
@@ -133,5 +156,12 @@ setupSettingControl({
   key: "mp4Enabled",
   parse: (v) => v === true,
   ...checkboxSetting,
-  enabled: supportsMp4
+  enabled: supportsMp4,
+  beforeSave: async (value) => {
+    if (value === true) {
+      const granted = await ensureOptionalPermissions(["tabCapture", "downloads"]);
+      if (!granted) return { cancel: true, message: "未授予录屏和下载权限，无法开启 MP4 录制。" };
+    }
+    return null;
+  }
 });

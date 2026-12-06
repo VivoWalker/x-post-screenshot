@@ -12,10 +12,12 @@
   "permissions": [
     "activeTab",
     "clipboardWrite",
-    "downloads",
     "offscreen",
     "scripting",
-    "storage",
+    "storage"
+  ],
+  "optional_permissions": [
+    "downloads",
     "tabCapture"
   ],
   "host_permissions": [
