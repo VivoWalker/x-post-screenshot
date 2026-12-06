@@ -977,7 +977,11 @@ test("background mergePostSnapshot and completePostSnapshot preserve render, quo
               ok: true,
               posts: [
                 { id: "9", text: "parent", needsLoad: false, render: { root: { t: "article", m: "parent-render" } } },
-                { id: "10", text: "work-focal", needsLoad: false, render: { root: { t: "article", m: "work-focal-render" } } }
+                {
+                  id: "10", text: "work-focal", needsLoad: false,
+                  render: { root: { t: "article", m: "work-focal-render" } },
+                  quote: { id: "50", text: "full quote", needsLoad: false }
+                }
               ]
             };
           }

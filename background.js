@@ -141,6 +141,13 @@ function mergePostSnapshot(original, loaded) {
   const keepOriginalRender = !original.needsLoad && Boolean(original.render);
   const extraTranslation = !keepOriginalRender && original.translation && !loaded.translation
     ? original.translation : original.extraTranslation;
+  let quote = loaded.quote || original.quote;
+  if (keepOriginalRender && original.quote) {
+    // The original render still contains its original quote. Keep its load state too.
+    quote = original.quote;
+  } else if (original.quote && loaded.quote && original.quote.id === loaded.quote.id) {
+    quote = mergePostSnapshot(original.quote, loaded.quote);
+  }
   return {
     ...original,
     ...loaded,
@@ -151,8 +158,7 @@ function mergePostSnapshot(original, loaded) {
     translation: original.translation || loaded.translation,
     ...(extraTranslation ? { extraTranslation } : {}),
     render: keepOriginalRender ? original.render : (loaded.render || original.render),
-    quote: original.quote && loaded.quote && original.quote.id === loaded.quote.id
-      ? mergePostSnapshot(original.quote, loaded.quote) : loaded.quote || original.quote
+    quote
   };
 }
 
