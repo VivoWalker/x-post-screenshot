@@ -645,3 +645,43 @@ test("offscreen document starts alongside X_SHOT_PREPARE and closes when prepare
   assert.equal(result.error, "prepare-failed");
   assert.equal(failed.chrome.offscreen.open, false);
 });
+
+test("mid-document subpixel overhang splits rather than stretching source rows", async () => {
+  const f = fixture();
+  const page = f.chrome.tabs.sendMessage;
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    const response = await page(id, message);
+    if (message.type === "X_SHOT_PREPARE") {
+      return {
+        ok: true,
+        capture: { top: 0, left: 0, width: 100, height: 100.25, topInset: 0, scrollY: 0,
+          viewportWidth: 200, viewportHeight: 100, documentHeight: 500 }
+      };
+    }
+    if (message.type === "X_SHOT_SCROLL") return { ...response, viewportWidth: 200, viewportHeight: 100 };
+    return response;
+  };
+  assert.equal((await f.start()).ok, true);
+  assert.deepEqual(
+    f.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => [m.frame.contentTop, m.frame.contentBottom]),
+    [[0, 100], [100, 100.25]]
+  );
+});
+
+test("xShotNormalizeMediaKey ignores query parameter order when removing name", () => {
+  const docEl = { classList: { add() {}, remove() {}, contains: () => false }, append() {} };
+  const ctx = vm.createContext({
+    URL,
+    document: { documentElement: docEl, addEventListener() {}, removeEventListener() {}, getElementById: () => null },
+    window: { addEventListener() {}, removeEventListener() {} },
+    chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: async () => ({ ok: true }) } },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    crypto: { randomUUID: () => "k" },
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
+  });
+  vm.runInContext(source("content.js"), ctx);
+  assert.equal(
+    ctx.xShotNormalizeMediaKey("https://pbs.twimg.com/media/abc.jpg?name=small&format=jpg"),
+    ctx.xShotNormalizeMediaKey("https://pbs.twimg.com/media/abc.jpg?format=jpg&name=large")
+  );
+});

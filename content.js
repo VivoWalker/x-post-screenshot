@@ -9,6 +9,20 @@ function xShotStatusId(href) {
   }
 }
 
+function xShotNormalizeMediaKey(src) {
+  if (!src) return "";
+  try {
+    const base = typeof location !== "undefined" && location.href ? location.href : "https://x.com";
+    const url = new URL(src, base);
+    if (url.protocol === "data:") return src;
+    url.searchParams.delete("name");
+    url.searchParams.sort();
+    return url.href;
+  } catch {
+    return src;
+  }
+}
+
 function xShotPostLink(article) {
   const parent = article.parentElement;
   if (!parent?.matches('[role="link"][data-href]:not([data-slot="embedded-tweet-frame"])')) return null;
@@ -158,7 +172,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   const NEW_POST_LABELS = [
     /有新(?:的)?帖(?:子|文)|(?:查看|显示|顯示|加载|載入)\s*(?:[\d,]+\s*[条條则則]?\s*)?新帖(?:子|文)/,
     /(?:show|see)\s+(?:[\d,]+\s+)?new (?:posts?|tweets?)|show\s+[\d,]+\s+posts?|new posts? (?:are )?available/i,
-    /新しい(?:ポスト|投稿)|nuevas publicaciones|nouveaux posts/i
+    /新しい(?:ポスト|投稿)|nuevas publicaciones|nouve(?:aux|lles)\s+(?:posts?|publications)|neue\s+(?:beiträge|posts)/i,
+    /새\s*(?:게시물|포스트)/
   ];
   const state = {
     selecting: false,
@@ -386,11 +401,24 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function refreshPicks() {
     let findPost;
-    for (const [key, pick] of state.picks) {
+    for (const [key, pick] of Array.from(state.picks.entries())) {
       if (!pick.article?.isConnected || !isSelectablePost(pick.article) ||
           (typeof key === "string" && getStatusId(pick.article) !== key)) {
         pick.article = typeof key === "string"
           ? (findPost ??= createPostFinder(selectablePosts(document)))(key) : null;
+      } else if (typeof key !== "string" && pick.article) {
+        const resolvedId = getStatusId(pick.article);
+        if (resolvedId) {
+          state.picks.delete(key);
+          const existing = state.picks.get(resolvedId);
+          if (existing) {
+            if (!existing.article?.isConnected) existing.article = pick.article;
+            pick.box.remove();
+            positionBox(existing.box, existing.article);
+            continue;
+          }
+          state.picks.set(resolvedId, pick);
+        }
       }
       positionBox(pick.box, pick.article);
     }
@@ -471,10 +499,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
     if (state.multiSelect) {
       const key = getStatusId(article) || article;
-      const pick = state.picks.get(key);
-      if (pick) {
+      let existingEntry = state.picks.has(key) ? [key, state.picks.get(key)] : null;
+      if (!existingEntry) {
+        existingEntry = Array.from(state.picks.entries()).find(([, entry]) => entry.article === article) || null;
+      }
+      if (existingEntry) {
+        const [existingKey, pick] = existingEntry;
         pick.box.remove();
-        state.picks.delete(key);
+        state.picks.delete(existingKey);
       } else {
         const box = makeSelectionBox("x-shot-picked-box");
         positionBox(box, article);
@@ -1248,7 +1280,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         const src = image.currentSrc || image.src;
         const photoLink = image.closest('a[href*="/photo/"]');
         if (!src || (!photoLink && !/pbs\.twimg\.com\/media\//i.test(src))) continue;
-        const key = src.replace(/[?&]name=[^&]+/i, "").replace(/[?&]$/, "");
+        const key = xShotNormalizeMediaKey(src);
         if (!collected.has(key)) {
           collected.set(key, {
             src,

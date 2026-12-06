@@ -212,3 +212,43 @@ test("PNG encoder failure frees the canvas even before the caller retries", () =
   assert.equal(ctx.canvas.width, 0);
   assert.equal(vm.runInContext("pngStitcher.job", ctx), null);
 });
+
+test("extreme narrow tall card composition stays within encoder height limits", () => {
+  const ctx = context();
+  const comp = vm.runInContext(`createVideoComposition(
+    { width: 400, height: 520000 },
+    { preservePostLayout: true, documentVideoRect: { left: 10, top: 1000, width: 380, height: 400 } },
+    { width: 1440, height: 2560 },
+    2
+  )`, ctx);
+  assert.equal(comp.width, 2);
+  assert.ok(comp.height <= 2560, `height ${comp.height} exceeded limit`);
+  assert.ok(comp.video.y + comp.video.height <= comp.height);
+});
+
+test("calibrateTabStream ignores stray same-color artwork in quadrant and locks corner marker", () => {
+  const ctx = context();
+  const width = 200;
+  const height = 200;
+  const data = new Uint8ClampedArray(width * height * 4);
+  const paint = (x0, y0, size, r, g, b) => {
+    for (let y = y0; y < y0 + size; y++) {
+      for (let x = x0; x < x0 + size; x++) {
+        const i = (y * width + x) * 4;
+        data[i] = r; data[i + 1] = g; data[i + 2] = b; data[i + 3] = 255;
+      }
+    }
+  };
+  paint(8, 8, 24, 255, 0, 255);
+  paint(40, 40, 24, 255, 0, 255);
+  paint(168, 168, 24, 0, 255, 255);
+  ctx.testImageData = { data, width, height };
+  const cal = vm.runInContext(
+    "calibrateTabStream(testImageData, { first: { x: 20, y: 20 }, second: { x: 180, y: 180 } })",
+    ctx
+  );
+  assert.equal(cal.scaleX, 1);
+  assert.equal(cal.scaleY, 1);
+  assert.equal(Math.round(cal.offsetX), 0);
+  assert.equal(Math.round(cal.offsetY), 0);
+});

@@ -176,15 +176,18 @@ async function captureFrames(job, capture, addFrame) {
   const step = Math.max(1, capture.viewportHeight - scrollInset);
 
   const regions = capture.regions || [capture];
+  const atDocBottom = (s) => s >= capture.documentHeight - capture.viewportHeight - 0.5;
   for (const [regionIndex, region] of regions.entries()) {
     const bottom = region.top + region.height;
+    const snapBottom = (s, vh) =>
+      bottom <= s + vh + 0.01 || (atDocBottom(s) && bottom <= s + vh + 0.5) ? bottom : s + vh;
     let next = region.top;
     while (next < bottom) {
       if (stitchError) throw stitchError;
-      const stayEnd = bottom <= scrollY + capture.viewportHeight + 0.5 ? bottom : scrollY + capture.viewportHeight;
+      const stayEnd = snapBottom(scrollY, capture.viewportHeight);
       const canStay = next >= scrollY + visibleInset && (stayEnd >= bottom || stayEnd > next + 1);
       const moveY = Math.max(0, Math.min(next - scrollInset, capture.documentHeight - capture.viewportHeight));
-      const moveEnd = bottom <= moveY + capture.viewportHeight + 0.5 ? bottom : moveY + capture.viewportHeight;
+      const moveEnd = snapBottom(moveY, capture.viewportHeight);
       const framesIfStay = 1 + Math.ceil(Math.max(0, bottom - stayEnd - 0.5) / step);
       const framesIfMove = 1 + Math.ceil(Math.max(0, bottom - moveEnd - 0.5) / step);
       const y = canStay && framesIfStay <= framesIfMove ? scrollY : moveY;
@@ -199,8 +202,7 @@ async function captureFrames(job, capture, addFrame) {
           ? { scrollY: capture.scrollY, viewportWidth: capture.viewportWidth, viewportHeight: capture.viewportHeight }
           : await job.page("X_SHOT_SCROLL", { y });
         scrollY = position.scrollY;
-        const viewportBottom = scrollY + position.viewportHeight;
-        const testEnd = bottom <= viewportBottom + 0.5 ? bottom : viewportBottom;
+        const testEnd = snapBottom(scrollY, position.viewportHeight);
         if (scrollY > next + 0.5 || testEnd <= next || position.viewportWidth !== capture.viewportWidth ||
             position.viewportHeight !== capture.viewportHeight) throw new Error("页面尺寸或滚动位置变化，请重试");
         url = await captureVisibleFrame(job);
@@ -208,8 +210,7 @@ async function captureFrames(job, capture, addFrame) {
         lastSnapshot = { position, url };
       }
 
-      const viewportBottom = position.scrollY + position.viewportHeight;
-      const end = bottom <= viewportBottom + 0.5 ? bottom : viewportBottom;
+      const end = snapBottom(position.scrollY, position.viewportHeight);
       if (end <= next) throw new Error("页面尺寸或滚动位置变化，请重试");
       enqueueFrame(url, {
         viewportWidth: position.viewportWidth,
