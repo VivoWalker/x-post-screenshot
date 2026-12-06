@@ -820,7 +820,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
     state.bounds = captureBounds();
     const topInset = measureTopInset(state.bounds);
-    const theme = typeof xShotReadPostTheme === "function" ? xShotReadPostTheme() : "light";
+    const theme = selection.cardPadding && typeof xShotReadPostTheme === "function" ? xShotReadPostTheme() : "light";
     return { ok: true, hasVideo: Boolean(state.recordingVideo), capture: {
       ...state.bounds, topInset, cardPadding: Boolean(selection.cardPadding), theme,
       scrollY: window.scrollY, viewportWidth: innerWidth,

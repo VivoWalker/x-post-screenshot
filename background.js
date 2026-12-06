@@ -26,12 +26,28 @@ installCaptureController(async (job, selection, snapshot) => {
   const settings = await job.step(() => chrome.storage.local.get("mp4Enabled"));
   const stillOnly = settings.mp4Enabled !== true;
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
-  await offscreenReady;
   const capture = prepared.capture;
-  await offscreen("X_SHOT_BEGIN", { capture });
-  await captureFrames(job, capture, (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame }));
+  let stitcherInitialized = false;
+  const stitcherReady = offscreenReady.then(() => offscreen("X_SHOT_BEGIN", { capture }));
+  stitcherReady.then(() => { stitcherInitialized = true; }, () => {});
+  await captureFrames(job, capture, async (dataUrl, frame) => {
+    if (!stitcherInitialized) await stitcherReady;
+    return offscreen("X_SHOT_FRAME", { dataUrl, frame });
+  });
+  await stitcherReady;
   const forVideo = !stillOnly && prepared.hasVideo;
-  const result = await offscreen("X_SHOT_FINISH", { forVideo, asBlob: !forVideo });
+  const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
+  const wantsCopy = action !== "download";
+  const wantsDownload = action === "download" || action === "both";
+  let asBlob = false;
+  if (!forVideo) {
+    if (wantsCopy) {
+      asBlob = canUseWorkerClipboard();
+    } else if (wantsDownload) {
+      asBlob = typeof chrome.downloads?.download === "function" && await hasOptionalPermission("downloads");
+    }
+  }
+  const result = await offscreen("X_SHOT_FINISH", { forVideo, asBlob });
   if (forVideo) {
     if (!(await hasOptionalPermission("tabCapture"))) {
       throw new Error("请在扩展选项中重新开启 MP4 录制以授予录屏权限");
@@ -160,9 +176,14 @@ async function deliverPngOutput(job, { blob, blobUrl, dataUrl, result, selection
   await notifyPngReady(job.tabId, result, { wantsCopy, wantsDownload, filename });
 }
 
+function canUseWorkerClipboard() {
+  return typeof globalThis.navigator?.clipboard?.write === "function" &&
+    typeof ClipboardItem === "function";
+}
+
 async function tryWorkerClipboard(job, blob) {
-  const clipboard = globalThis.navigator?.clipboard;
-  if (typeof clipboard?.write !== "function" || typeof ClipboardItem !== "function") return false;
+  if (!canUseWorkerClipboard()) return false;
+  const clipboard = globalThis.navigator.clipboard;
   return job.step(async () => {
     try {
       await clipboard.write([new ClipboardItem({ "image/png": blob })]);

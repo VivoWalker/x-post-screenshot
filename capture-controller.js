@@ -190,8 +190,9 @@ async function captureFrames(job, capture, addFrame) {
       const canStay = next >= scrollY + visibleInset && (stayEnd >= bottom || stayEnd > next + 1);
       const moveY = Math.max(0, Math.min(next - scrollInset, capture.documentHeight - capture.viewportHeight));
       const moveEnd = snapBottom(moveY, capture.viewportHeight);
-      const framesIfStay = 1 + Math.ceil(Math.max(0, bottom - stayEnd - 0.5) / step);
-      const framesIfMove = 1 + Math.ceil(Math.max(0, bottom - moveEnd - 0.5) / step);
+      const framesFrom = (end) => end >= bottom ? 1 : 1 + Math.max(1, Math.ceil((bottom - end - 0.01) / step));
+      const framesIfStay = framesFrom(stayEnd);
+      const framesIfMove = framesFrom(moveEnd);
       const y = canStay && framesIfStay <= framesIfMove ? scrollY : moveY;
       const unchangedViewport = Math.abs(y - scrollY) <= 0.5;
 
@@ -270,6 +271,15 @@ function readableError(error) {
   return error?.message || String(error || "未知错误");
 }
 
+function bytesToBase64(bytes) {
+  if (typeof bytes.toBase64 === "function") return bytes.toBase64();
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 8192) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+  }
+  return btoa(chunks.join(""));
+}
+
 async function blobToDataUrl(blob) {
   if (typeof FileReader === "function") {
     return new Promise((resolve, reject) => {
@@ -280,11 +290,7 @@ async function blobToDataUrl(blob) {
     });
   }
   const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
-  return `data:${blob.type || "image/png"};base64,${btoa(binary)}`;
+  return `data:${blob.type || "image/png"};base64,${bytesToBase64(bytes)}`;
 }
 
 async function copyPngThroughPage(job, blob) {
@@ -294,13 +300,8 @@ async function copyPngThroughPage(job, blob) {
   for (let start = 0; start < blob.size; start += partSize) {
     const end = Math.min(start + partSize, blob.size);
     const part = await job.step(() => blob.slice(start, end).arrayBuffer());
-    const bytes = new Uint8Array(part);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 8192) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-    }
     try {
-      await job.page("X_SHOT_BACKGROUND_PNG_PART", { data: btoa(binary), last: end === blob.size });
+      await job.page("X_SHOT_BACKGROUND_PNG_PART", { data: bytesToBase64(new Uint8Array(part)), last: end === blob.size });
     } catch (error) {
       if (/receiving end does not exist|message (?:port|channel) closed/i.test(error?.message)) {
         throw new Error("原标签页已关闭或刷新，请保持它打开后重新截图");
