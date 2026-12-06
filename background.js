@@ -23,8 +23,10 @@ installCaptureController(async (job, selection, snapshot) => {
   const offscreenReady = ensureOffscreenDocument(job);
   offscreenReady.catch(() => {});
   job.offscreenReady = offscreenReady;
-  const settings = await job.step(() => chrome.storage.local.get("mp4Enabled"));
-  const stillOnly = settings.mp4Enabled !== true;
+  const stillOnly = Boolean(selection.multi) || !(await job.step(async () => {
+    const { mp4Enabled } = await chrome.storage.local.get("mp4Enabled");
+    return canRecordMp4(mp4Enabled);
+  }));
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
   const capture = prepared.capture;
   let stitcherInitialized = false;
@@ -101,14 +103,18 @@ async function hasOptionalPermission(name) {
   return Boolean(await chrome.permissions.contains({ permissions: [name] }));
 }
 
+async function canRecordMp4(mp4Enabled) {
+  return mp4Enabled === true && await hasOptionalPermission("tabCapture") &&
+    await hasOptionalPermission("downloads");
+}
+
 async function chromeSelectionOptions() {
   const settings = await chrome.storage.local.get([
     "backgroundPng", "mp4Enabled", "outputAction", "hideMetrics", "cardPadding", "exportScale"
   ]);
-  const mp4Enabled = settings.mp4Enabled === true;
   return {
     backgroundPng: settings.backgroundPng !== false,
-    recordMp4: mp4Enabled && await hasOptionalPermission("tabCapture"),
+    recordMp4: await canRecordMp4(settings.mp4Enabled),
     outputAction: ["copy", "download", "both"].includes(settings.outputAction) ? settings.outputAction : "copy",
     hideMetrics: settings.hideMetrics === true,
     cardPadding: settings.cardPadding === true,

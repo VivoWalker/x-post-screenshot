@@ -830,7 +830,7 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
     theme: "dark",
     multi: true,
     background: "rgb(21, 32, 43)",
-    dpr: 2,
+    dpr: 1,
     posts: [
       {
         id: "1",
@@ -901,6 +901,7 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
 
   const result = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
   assert.equal(result.ok, true);
+  assert.deepEqual([result.width, result.height], [598, 320]);
   assert.ok(!requests.some((u) => u.includes("evil.test")));
   assert.ok(requests.includes("https://abs-0.twimg.com/fonts/chirp.woff2"));
   assert.ok(requests.includes("https://abs-0.twimg.com/emoji/v2/svg/1f44b.svg"));
@@ -934,8 +935,9 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
 
   // Second render reuses cached Chirp font without refetching
   const requestsBeforeSecond = requests.length;
-  const cachedResult = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+  const cachedResult = await ctx.xShotRenderPostSnapshot({ ...snapshot, dpr: 3 }, new AbortController().signal);
   assert.equal(cachedResult.ok, true);
+  assert.deepEqual([cachedResult.width, cachedResult.height], [1794, 960]);
   const secondRequests = requests.slice(requestsBeforeSecond);
   assert.ok(!secondRequests.includes("https://abs-0.twimg.com/fonts/chirp.woff2"));
   assert.ok(decodeURIComponent(lastSvgDataUrl).includes('@font-face{font-family:"TwitterChirp"'));
@@ -1166,6 +1168,7 @@ test("xShotLoadPost expands carousel into grid render without rAF and post-rende
     }]
   }, new AbortController().signal);
   assert.equal(paddedRes.ok, true);
+  assert.deepEqual([paddedRes.width, paddedRes.height], [1080, 480]);
   const paddedDecoded = decodeURIComponent(paddedSvg);
   assert.ok(paddedDecoded.includes("padding:20px"));
   assert.ok(paddedDecoded.includes("width:540px"));
@@ -1207,9 +1210,11 @@ test("xShotLoadPost expands carousel into grid render without rAF and post-rende
   const legacyResult = await rCtx.xShotRenderPostSnapshot({
     theme: "light",
     hideMetrics: true,
+    dpr: 1,
     posts: [{ id: "1", name: "User", handle: "@u", text: "Legacy card", metrics: [{ label: "like", value: "5" }], images: [] }]
   }, new AbortController().signal);
   assert.equal(legacyResult.ok, true);
+  assert.deepEqual([legacyResult.width, legacyResult.height], [640, 240]);
   const legacySvg = decodeURIComponent(svgOut);
   assert.ok(legacySvg.includes("x-shot-share-sheet"));
   assert.ok(!legacySvg.includes('<div class="x-shot-share-metrics"'));

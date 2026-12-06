@@ -771,14 +771,12 @@ globalThis.xShotRenderPostSnapshot = (() => {
       let sheet;
       let logical;
       let canvasBg = null;
-      let baseScale = OUTPUT_SCALE;
 
       if (useFaithful) {
         const rendered = await renderFaithfulPosts(snapshot, load, work.signal);
         sheet = rendered.sheet;
         logical = rendered.logical;
         canvasBg = rendered.background;
-        baseScale = Math.min(3, Math.max(OUTPUT_SCALE, Number(snapshot.dpr) || OUTPUT_SCALE));
       } else {
         const posts = await Promise.all(snapshot.posts.map((post) =>
           buildPost(post, load, work.signal, false, { hideMetrics: Boolean(snapshot.hideMetrics) })
@@ -790,6 +788,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         logical = measure(sheet);
       }
 
+      const baseScale = Math.min(3, Math.max(1, Number(snapshot.dpr) || OUTPUT_SCALE));
       const scale = Math.min(
         baseScale, MAX_SIDE / logical.width, MAX_SIDE / logical.height,
         Math.sqrt(MAX_PIXELS / (logical.width * logical.height))

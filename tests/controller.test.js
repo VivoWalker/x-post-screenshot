@@ -250,6 +250,34 @@ test("Chrome copies a video post as PNG by default and when MP4 is turned off", 
   }
 });
 
+for (const revokedPermission of ["tabCapture", "downloads"]) {
+  test(`Chrome copies a video post as PNG after ${revokedPermission} is revoked`, async () => {
+    const f = fixture({ backgroundPng: false, mp4Enabled: true });
+    const granted = new Set(["tabCapture", "downloads"]);
+    f.chrome.permissions = { contains: async ({ permissions }) => permissions.every((p) => granted.has(p)) };
+    const send = f.chrome.tabs.sendMessage;
+    f.chrome.tabs.sendMessage = async (id, message) => {
+      const result = await send(id, message);
+      if (message.type === "X_SHOT_PREPARE") {
+        result.hasVideo = true;
+        result.capture.height = 90;
+      }
+      return result;
+    };
+
+    assert.equal((await f.context.chromeSelectionOptions()).recordMp4, true);
+    granted.delete(revokedPermission);
+
+    const result = await f.start();
+    assert.equal(result.ok, true, result.error);
+    assert.equal(f.trace.find(({ type }) => type === "X_SHOT_PREPARE").stillOnly, true);
+    assert.equal(f.trace.find(({ type }) => type === "X_SHOT_FINISH").forVideo, false);
+    assert.equal(f.trace.find(({ type }) => type === "X_SHOT_COPY").dataUrl, "png");
+    assert.ok(!f.trace.some(({ type }) => type === "X_SHOT_RECORD_BEGIN"));
+    assert.equal((await f.context.chromeSelectionOptions()).recordMp4, false);
+  });
+}
+
 test("Chrome still selects background PNG when its worker has no clipboard", async () => {
   for (const settings of [{}, { backgroundPng: false, mp4Enabled: true }]) {
     const f = fixture(settings);
@@ -854,7 +882,10 @@ test("Chrome optional permissions gate MP4 and native downloads.download cleanly
 
   assert.equal((await f.context.chromeSelectionOptions()).recordMp4, false);
   granted.add("tabCapture");
+  assert.equal((await f.context.chromeSelectionOptions()).recordMp4, false);
+  granted.add("downloads");
   assert.equal((await f.context.chromeSelectionOptions()).recordMp4, true);
+  granted.delete("downloads");
 
   // Without downloads permission, deliverPngOutput falls back to X_SHOT_DOWNLOAD
   const dlCalls = [];
