@@ -742,18 +742,17 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const previousScrollY = window.scrollY;
     window.scrollTo({ top: y, behavior: "instant" });
     const scrolled = Math.abs(window.scrollY - previousScrollY) > 0.5;
-    if (!scrolled) {
-      const hid = hideTransientUi();
-      const waited = await waitForImages(true, signal);
-      if (hid || waited) await animationFrames(2, signal);
-    } else {
+    if (scrolled) {
       await animationFrames(1, signal);
+      // A scroll can mount photo elements after the first paint. Discover
+      // the visible images after that update so their loads are also awaited.
+      await new Promise((resolve) => setTimeout(resolve, 120));
       signal.throwIfAborted();
-      // Image loading and X's sticky/new-posts chrome settle alongside scroll paint.
-      const hid = hideTransientUi();
-      const waited = await waitForImages(true, signal);
-      await animationFrames(hid || waited ? 2 : 1, signal);
     }
+    const hid = hideTransientUi();
+    const waited = await waitForImages(true, signal);
+    if (hid || waited) await animationFrames(2, signal);
+    else if (scrolled) await animationFrames(1, signal);
     signal.throwIfAborted();
     return {
       ok: true,

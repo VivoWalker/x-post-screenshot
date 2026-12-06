@@ -602,6 +602,36 @@ class BrowserSmoke(unittest.TestCase):
         self.page.wait_for_function("!document.documentElement.classList.contains('x-shot-capturing')")
         self.assertEqual(self.page.evaluate("scrollY"), 0)
 
+    def test_scroll_waits_for_a_photo_mounted_after_the_viewport_moves(self):
+        self.page.set_viewport_size({"width": 800, "height": 420})
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.select()
+        self.page.evaluate("""() => {
+          reply.style.cssText = "position:relative;height:880px";
+          reply.insertAdjacentHTML("beforeend",
+            '<div id="late-photo-slot" style="position:absolute;top:400px;width:100px;height:100px"></div>');
+        }""")
+        prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(prepared["ok"], prepared)
+        result = self.page.evaluate("""async () => {
+          window.addEventListener("scroll", () => {
+            setTimeout(() => {
+              const image = document.createElement("img");
+              image.src = "data:image/svg+xml," + encodeURIComponent(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="green"/></svg>');
+              document.getElementById("late-photo-slot").append(image);
+            }, 105);
+          }, {once:true});
+          const position = await request("X_SHOT_SCROLL", {y:350});
+          return {
+            ok: position.ok, scrollY: position.scrollY,
+            imageWidth: document.querySelector("#late-photo-slot img")?.naturalWidth || 0
+          };
+        }""")
+        self.assertEqual(result, {"ok": True, "scrollY": 350, "imageWidth": 100})
+        self.assertTrue(self.page.evaluate("request('X_SHOT_RESTORE')")["ok"])
+        self.page.evaluate("complete({ok:true})")
+
     def test_generated_transient_overlays_are_hidden_and_restored(self):
         self.page.add_style_tag(path=str(ROOT / "content.css"))
         self.script("content.js")
