@@ -35,7 +35,7 @@ installCaptureController(async (job, selection, snapshot) => {
   await offscreen("X_SHOT_BEGIN", { capture });
   await captureFrames(job, capture, (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame }));
   const forVideo = !stillOnly && prepared.hasVideo;
-  const result = await offscreen("X_SHOT_FINISH", { forVideo });
+  const result = await offscreen("X_SHOT_FINISH", { forVideo, asBlob: !forVideo });
   if (forVideo) {
     await notify(tabId, "progress", "正在准备 MP4 录制…");
     const layout = await job.page("X_SHOT_VIDEO_POSITION", { capture });
@@ -68,10 +68,23 @@ installCaptureController(async (job, selection, snapshot) => {
     return;
   }
 
-  // Offscreen documents cannot receive focus, so Chrome rejects their
-  // Clipboard API calls. Return the PNG to the focused X tab for copying.
-  await ensureSelectedTab(job);
-  await job.page("X_SHOT_COPY", { dataUrl: result.dataUrl });
+  if (result.blobUrl) {
+    const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
+    if (!blob.size) throw new Error("原样截图未生成有效的 PNG");
+    if (!(await tryWorkerClipboard(job, blob))) {
+      await ensureSelectedTab(job);
+      if (job.copyInPage) {
+        await copyPngThroughPage(job, blob);
+      } else {
+        const dataUrl = await job.step(() => blobToDataUrl(blob));
+        await job.page("X_SHOT_COPY", { dataUrl });
+      }
+    }
+  } else {
+    // Fallback when caller/mock supplies inline dataUrl directly.
+    await ensureSelectedTab(job);
+    await job.page("X_SHOT_COPY", { dataUrl: result.dataUrl });
+  }
 
   await notifyPngReady(tabId, result);
 }, async (job) => {
@@ -101,6 +114,23 @@ async function tryWorkerClipboard(job, blob) {
       return false;
     }
   });
+}
+
+async function blobToDataUrl(blob) {
+  if (typeof FileReader === "function") {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("无法读取 PNG 数据"));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return `data:${blob.type || "image/png"};base64,${btoa(binary)}`;
 }
 
 async function copyPngThroughPage(job, blob) {
@@ -180,8 +210,15 @@ async function completePostSnapshot(job, selection, snapshot) {
     return post;
   }
 
-  const completed = [];
-  for (const post of posts) completed.push(await complete(post));
+  const completed = new Array(posts.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(2, posts.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < posts.length) {
+      const idx = nextIndex++;
+      completed[idx] = await complete(posts[idx]);
+    }
+  }));
   return { ...snapshot, posts: completed };
 }
 

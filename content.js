@@ -555,8 +555,19 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       showToast("已有后台截图正在生成", "progress");
       return;
     }
-    const job = { id: crypto.randomUUID(), clipboard: null };
+    const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false };
     state.backgroundJob = job;
+    const onBgKeyDown = (event) => {
+      if (event.key !== "Escape" || state.selecting || state.job || job.cancelled) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      job.cancelled = true;
+      runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: job.id }).catch(() => {});
+      job.clipboard?.reject(new Error("已取消"));
+      hideToast(document.getElementById("x-shot-toast"));
+      showToast("已取消", "info");
+    };
+    document.addEventListener("keydown", onBgKeyDown, true);
     try {
       if (typeof xShotReadPost !== "function") throw new Error("后台截图组件未加载，请刷新 X 页面后重试");
       const snapshot = {
@@ -571,10 +582,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       const result = await runtime.sendMessage({
         type: "X_SHOT_SELECTION", jobId: job.id, selection, snapshot, copyInPage: Boolean(job.clipboard)
       });
-      if (!result?.ok) throw new Error(result?.error || "后台没有返回结果");
+      if (!result?.ok && !job.cancelled) throw new Error(result?.error || "后台没有返回结果");
     } catch (error) {
-      showToast(`截图失败：${error?.message || String(error)}`, "error");
+      if (!job.cancelled) showToast(`截图失败：${error?.message || String(error)}`, "error");
     } finally {
+      document.removeEventListener("keydown", onBgKeyDown, true);
       job.clipboard?.reject(new Error("后台截图已结束"));
       state.backgroundJob = null;
     }

@@ -685,3 +685,45 @@ test("xShotNormalizeMediaKey ignores query parameter order when removing name", 
     ctx.xShotNormalizeMediaKey("https://pbs.twimg.com/media/abc.jpg?format=jpg&name=large")
   );
 });
+
+test("non-background capture streams finish blobUrl through worker clipboard when supported", async () => {
+  const f = fixture();
+  const copied = [];
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  Object.assign(f.context, {
+    fetch: async (url) => ({ blob: async () => new Blob([url === "blob://stitched" ? bytes : []], { type: "image/png" }) }),
+    ClipboardItem: class { constructor(data) { this.data = data; } },
+    navigator: { clipboard: { write: async (items) => { copied.push(...items); } } }
+  });
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (message) => {
+    const res = await send(message);
+    if (message.type === "X_SHOT_FINISH") return { ok: true, blobUrl: "blob://stitched", width: 100, height: 240 };
+    return res;
+  };
+  assert.equal((await f.start()).ok, true);
+  assert.equal(f.trace.find((m) => m.type === "X_SHOT_FINISH").asBlob, true);
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0].data["image/png"].size, 4);
+  assert.ok(!f.trace.some((m) => m.type === "X_SHOT_COPY"));
+});
+
+test("background PNG Esc cancel aborts render and closes offscreen", async () => {
+  const f = fixture();
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = (message) => {
+    f.trace.push(message);
+    if (message.type === "X_SHOT_RENDER_POSTS") return new Promise(() => {});
+    return send(message);
+  };
+  const pending = f.send("X_SHOT_SELECTION", "bg-cancel", {
+    selection: { ids: ["1"] },
+    snapshot: { posts: [{ id: "1", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const cancelRes = await f.send("X_SHOT_CANCEL", "bg-cancel");
+  assert.equal(cancelRes.ok, true);
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(f.chrome.offscreen.open, false);
+});

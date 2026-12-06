@@ -4,6 +4,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const OUTPUT_SCALE = 2;
   const IMAGE_TIMEOUT = 12_000;
   const FONT_TIMEOUT = 5_000;
+  const FONT_CACHE_NAME = "x-shot-fonts-v1";
+  const MAX_FONT_CACHE_ENTRIES = 24;
+  const fontRuleCache = new Map();
   const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const METRIC_LABELS = new Map([
     ["reply", "回复"], ["repost", "转发"], ["like", "喜欢"], ["view", "浏览"], ["bookmark", "书签"]
@@ -269,6 +272,15 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return String(value || "").replace(/[;{}<>\r\n]/g, "").trim();
   }
 
+  function rememberFontRule(key, ruleText) {
+    if (!ruleText) return;
+    if (fontRuleCache.has(key)) fontRuleCache.delete(key);
+    fontRuleCache.set(key, ruleText);
+    if (fontRuleCache.size > MAX_FONT_CACHE_ENTRIES) {
+      fontRuleCache.delete(fontRuleCache.keys().next().value);
+    }
+  }
+
   async function loadFontRule(font, signal) {
     signal.throwIfAborted();
     let parsed;
@@ -280,30 +292,52 @@ globalThis.xShotRenderPostSnapshot = (() => {
     if (parsed.protocol !== "https:" || !isAllowedHost(parsed.hostname) || parsed.port || parsed.username || parsed.password) {
       return "";
     }
+    const family = sanitizeCssToken(font.family).replace(/["']/g, "");
+    if (!family) return "";
+    const weight = sanitizeCssToken(font.weight) || "normal";
+    const style = sanitizeCssToken(font.style) || "normal";
+    const unicodeRange = sanitizeCssToken(font.unicodeRange);
+    const cacheKey = `${parsed.href}|${family}|${weight}|${style}|${unicodeRange}`;
+    const memoryHit = fontRuleCache.get(cacheKey);
+    if (memoryHit) return memoryHit;
+
     const request = new AbortController();
     const abort = () => request.abort(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
     const timer = setTimeout(() => request.abort(new DOMException("字体加载超时", "TimeoutError")), FONT_TIMEOUT);
     try {
-      const response = await fetch(parsed.href, {
-        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
-      });
-      if (!response.ok) return "";
-      const blob = await response.blob();
+      let blob = null;
+      let cache = null;
+      if (typeof globalThis.caches?.open === "function") {
+        try {
+          cache = await globalThis.caches.open(FONT_CACHE_NAME);
+          const cached = await cache?.match?.(parsed.href);
+          if (cached) blob = await cached.blob();
+        } catch {
+          cache = null;
+        }
+      }
+      if (!blob) {
+        const response = await fetch(parsed.href, {
+          credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
+        });
+        if (!response.ok) return "";
+        if (cache && typeof response.clone === "function") {
+          try { await cache.put(parsed.href, response.clone()); } catch { /* ignore cache storage limits */ }
+        }
+        blob = await response.blob();
+      }
       const header = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
       const mime = fontMime(header);
       if (!mime) return "";
       const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
-      const family = sanitizeCssToken(font.family).replace(/["']/g, "");
-      if (!family) return "";
-      const weight = sanitizeCssToken(font.weight) || "normal";
-      const style = sanitizeCssToken(font.style) || "normal";
-      const unicodeRange = sanitizeCssToken(font.unicodeRange);
       const formatHint = mime === "font/woff2" ? ' format("woff2")'
         : mime === "font/woff" ? ' format("woff")'
         : mime === "font/ttf" ? ' format("truetype")'
         : mime === "font/otf" ? ' format("opentype")' : "";
-      return `@font-face{font-family:"${family}";src:url("${dataUrl}")${formatHint};font-weight:${weight};font-style:${style};${unicodeRange ? `unicode-range:${unicodeRange};` : ""}}`;
+      const rule = `@font-face{font-family:"${family}";src:url("${dataUrl}")${formatHint};font-weight:${weight};font-style:${style};${unicodeRange ? `unicode-range:${unicodeRange};` : ""}}`;
+      rememberFontRule(cacheKey, rule);
+      return rule;
     } catch {
       signal.throwIfAborted();
       return "";

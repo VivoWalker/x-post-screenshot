@@ -932,6 +932,14 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
   assert.ok(fillOp);
   assert.equal(fillOp.fillStyle, "rgb(21, 32, 43)");
 
+  // Second render reuses cached Chirp font without refetching
+  const requestsBeforeSecond = requests.length;
+  const cachedResult = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+  assert.equal(cachedResult.ok, true);
+  const secondRequests = requests.slice(requestsBeforeSecond);
+  assert.ok(!secondRequests.includes("https://abs-0.twimg.com/fonts/chirp.woff2"));
+  assert.ok(decodeURIComponent(lastSvgDataUrl).includes('@font-face{font-family:"TwitterChirp"'));
+
   // Required photo (m: 1) failure throws; untrusted host never fetched
   await assert.rejects(
     () => ctx.xShotRenderPostSnapshot({

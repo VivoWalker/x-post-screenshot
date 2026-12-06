@@ -95,17 +95,34 @@ class XShotPngStitcher {
     job.context.imageSmoothingQuality = "high";
   }
 
-  finish() {
+  finalizeCanvas() {
     const job = this.job;
+    if (!job?.canvas) throw new Error("没有可复制的截图内容");
+    return {
+      canvas: job.canvas,
+      width: job.canvas.width,
+      height: job.canvas.height,
+      scaled: job.outputScale < job.sourceScale - 0.001
+    };
+  }
+
+  finish() {
     try {
-      if (!job?.canvas) throw new Error("没有可复制的截图内容");
-      const dataUrl = job.canvas.toDataURL("image/png");
+      const { canvas, width, height, scaled } = this.finalizeCanvas();
+      const dataUrl = canvas.toDataURL("image/png");
       if (!dataUrl || dataUrl === "data:,") throw new Error("PNG 编码失败");
-      return {
-        ok: true, dataUrl,
-        width: job.canvas.width, height: job.canvas.height,
-        scaled: job.outputScale < job.sourceScale - 0.001
-      };
+      return { ok: true, dataUrl, width, height, scaled };
+    } finally {
+      this.abort();
+    }
+  }
+
+  async finishBlob() {
+    try {
+      const { canvas, width, height, scaled } = this.finalizeCanvas();
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!blob?.size) throw new Error("PNG 编码失败");
+      return { ok: true, blob, width, height, scaled };
     } finally {
       this.abort();
     }

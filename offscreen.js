@@ -37,7 +37,7 @@ async function handleMessage(message) {
   }
   if (!jobId || jobId !== message.jobId) throw new Error("截图任务已结束");
   if (message.type === "X_SHOT_FRAME") return pngStitcher.addFrame(message.dataUrl, message.frame);
-  if (message.type === "X_SHOT_FINISH") return finish(Boolean(message.forVideo));
+  if (message.type === "X_SHOT_FINISH") return finish(Boolean(message.forVideo), Boolean(message.asBlob));
   if (message.type === "X_SHOT_RECORD_BEGIN") return beginRecording(message);
   if (message.type === "X_SHOT_RECORD_CALIBRATE") return calibrateRecording(message.markers);
   if (message.type === "X_SHOT_RECORD_START") return startRecording(message.videoRect);
@@ -59,9 +59,17 @@ function dispose() {
 }
 window.addEventListener("pagehide", dispose);
 
-function finish(forVideo) {
+async function finish(forVideo, asBlob = false) {
   try {
-    if (!forVideo) return pngStitcher.finish();
+    if (!forVideo) {
+      if (asBlob && typeof pngStitcher.finishBlob === "function" && typeof URL?.createObjectURL === "function") {
+        const { blob, ...result } = await pngStitcher.finishBlob();
+        if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
+        renderedPostUrl = URL.createObjectURL(blob);
+        return { ...result, blobUrl: renderedPostUrl };
+      }
+      return pngStitcher.finish();
+    }
     const source = pngStitcher.job?.canvas;
     if (!source) throw new Error("没有可录制的截图内容");
     const ratio = Math.min(0.5, VIDEO_LIMITS.width / source.width, VIDEO_LIMITS.height / source.height);

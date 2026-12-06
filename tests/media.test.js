@@ -252,3 +252,23 @@ test("calibrateTabStream ignores stray same-color artwork in quadrant and locks 
   assert.equal(Math.round(cal.offsetX), 0);
   assert.equal(Math.round(cal.offsetY), 0);
 });
+
+test("XShotPngStitcher.finishBlob returns PNG blob and frees canvas on success and error", async () => {
+  const ctx = context({ Blob });
+  vm.runInContext(`pngStitcher.begin({ width: 100, height: 80 });
+    globalThis.canvas = { width: 100, height: 80, toBlob: (cb) => cb(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" })) };
+    pngStitcher.job.sourceScale = 1;
+    pngStitcher.job.outputScale = 1;
+    pngStitcher.job.canvas = canvas;`, ctx);
+  const res = await vm.runInContext("pngStitcher.finishBlob()", ctx);
+  assert.equal(res.ok, true);
+  assert.equal(res.blob.size, 3);
+  assert.equal(ctx.canvas.width, 0);
+  assert.equal(vm.runInContext("pngStitcher.job", ctx), null);
+
+  vm.runInContext(`pngStitcher.begin({ width: 100, height: 80 });
+    globalThis.badCanvas = { width: 100, height: 80, toBlob: (cb) => cb(null) };
+    pngStitcher.job.canvas = badCanvas;`, ctx);
+  await assert.rejects(() => vm.runInContext("pngStitcher.finishBlob()", ctx), /PNG/);
+  assert.equal(ctx.badCanvas.width, 0);
+});
