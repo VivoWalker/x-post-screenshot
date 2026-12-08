@@ -1331,8 +1331,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         if (items.length < 2 && !scroller.querySelector("video")) continue;
         if (!items.length) continue;
 
-        const mediaBlock = findMediaBlock(scroller, article);
-        if (processedBlocks.has(mediaBlock)) continue;
+        const mediaBlock = xShotCarouselMediaBlock(scroller, article);
+        if (!mediaBlock || processedBlocks.has(mediaBlock)) continue;
         processedBlocks.add(mediaBlock);
         const gallery = buildMediaGallery(items);
         // Mixed carousels must keep the playable video visible in the post.
@@ -1343,27 +1343,6 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         signal.throwIfAborted();
       }
     }
-  }
-
-  function findMediaBlock(scroller, article) {
-    let block = scroller;
-    while (block.parentElement && block.parentElement !== article) {
-      const parent = block.parentElement;
-      const containsTweetText = Boolean(parent.querySelector('[data-testid="tweetText"]'));
-      const containsActions = Boolean(parent.querySelector('[role="group"]'));
-      if (containsTweetText || containsActions) break;
-      block = parent;
-    }
-
-    // Never replace a wrapper that also owns the tweet's text or controls.
-    if (
-      block === article ||
-      block.matches('[data-testid="tweetText"]') ||
-      block.querySelector('[data-testid="tweetText"], [role="group"]')
-    ) {
-      return scroller;
-    }
-    return block;
   }
 
   function findHorizontalScroller(mediaElement, article) {

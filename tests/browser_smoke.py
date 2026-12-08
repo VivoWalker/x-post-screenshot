@@ -583,6 +583,7 @@ class BrowserSmoke(unittest.TestCase):
         self.page.evaluate("""() => {
           let scroller = document.createElement('div');
           scroller.id = 'carousel';
+          scroller.setAttribute('role', 'group');
           scroller.style = 'width:100px;display:flex;overflow-x:auto';
           for(let i=0;i<3;i++){
             const a = document.createElement('a');
@@ -591,13 +592,20 @@ class BrowserSmoke(unittest.TestCase):
             img.src='data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="'+(30+i)+'" height="20"/>');
             a.append(img); scroller.append(a);
           }
-          reply.append(scroller);
+          const group = document.createElement('div');
+          group.innerHTML = '<div id="gallery-author" data-slot="post-author"><a href="/b">Detail author</a></div>';
+          group.append(scroller);
+          reply.append(group);
           scroller.scrollLeft=50;
         }""")
+        self.script("post-snapshot.js")
         self.select()
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.page.locator(".x-shot-media-gallery img").count(), 3)
+        author = self.page.locator("#gallery-author")
+        self.assertTrue(author.is_visible())
+        self.assertLess(author.bounding_box()["y"], self.page.locator(".x-shot-media-gallery").bounding_box()["y"])
         self.page.evaluate("request('X_SHOT_SCROLL',{y:150})")
         self.page.keyboard.press("Escape")
         self.assertEqual(self.page.locator(".x-shot-media-gallery, .x-shot-capturing, .x-shot-target, .x-shot-original-media-hidden").count(), 0)
