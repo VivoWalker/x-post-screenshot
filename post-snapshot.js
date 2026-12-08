@@ -2,8 +2,12 @@
   const QUOTE_FRAME = '[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]';
   const AUTHOR = '[data-testid="User-Name"], [data-slot="post-author"], [data-slot="user-name"]';
   const AVATAR = '[data-post-avatar], [data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-slot="post-avatar"]';
+  const PROFILE_IMAGE = 'img[src*="pbs.twimg.com/profile_images/"], img[src*="pbs.twimg.com/default_profile_images/"]';
+  const DISPLAY_NAME = '[data-testid="UserDisplayName"], [data-slot="display-name"], [data-slot="post-display-name"]';
   const BODY = '[data-testid="tweetText"], [data-slot="post-text"], [dir="auto"].whitespace-pre-wrap';
   const TRANSLATION = '[data-testid="tweetTranslation"], [data-testid="translatedTweetText"], [data-testid="tweetTextTranslation"], [data-slot="translated-post-text"], [data-slot="post-translation"]';
+  const POST_CONTENT = `${AUTHOR}, ${AVATAR}, ${PROFILE_IMAGE}, ${DISPLAY_NAME}, ${BODY}, ${TRANSLATION}, ${QUOTE_FRAME}`;
+  const GALLERY_BOUNDARY = `header, ${POST_CONTENT}, time, [role="group"]`;
   const MORE = '[data-testid="tweet-text-show-more-link"], [data-testid="tweetTextShowMore"], [data-slot="post-text-show-more"]';
   const MORE_LABEL = /^(?:show more|read more|显示更多|顯示更多|展开全文|展開全文|查看更多|もっと見る|続きを読む|더 보기|ver más|voir plus|mehr anzeigen)$/i;
   const PHOTO = '[data-testid="tweetPhoto"], [data-slot="post-media-item"]';
@@ -252,7 +256,7 @@
 
   function readAuthor(own, body, permalink) {
     const author = own(AUTHOR)[0];
-    const avatar = own(`${AVATAR}, img[src*="pbs.twimg.com/profile_images/"], img[src*="pbs.twimg.com/default_profile_images/"]`)[0];
+    const avatar = own(`${AVATAR}, ${PROFILE_IMAGE}`)[0];
     const avatarImage = avatar?.matches("img") ? avatar : avatar?.querySelector("img");
     const statusHandle = profileHandle(permalink, true);
     const profileLinks = own("a[href]").filter((link) => {
@@ -265,7 +269,7 @@
     const authorParts = Array.from(author?.querySelectorAll("span") || []).map(compactText);
     const handle = [...profileLinks.map(compactText), ...authorParts].find((text) => /^@\w{1,15}$/.test(text)) ||
       statusHandle || profileHandle(profileLinks[0]?.getAttribute("href"));
-    const displayName = own('[data-testid="UserDisplayName"], [data-slot="display-name"], [data-slot="post-display-name"]')[0];
+    const displayName = own(DISPLAY_NAME)[0];
     const linkedName = profileLinks.map(compactText).find((text) => text && !/^@\w{1,15}$/.test(text));
     const authorName = handle && compactText(author).split(handle)[0].trim();
     const name = compactText(displayName) || linkedName || authorName || "";
@@ -1335,15 +1339,15 @@
     return { entries, incomplete: !reachedEnd || entries.some((entry) => !entry.src) };
   }
 
-  function findCarouselMediaBlock(scroller, article) {
+  function xShotCarouselMediaBlock(scroller, article) {
+    const matchesOrContains = (element, selector) =>
+      element.matches(selector) || Boolean(element.querySelector(selector));
+    if (scroller === article || !article.contains(scroller) || matchesOrContains(scroller, POST_CONTENT)) return null;
+
     let block = scroller;
-    while (block.parentElement && block.parentElement !== article) {
-      const parent = block.parentElement;
-      if (parent.querySelector(`${BODY}, [role="group"]`)) break;
-      block = parent;
-    }
-    if (block === article || block.matches(BODY) || block.querySelector(`${BODY}, [role="group"]`)) {
-      return scroller;
+    // A photo-only detail post can put its author and carousel in the same wrapper.
+    while (block.parentElement !== article && !matchesOrContains(block.parentElement, GALLERY_BOUNDARY)) {
+      block = block.parentElement;
     }
     return block;
   }
@@ -1445,8 +1449,9 @@
       const expansions = [];
       const post = await completeMedia(card, initial, deadline, signal, expansions);
       for (const { root, scroller, items } of expansions) {
-        if (!scroller.isConnected || !root.contains(scroller) || !card.root.contains(root)) continue;
-        const mediaBlock = findCarouselMediaBlock(scroller, root);
+        if (!scroller.isConnected || !card.root.contains(root)) continue;
+        const mediaBlock = xShotCarouselMediaBlock(scroller, root);
+        if (!mediaBlock) continue;
         const gallery = buildTemporaryGallery(items);
         const hadVideo = Boolean(mediaBlock.querySelector("video"));
         const prevDisplay = mediaBlock.style.display;
@@ -1470,5 +1475,8 @@
     }
   }
 
-  Object.assign(globalThis, { xShotReadPost, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost, xShotWaitForCardImages });
+  Object.assign(globalThis, {
+    xShotReadPost, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotWaitForCardImages, xShotCarouselMediaBlock
+  });
 })();

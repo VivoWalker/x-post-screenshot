@@ -285,6 +285,48 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreater(result["spans"][1]["size"], 50)
         self.assertEqual(self.requests, [PHOTO])
 
+    def test_detail_carousel_png_keeps_author_above_photos(self):
+        author = (205, 55, 95)
+        photos = [(17, 211, 52), (24, 79, 236)]
+        slides = "".join(
+            f'<a href="https://x.com/example/status/42/photo/{index}">'
+            f'<img src="{image_data(160, [(64, color)])}"></a>'
+            for index, color in enumerate(photos, 1)
+        )
+        self.page.set_content(f"""<style>
+          body {{ margin: 0; background: #000; color: white }}
+          article {{ width: 160px }}
+          #gallery-author {{ height: 40px; background: rgb{author}; color: white }}
+          .slides {{ display: flex; width: 160px; overflow-x: auto }}
+          .slides a {{ flex: none; display: block; width: 160px }}
+          .slides img {{ display: block; width: 160px; height: 64px }}
+        </style><article>
+          <div>
+            <div id="gallery-author" data-slot="post-author">
+              <a data-post-avatar href="https://x.com/example">Detail author</a>
+              <a href="https://x.com/example">@example</a>
+            </div>
+            <div class="slides" role="group">{slides}</div>
+          </div>
+          <a href="https://x.com/example/status/42"><time>Today</time></a>
+          <div role="group"><button data-testid="like">5</button></div>
+        </article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        card = self.page.locator("article")
+        self.assertTrue(card.evaluate("post => xShotReadPost(post).needsLoad"))
+        post = card.evaluate("post => xShotLoadPost(post, new AbortController().signal)")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual(len(post["images"]), len(photos))
+
+        for sample, photo in zip((0.25, 0.75), photos):
+            with self.subTest(photo=photo):
+                result = self.render([post], theme="dark", scan_colors=[author, photo], scan_x=sample)
+                author_span, photo_span = result["spans"]
+                self.assertGreater(author_span["size"], 20)
+                self.assertGreater(photo_span["size"], 25)
+                self.assertLess(author_span["last"], photo_span["first"])
+        self.assertTrue(self.page.locator("#gallery-author").is_visible())
+
     def test_main_post_reload_places_all_quoted_carousel_photos_in_png(self):
         red, cyan = (220, 32, 60), (17, 170, 232)
         first = image_data(120, [(60, red)])
