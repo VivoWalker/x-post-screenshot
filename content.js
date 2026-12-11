@@ -37,7 +37,10 @@ function xShotFindPostWrapper(article, selector) {
 }
 
 function xShotPostLink(article) {
-  const link = xShotFindPostWrapper(article, '[role="link"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"])');
+  const link = xShotFindPostWrapper(
+    article,
+    '[role="link"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"]), [role="article"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"])'
+  );
   return xShotStatusId(link?.getAttribute("data-href")) ? link : null;
 }
 

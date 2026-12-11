@@ -13,6 +13,7 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = "https://share-card.test"
 PHOTO = "https://pbs.twimg.com/media/share-card-test.png"
+CARD_PHOTO = "https://pbs.twimg.com/card_img/share-card-preview.png"
 
 
 def png(width, stripes):
@@ -78,7 +79,7 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertEqual(self.page.evaluate("typeof xShotRenderPostSnapshot"), "function",
                          "The offscreen PNG renderer is missing")
 
-    def render(self, posts, theme="light", scan_colors=(), scan_x=0.5):
+    def render(self, posts, theme="light", scan_colors=(), scan_x=0.5, *, dpr=2, card_padding=False):
         self.check_renderer_exists()
         return self.page.evaluate("""async ({snapshot, scanColors, scanX}) => {
           const result = await xShotRenderPostSnapshot(snapshot, new AbortController().signal);
@@ -112,7 +113,104 @@ class PostRenderSmoke(unittest.TestCase):
             imageWidth: canvas.width, imageHeight: canvas.height, png: result.blob.type === "image/png",
             paper: Array.from(context.getImageData(0, 0, 1, 1).data), spans
           };
-        }""", {"snapshot": {"theme": theme, "posts": posts}, "scanColors": scan_colors, "scanX": scan_x})
+        }""", {
+            "snapshot": {"theme": theme, "posts": posts, "dpr": dpr, "cardPadding": card_padding},
+            "scanColors": scan_colors, "scanX": scan_x,
+        })
+
+    def test_link_card_only_post_preserves_preview_and_title_clamp(self):
+        cover_color, footer_color = (33, 133, 211), (29, 175, 126)
+        self.page.route(CARD_PHOTO, lambda route: route.fulfill(
+            content_type="image/png", body=png(220, [(84, cover_color)]),
+            headers={"Access-Control-Allow-Origin": ORIGIN},
+        ))
+        self.page.set_content(f"""<style>
+          body {{ margin: 0; background: #fff; color: #15191d }}
+          [role="article"] {{ width: 280px }}
+          article {{ box-sizing: border-box; width: 280px; padding: 12px; font: 16px/20px sans-serif }}
+          [data-testid="card.wrapper"] {{ display: block; overflow: hidden; border: 1px solid #b6bcc2;
+            border-radius: 12px; text-decoration: none; color: inherit }}
+          .cover {{ height: 84px; background: url('{CARD_PHOTO}') center/cover }}
+          .title {{ display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }}
+          footer {{ height: 18px; background: rgb{footer_color} }}
+        </style><main><div role="article" data-href="https://x.com/launch/status/42"><article>
+          <header data-testid="User-Name"><a href="https://x.com/launch">Launch team</a></header>
+          <a data-testid="card.wrapper" href="https://example.test/mission">
+            <div class="cover"></div>
+            <div class="title">Mission overview<br>Launch window<br>Hidden line<br>Another hidden line</div>
+          </a>
+          <footer role="group"><button data-testid="like">7</button></footer>
+        </article></div></main>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        source = self.page.locator("article")
+        layout = source.evaluate("""post => ({
+          height:post.offsetHeight,
+          title:post.querySelector(".title").offsetHeight,
+          coverTop:post.querySelector(".cover").getBoundingClientRect().top - post.getBoundingClientRect().top,
+          footerTop:post.querySelector("footer").getBoundingClientRect().top - post.getBoundingClientRect().top
+        })""")
+        self.assertEqual(layout["title"], 40)
+        for loader in ("xShotReadPost", "xShotLoadPost"):
+            with self.subTest(loader=loader):
+                snapshot = source.evaluate("""(article, loader) => loader === "xShotReadPost" ? xShotReadPost(article)
+                    : xShotLoadPost(article, new AbortController().signal)""", loader)
+                self.assertEqual((snapshot["id"], snapshot["text"], snapshot["images"]), ("42", "", []))
+                self.assertFalse(snapshot["needsLoad"])
+                for dpr in (1, 2):
+                    result = self.render([snapshot], scan_colors=[cover_color, footer_color], dpr=dpr)
+                    self.assertEqual((result["width"], result["height"]), (280 * dpr, layout["height"] * dpr))
+                    cover, footer = result["spans"]
+                    self.assertEqual((cover["first"], cover["size"]), (layout["coverTop"] * dpr, 84 * dpr))
+                    self.assertEqual((footer["first"], footer["size"]), (layout["footerTop"] * dpr, 18 * dpr))
+
+        load_states = source.evaluate("""async article => {
+          const preview = article.querySelector('[data-testid="card.wrapper"]');
+          const populated = preview.innerHTML;
+          preview.innerHTML = "<div>Loading</div>";
+          preview.setAttribute("aria-busy", "true");
+          const pending = xShotReadPost(article).needsLoad;
+          setTimeout(() => {
+            preview.innerHTML = populated;
+            preview.removeAttribute("aria-busy");
+          }, 50);
+          const loaded = await xShotLoadPost(article, new AbortController().signal);
+          return [pending, loaded.needsLoad];
+        }""")
+        self.assertEqual(load_states, [True, False])
+
+    def test_background_png_preserves_four_photo_grid_with_padding(self):
+        tiles = [(217, 51, 75), (37, 153, 87), (28, 122, 210), (233, 157, 35)]
+        photos = "".join(
+            f'<a href="https://x.com/space/status/28/photo/{i + 1}">'
+            f'<img src="{image_data(80 + i * 15, [(45 + i * 5, color)])}"></a>'
+            for i, color in enumerate(tiles)
+        )
+        self.page.set_content(f"""<style>
+          body {{ margin: 0; background: #000; color: #fff }}
+          article {{ width: 280px; box-sizing: border-box; padding: 12px; font: 16px/20px sans-serif }}
+          .grid {{ display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 4px }}
+          .grid img {{ display: block; width: 100%; height: 96px; object-fit: cover }}
+        </style><article>
+          <header><a href="https://x.com/space/status/28"><time>Today</time></a></header>
+          <div data-testid="tweetText">Four photos</div><div class="grid">{photos}</div>
+        </article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        article = self.page.locator("article")
+        snapshot = article.evaluate("""async article => {
+          await Promise.all([...article.querySelectorAll("img")].map(img => img.decode()));
+          return xShotReadPost(article);
+        }""")
+        self.assertFalse(snapshot["needsLoad"])
+        self.assertEqual(len(snapshot["images"]), 4)
+        height = article.bounding_box()["height"]
+        for dpr in (1, 2):
+            for x, colors in [(0.25, [tiles[0], tiles[2]]), (0.75, [tiles[1], tiles[3]])]:
+                result = self.render([snapshot], theme="dark", scan_colors=colors, scan_x=x, dpr=dpr, card_padding=True)
+                self.assertEqual((result["width"], result["height"]), (320 * dpr, (height + 40) * dpr))
+                first, second = result["spans"]
+                self.assertEqual([first["size"], second["size"]], [96 * dpr, 96 * dpr])
+                self.assertEqual(first["rowWidth"], second["rowWidth"])
+                self.assertEqual(second["first"] - first["last"] - 1, 4 * dpr)
 
     def test_full_photos_in_original_reply_and_quote_order(self):
         red, gold = (201, 20, 48), (239, 175, 24)
