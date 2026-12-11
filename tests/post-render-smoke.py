@@ -313,10 +313,14 @@ class PostRenderSmoke(unittest.TestCase):
         </article>""")
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
         card = self.page.locator("article")
-        self.assertTrue(card.evaluate("post => xShotReadPost(post).needsLoad"))
-        post = card.evaluate("post => xShotLoadPost(post, new AbortController().signal)")
+        self.page.locator(".slides").evaluate("slides => { slides.scrollLeft = 40; }")
+        post = card.evaluate("""async article => {
+          await Promise.all([...article.querySelectorAll("img")].map(img => img.decode()));
+          return xShotReadPost(article);
+        }""")
         self.assertFalse(post["needsLoad"])
         self.assertEqual(len(post["images"]), len(photos))
+        self.assertEqual(self.page.locator(".slides").evaluate("slides => [slides.scrollLeft, slides.style.display]"), [40, ""])
 
         for sample, photo in zip((0.25, 0.75), photos):
             with self.subTest(photo=photo):

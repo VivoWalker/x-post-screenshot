@@ -640,7 +640,13 @@ class BrowserSmoke(unittest.TestCase):
             const a = document.createElement('a');
             a.style = 'min-width:100px'; a.href='/b/status/2/photo/'+(i+1);
             const img = document.createElement('img');
-            img.src='data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="'+(30+i)+'" height="20"/>');
+            const canvas = document.createElement("canvas");
+            canvas.width = 30 + i;
+            canvas.height = 20;
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = ["red", "green", "blue"][i];
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            img.src = canvas.toDataURL("image/png");
             a.append(img); scroller.append(a);
           }
           const group = document.createElement('div');
@@ -648,12 +654,17 @@ class BrowserSmoke(unittest.TestCase):
           group.append(scroller);
           reply.append(group);
           scroller.scrollLeft=50;
+          window.carouselScrollCalls = 0;
+          const scrollTo = scroller.scrollTo.bind(scroller);
+          scroller.scrollTo = (...args) => { carouselScrollCalls++; scrollTo(...args); };
         }""")
+        self.page.locator("#carousel").evaluate("carousel => Promise.all([...carousel.querySelectorAll('img')].map(img => img.decode()))")
         self.script("post-snapshot.js")
         self.select()
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.page.locator(".x-shot-media-gallery img").count(), 3)
+        self.assertEqual(self.page.evaluate("carouselScrollCalls"), 0)
         author = self.page.locator("#gallery-author")
         self.assertTrue(author.is_visible())
         self.assertLess(author.bounding_box()["y"], self.page.locator(".x-shot-media-gallery").bounding_box()["y"])

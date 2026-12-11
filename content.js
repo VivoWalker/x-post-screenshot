@@ -696,7 +696,15 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const job = state.backgroundJob;
     if (!job || job.id !== message.jobId || !job.clipboard) throw new Error("原标签页已刷新，请重新截图");
     const clipboard = job.clipboard;
-    clipboard.parts.push(Uint8Array.from(atob(message.data), (byte) => byte.charCodeAt(0)));
+    let bytes;
+    if (typeof Uint8Array.fromBase64 === "function") {
+      bytes = Uint8Array.fromBase64(message.data);
+    } else {
+      const binary = atob(message.data);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+    }
+    clipboard.parts.push(bytes);
     if (!message.last) return { ok: true };
     clipboard.resolve(new Blob(clipboard.parts, { type: "image/png" }));
     clipboard.parts.length = 0;
@@ -1338,9 +1346,10 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
         const originalScrollLeft = scroller.scrollLeft;
         state.originalMediaScrolls.push({ element: scroller, left: originalScrollLeft });
-        const items = await collectCarouselImages(scroller, signal);
+        const mounted = xShotReadMountedCarousel(scroller, getStatusId(article));
+        const items = mounted || await collectCarouselImages(scroller, signal);
         signal.throwIfAborted();
-        scroller.scrollLeft = originalScrollLeft;
+        if (!mounted) scroller.scrollLeft = originalScrollLeft;
         if (items.length < 2 && !scroller.querySelector("video")) continue;
         if (!items.length) continue;
 
