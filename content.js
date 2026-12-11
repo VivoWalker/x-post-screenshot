@@ -23,20 +23,40 @@ function xShotNormalizeMediaKey(src) {
   }
 }
 
-function xShotPostLink(article) {
-  const parent = article.parentElement;
-  if (!parent?.matches('[role="link"][data-href]:not([data-slot="embedded-tweet-frame"])')) return null;
-  return xShotStatusId(parent.getAttribute("data-href")) ? parent : null;
+function xShotFindPostWrapper(article, selector) {
+  const wrapper = article.parentElement?.closest(selector);
+  if (!wrapper || wrapper.closest("article") || wrapper.matches("main")) return null;
+
+  const row = article.closest('[data-testid="cellInnerDiv"], li, main');
+  if (row && !row.contains(wrapper)) return null;
+  // Quoted articles belong to this post. An adjacent article does not.
+  for (const post of wrapper.querySelectorAll("article")) {
+    if (!article.contains(post)) return null;
+  }
+  return wrapper;
 }
 
-function xShotReplyComposer(article) {
-  let composer = Array.from(article?.querySelectorAll("form") || []).find((form) =>
-    form.closest("article") === article &&
+function xShotPostLink(article) {
+  const link = xShotFindPostWrapper(article, '[role="link"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"])');
+  return xShotStatusId(link?.getAttribute("data-href")) ? link : null;
+}
+
+function xShotPostBox(article) {
+  const link = xShotPostLink(article);
+  const padded = xShotFindPostWrapper(article, ".px-horizontal.py-vertical");
+  if (padded && (!link || padded.contains(link))) return padded;
+  return link || article;
+}
+
+function xShotReplyComposer(article, box = article) {
+  let composer = Array.from(box?.querySelectorAll("form") || []).find((form) =>
+    (form.closest("article") || article) === article &&
     !form.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]') &&
     form.querySelector('textarea, [data-testid^="tweetTextarea_"], [role="textbox"][contenteditable="true"]'));
   if (!composer) return null;
 
-  while (composer.parentElement !== article) {
+  const container = article.contains(composer) ? article : box;
+  while (composer.parentElement !== container) {
     const parent = composer.parentElement;
     const divider = composer.previousElementSibling;
     // The detail view groups the editor with its own separator.
@@ -57,9 +77,10 @@ function xShotPostMediaElements(article, selector) {
 
 function xShotEngagementBars(article) {
   if (!article) return [];
-  const composer = xShotReplyComposer(article);
-  return Array.from(article.querySelectorAll('[role="group"]')).filter((group) =>
-    group.closest("article") === article &&
+  const box = xShotPostBox(article);
+  const composer = xShotReplyComposer(article, box);
+  return Array.from(box.querySelectorAll('[role="group"]')).filter((group) =>
+    (group.closest("article") || article) === article &&
     !group.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]') &&
     (!composer || !composer.contains(group)) &&
     Boolean(group.querySelector('[data-testid="reply"], [data-engagement-action="reply"], [data-testid="like"], [data-engagement-action="like"]'))
@@ -343,18 +364,10 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       article?.closest("main") || document.querySelector("main") || document;
   }
 
-  function postBox(article) {
-    const postLink = xShotPostLink(article);
-    if (postLink) return postLink;
-    // The redesigned detail page puts a standalone post inside a padding wrapper.
-    const parent = article.parentElement;
-    if (parent?.matches(".px-horizontal.py-vertical") && parent.children.length === 1) return parent;
-    return article;
-  }
-
   function postSelectionRect(article) {
-    const rect = postBox(article).getBoundingClientRect();
-    const composerRect = xShotReplyComposer(article)?.getBoundingClientRect();
+    const box = xShotPostBox(article);
+    const rect = box.getBoundingClientRect();
+    const composerRect = xShotReplyComposer(article, box)?.getBoundingClientRect();
     if (composerRect?.height && composerRect.top > rect.top && composerRect.top < rect.bottom) {
       return new DOMRect(rect.left, rect.top, rect.width, composerRect.top - rect.top);
     }
@@ -852,7 +865,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function measureBounds(targets, galleries) {
-    const rects = targets.map((article) => postBox(article).getBoundingClientRect());
+    const rects = targets.map((article) => xShotPostBox(article).getBoundingClientRect());
     const all = rects.concat(galleries.map(({ gallery }) => gallery.getBoundingClientRect()));
     const top = Math.min(...all.map((rect) => rect.top));
     const bottom = Math.max(...all.map((rect) => rect.bottom));
@@ -1138,7 +1151,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function hideTransientUi() {
     let changed = false;
     for (const article of state.selectedArticles) {
-      const composer = xShotReplyComposer(article);
+      const composer = xShotReplyComposer(article, xShotPostBox(article));
       if (composer && hideForCapture(composer)) changed = true;
     }
     if (xShotHideProfilePreviews(document, state.hiddenTransient)) changed = true;

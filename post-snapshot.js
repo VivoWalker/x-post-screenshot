@@ -160,6 +160,7 @@
 
   function resolvePostBox(article) {
     if (!article) return article;
+    if (typeof xShotPostBox === "function") return xShotPostBox(article);
     const postLink = postLinkWrapper(article);
     if (postLink) return postLink;
     const parent = article.parentElement;
@@ -624,7 +625,7 @@
     const transform = values["transform"];
     const perspective = values["perspective"];
     const offsetPath = values["offset-path"];
-    const outlineStyle = isRoot ? "none" : computed.getPropertyValue("outline-style");
+    const outlineStyle = isRoot || el.matches(":focus-visible") ? "none" : computed.getPropertyValue("outline-style");
     const textDecLine = values["text-decoration-line"];
     const bgImage = values["background-image"];
     const strokeWidth = values["-webkit-text-stroke-width"];
@@ -1157,7 +1158,7 @@
   }
 
   function findReplyComposer(article) {
-    return typeof xShotReplyComposer === "function" ? xShotReplyComposer(article) : null;
+    return typeof xShotReplyComposer === "function" ? xShotReplyComposer(article, resolvePostBox(article)) : null;
   }
 
   function readCard(root, frame, withRender = !frame, options = {}) {
@@ -1174,7 +1175,7 @@
     const links = own('a[href*="/status/"]').filter((link) => !link.closest(BODY));
     const id = cardId(root, frame, links);
     const statusLinks = links.filter((link) => id && statusIdFromHref(link.getAttribute("href")) === id);
-    const permalink = statusLinks[0]?.getAttribute("href") || framePermalink(frame) || root.parentElement?.getAttribute("data-href");
+    const permalink = statusLinks[0]?.getAttribute("href") || framePermalink(frame) || postLinkWrapper(root)?.getAttribute("data-href");
     const timestamp = own("time")[0];
     const time = compactText(timestamp) || timestamp?.getAttribute("datetime") || compactText(statusLinks.find((link) => !link.closest(HIDDEN)));
     const more = moreControl(own, body);
