@@ -640,7 +640,13 @@ class BrowserSmoke(unittest.TestCase):
             const a = document.createElement('a');
             a.style = 'min-width:100px'; a.href='/b/status/2/photo/'+(i+1);
             const img = document.createElement('img');
-            img.src='data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="'+(30+i)+'" height="20"/>');
+            const canvas = document.createElement("canvas");
+            canvas.width = 30 + i;
+            canvas.height = 20;
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = ["red", "green", "blue"][i];
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            img.src = canvas.toDataURL("image/png");
             a.append(img); scroller.append(a);
           }
           const group = document.createElement('div');
@@ -648,12 +654,17 @@ class BrowserSmoke(unittest.TestCase):
           group.append(scroller);
           reply.append(group);
           scroller.scrollLeft=50;
+          window.carouselScrollCalls = 0;
+          const scrollTo = scroller.scrollTo.bind(scroller);
+          scroller.scrollTo = (...args) => { carouselScrollCalls++; scrollTo(...args); };
         }""")
+        self.page.locator("#carousel").evaluate("carousel => Promise.all([...carousel.querySelectorAll('img')].map(img => img.decode()))")
         self.script("post-snapshot.js")
         self.select()
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.page.locator(".x-shot-media-gallery img").count(), 3)
+        self.assertEqual(self.page.evaluate("carouselScrollCalls"), 0)
         author = self.page.locator("#gallery-author")
         self.assertTrue(author.is_visible())
         self.assertLess(author.bounding_box()["y"], self.page.locator(".x-shot-media-gallery").bounding_box()["y"])
@@ -1267,6 +1278,57 @@ class BrowserSmoke(unittest.TestCase):
           return results;
         }""")
         self.assertEqual(other_notices, [["1", 0]] * 4)
+
+    def test_offscreen_png_encodes_without_the_document_canvas_encoder(self):
+        self.page.route(
+            "https://x.com/b/status/png-encode-worker.js",
+            lambda route: route.fulfill(path=ROOT / "png-encode-worker.js", content_type="text/javascript"),
+        )
+        self.script("png-stitch.js")
+        self.script("post-render.js")
+        self.script("offscreen.js")
+        for mode in ("stitch", "background"):
+            with self.subTest(mode=mode):
+                result = self.page.evaluate("""async mode => {
+                  const toBlob = HTMLCanvasElement.prototype.toBlob;
+                  HTMLCanvasElement.prototype.toBlob = () => { throw new Error("Document PNG encoder called"); };
+                  const send = (type, fields) => handleMessage({type, jobId:"png", ...fields});
+                  try {
+                    let result;
+                    if (mode === "stitch") {
+                      const canvas = Object.assign(document.createElement("canvas"), {width:48,height:32});
+                      const ctx = canvas.getContext("2d");
+                      ctx.fillStyle = "#3377bb";
+                      ctx.fillRect(0, 0, 48, 32);
+                      await send("X_SHOT_BEGIN", {capture:{width:48,height:32,top:0,left:0,cardPadding:true}});
+                      await send("X_SHOT_FRAME", {dataUrl:canvas.toDataURL(), frame:{
+                        scrollY:0, contentBottom:32, viewportWidth:48, viewportHeight:32
+                      }});
+                      result = await send("X_SHOT_FINISH", {asBlob:true});
+                    } else {
+                      result = await send("X_SHOT_RENDER_POSTS", {snapshot:{
+                        posts:[{name:"Author",text:"Visible post",images:[],metrics:[]}]
+                      }});
+                    }
+                    const blob = await fetch(result.blobUrl).then(response => response.blob());
+                    const image = await createImageBitmap(blob);
+                    const ctx = new OffscreenCanvas(image.width, image.height).getContext("2d");
+                    ctx.drawImage(image, 0, 0);
+                    const center = Array.from(ctx.getImageData(image.width >> 1, image.height >> 1, 1, 1).data);
+                    const output = {type:blob.type, size:[image.width,image.height],
+                      declared:[result.width,result.height], center};
+                    image.close();
+                    return output;
+                  } finally {
+                    HTMLCanvasElement.prototype.toBlob = toBlob;
+                    dispose();
+                  }
+                }""", mode)
+                self.assertEqual(result["type"], "image/png")
+                self.assertEqual(result["size"], result["declared"])
+                if mode == "stitch":
+                    self.assertEqual(result["size"], [88, 72])
+                    self.assertEqual(result["center"], [51, 119, 187, 255])
 
     def test_real_mp4_audio_video(self):
         self.script("png-stitch.js")

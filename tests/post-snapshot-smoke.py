@@ -205,6 +205,35 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
         self.assertTrue(post['needsLoad'])
 
+    def test_loaded_photos_do_not_hide_an_unmounted_tail(self):
+        self.page.set_content('''<style>
+          .gallery {display:flex; width:120px; overflow-x:auto}
+          .gallery > * {flex:0 0 120px; height:40px}
+        </style><article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div class="gallery">
+            <a href="/author/status/42/photo/1"></a>
+            <a href="/author/status/42/photo/2"></a>
+            <div></div>
+          </div>
+        </article>''')
+        self.page.evaluate('''async () => {
+          for (const [index, link] of [...document.querySelectorAll(".gallery a")].entries()) {
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 20;
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = index ? "blue" : "red";
+            ctx.fillRect(0, 0, 20, 20);
+            const image = document.createElement("img");
+            image.src = canvas.toDataURL("image/png");
+            link.append(image);
+            await image.decode();
+          }
+        }''')
+        self.assertEqual(self.page.locator(".gallery").evaluate("gallery => gallery.scrollWidth"), 360)
+        post = self.snapshot()
+        self.assertEqual(len(post["images"]), 2)
+        self.assertTrue(post["needsLoad"])
+
     def test_preaborted_signal_keeps_work_tab_unmodified(self):
         self.prepare_carousel(missing_last=False)
         self.snapshot()

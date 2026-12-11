@@ -30,7 +30,7 @@ async function handleMessage(message) {
     }, 5000);
     if (message.type === "X_SHOT_BEGIN") return pngStitcher.begin(message.capture);
     const signal = jobController.signal;
-    const { blob, ...result } = await xShotRenderPostSnapshot(message.snapshot, signal);
+    const { blob, ...result } = await xShotRenderPostSnapshot(message.snapshot, signal, encodePngInWorker);
     signal.throwIfAborted();
     renderedPostUrl = URL.createObjectURL(blob);
     return { ...result, blobUrl: renderedPostUrl };
@@ -63,7 +63,8 @@ async function finish(forVideo, asBlob = false) {
   try {
     if (!forVideo) {
       if (asBlob && typeof pngStitcher.finishBlob === "function" && typeof URL?.createObjectURL === "function") {
-        const { blob, ...result } = await pngStitcher.finishBlob();
+        const { signal } = jobController;
+        const { blob, ...result } = await pngStitcher.finishBlob((canvas) => encodePngInWorker(canvas, signal));
         if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
         renderedPostUrl = URL.createObjectURL(blob);
         return { ...result, blobUrl: renderedPostUrl };
@@ -80,6 +81,37 @@ async function finish(forVideo, asBlob = false) {
     return { ok: true };
   } finally {
     pngStitcher.abort();
+  }
+}
+
+async function encodePngInWorker(canvas, signal) {
+  signal.throwIfAborted();
+  let bitmap;
+  let worker;
+  let abort;
+  try {
+    // Chrome can defer encoding on the offscreen document's main thread until its idle deadline.
+    bitmap = await createImageBitmap(canvas);
+    signal.throwIfAborted();
+    worker = new Worker("png-encode-worker.js");
+    return await new Promise((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      worker.onmessage = ({ data }) => {
+        if (data.error) reject(new Error(data.error));
+        else resolve(data.blob);
+      };
+      worker.onerror = (error) => reject(new Error(error.message || "无法启动 PNG 编码线程"));
+      worker.onmessageerror = () => reject(new Error("无法读取 PNG 编码结果"));
+      worker.postMessage(bitmap, [bitmap]);
+    });
+  } catch {
+    signal.throwIfAborted();
+    return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  } finally {
+    if (abort) signal.removeEventListener("abort", abort);
+    worker?.terminate();
+    bitmap?.close();
   }
 }
 

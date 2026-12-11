@@ -924,7 +924,7 @@
     return fonts;
   }
 
-  function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article), options = {}) {
+  function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article), options = {}, galleries = null) {
     const cardBox = resolvePostBox(article);
     if (!cardBox) return null;
     const background = xShotReadPostBackground(cardBox);
@@ -933,7 +933,7 @@
     const headerHeights = measureAuthorHeaderHeights(cardBox);
     const engagementBars = options.hideMetrics && typeof xShotEngagementBars === "function"
       ? new Set(xShotEngagementBars(article)) : null;
-    const reflowTargets = [];
+    const reflowTargets = galleries ? [...galleries.keys()] : [];
     if (composer?.getClientRects().length) reflowTargets.push(composer);
     if (engagementBars) {
       for (const bar of engagementBars) {
@@ -973,6 +973,8 @@
         const upperTag = node.tagName.toUpperCase();
         if (node === composer || SKIP_TAGS.has(upperTag) || engagementBars?.has(node)) return null;
         if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
+        const gallery = galleries?.get(node);
+        if (gallery) return carouselGallerySpec(gallery, internStyle);
 
         const isSvg = inSvg || node.namespaceURI === "http://www.w3.org/2000/svg" || upperTag === "SVG";
         const tag = isSvg ? node.localName : node.tagName.toLowerCase();
@@ -1194,10 +1196,11 @@
       needsLoad: Boolean(more || emptyBody || entries.some((entry) => !entry.src || entry.scroller)),
       reply
     };
+    const card = { root, embedded, post, more, quote, entries, readEntries: () => readMedia(own, root, id) };
     if (!frame && withRender) {
-      post.render = captureCardRender(article || root, embedded, composer, options);
+      post.render = captureCardRender(article || root, embedded, composer, options, mountedGalleryReplacements(card));
     }
-    return { root, embedded, post, more, quote, entries, readEntries: () => readMedia(own, root, id) };
+    return card;
   }
 
   function xShotReadPost(article, options = {}) {
@@ -1353,9 +1356,72 @@
     return block;
   }
 
-  function buildTemporaryGallery(items) {
-    const gallery = document.createElement("div");
-    gallery.style.cssText = [
+  function xShotReadMountedCarousel(scroller, postId) {
+    if (!postId || !scroller.clientWidth || scroller.querySelector(`video, ${VIDEO}`)) return null;
+    const links = scroller.querySelectorAll(MEDIA_LINK);
+    if (links.length < 2) return null;
+
+    const bounds = scroller.getBoundingClientRect();
+    if (Math.abs(bounds.width - scroller.offsetWidth) > 1) return null;
+    const style = getComputedStyle(scroller);
+    const rtl = style.direction === "rtl";
+    const gap = Math.min(16, parseFloat(style.columnGap) || 0) + 2;
+    const viewportLeft = bounds.left + scroller.clientLeft;
+    const viewportRight = viewportLeft + scroller.clientWidth;
+    const scrollLeft = Math.abs(scroller.scrollLeft);
+    const items = [];
+    const seen = new Set();
+    let end = 0;
+
+    // Any hole in the track may be a slide X will mount only after scrolling.
+    for (const [index, link] of links.entries()) {
+      const permalink = mediaPermalink(link);
+      const image = link.querySelector("img");
+      const src = imageUrl(image);
+      const loadedSrc = assetUrl(image?.currentSrc || image?.getAttribute("src"));
+      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src || src !== loadedSrc ||
+          !image.complete || !image.naturalWidth || !image.naturalHeight) return null;
+      const key = assetKey(src);
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const rect = link.getBoundingClientRect();
+      const start = scrollLeft + (rtl ? viewportRight - rect.right : rect.left - viewportLeft);
+      if (Math.abs(start - end) > gap || rect.width <= 0) return null;
+      end = start + rect.width;
+      items.push({ node: link, src, alt: image.alt?.trim() || "帖子图片",
+        width: image.naturalWidth, height: image.naturalHeight });
+    }
+    return Math.abs(end - scroller.scrollWidth) <= gap ? items : null;
+  }
+
+  function mountedGalleryReplacements(card) {
+    const replacements = new Map();
+    for (let current = card; current; current = current.quote) {
+      if (!current.post.needsLoad || current.more || current.entries.some((entry) => !entry.src)) continue;
+      const counts = new Map();
+      for (const { scroller } of current.entries) {
+        if (scroller) counts.set(scroller, (counts.get(scroller) || 0) + 1);
+      }
+      if (!counts.size) continue;
+
+      const galleries = new Map();
+      for (const [scroller, count] of counts) {
+        const items = xShotReadMountedCarousel(scroller, current.post.id);
+        if (items?.length !== count) break;
+        const block = xShotCarouselMediaBlock(scroller, current.root);
+        if (!block || galleries.has(block)) break;
+        galleries.set(block, items);
+      }
+      if (galleries.size === counts.size) {
+        for (const [block, items] of galleries) replacements.set(block, items);
+        current.post.needsLoad = false;
+      }
+    }
+    return replacements;
+  }
+
+  function carouselGallerySpec(items, styleIndex) {
+    const galleryStyle = [
       "display:grid",
       `grid-template-columns:${items.length === 1 ? "minmax(0,1fr)" : "repeat(2,minmax(0,1fr))"}`,
       "gap:2px",
@@ -1365,20 +1431,33 @@
       "border-radius:16px",
       "background:#000"
     ].join(";");
-    items.forEach((item, index) => {
-      const cell = document.createElement("div");
-      cell.style.cssText = "display:flex;align-items:center;justify-content:center;min-width:0;background:#000";
-      if (items.length === 3 && index === 0) cell.style.gridColumn = "1 / -1";
-      const image = document.createElement("img");
-      image.src = item.src;
-      image.alt = item.alt || "帖子图片";
-      image.style.cssText = "display:block;width:100%;height:auto;max-width:100%;object-fit:contain";
+    return { t: "div", s: styleIndex(galleryStyle), c: items.map((item, index) => {
+      const span = items.length === 3 && index === 0 ? ";grid-column:1 / -1" : "";
       const rect = item.node?.getBoundingClientRect?.();
-      if (rect?.width > 0 && rect?.height > 0) image.style.aspectRatio = `${rect.width} / ${rect.height}`;
-      cell.append(image);
-      gallery.append(cell);
-    });
-    return gallery;
+      const aspect = rect?.width > 0 && rect?.height > 0 ? `;aspect-ratio:${rect.width} / ${rect.height}` : "";
+      return {
+        t: "div",
+        s: styleIndex("display:flex;align-items:center;justify-content:center;min-width:0;background:#000" + span),
+        c: [{
+          t: "img", m: 1, a: { src: item.src, alt: item.alt || "帖子图片" },
+          s: styleIndex("display:block;width:100%;height:auto;max-width:100%;object-fit:contain" + aspect)
+        }]
+      };
+    }) };
+  }
+
+  function buildTemporaryGallery(items) {
+    function create(spec) {
+      const element = document.createElement(spec.t);
+      element.style.cssText = spec.s;
+      if (spec.a) {
+        element.src = spec.a.src;
+        element.alt = spec.a.alt;
+      }
+      if (spec.c) element.append(...spec.c.map(create));
+      return element;
+    }
+    return create(carouselGallerySpec(items, (css) => css));
   }
 
   async function completeMedia(card, initial, deadline, signal, expansions) {
@@ -1478,6 +1557,6 @@
 
   Object.assign(globalThis, {
     xShotReadPost, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
-    xShotWaitForCardImages, xShotCarouselMediaBlock
+    xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();
