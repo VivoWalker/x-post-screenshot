@@ -1094,7 +1094,7 @@
     const engagementBars = options.hideMetrics && typeof xShotEngagementBars === "function"
       ? new Set(xShotEngagementBars(article)) : null;
     const reflowTargets = galleries ? [...galleries.keys()] : [];
-    if (composer?.getClientRects().length) reflowTargets.push(composer);
+    if (composer) reflowTargets.push(composer);
     if (engagementBars) {
       for (const bar of engagementBars) {
         if (bar.getClientRects().length) reflowTargets.push(bar);

@@ -554,42 +554,56 @@ class PostRenderSmoke(unittest.TestCase):
         self.page.set_content("""<style>
           body { margin: 0; background: black }
           .px-horizontal.py-vertical { width: 280px; padding: 12px; box-sizing: border-box }
-          .details { display: flex; flex-direction: column; gap: 8px; background: black }
-          .actions { height: 26px; background: rgb(17, 211, 52) }
+          .details { display: flex; flex-direction: column; gap: 8px; background: black; font: 16px/20px Arial }
+          .actions { display: flex; align-items: center; height: 26px; background: rgb(17, 211, 52) }
           .related { height: 20px; background: rgb(24, 79, 236) }
-          #composer { background: rgb(220, 40, 130) }
+          .reply-controls { min-height: 65px; margin: 0; background: rgb(220, 40, 130) }
           .border-t { border-top: 1px solid gray }
-          form { min-height: 65px; margin: 0 }
         </style><div class="px-horizontal py-vertical" id="card"><article><div class="details">
           <div data-testid="tweetText">Post content</div>
           <div class="actions" role="group"><button data-engagement-action="reply">2</button></div>
           <div class="related">Related · View quotes</div>
-          <div id="composer">
-            <div class="-mx-horizontal"><div class="border-divider border-t"></div></div>
-            <div><form><textarea placeholder="发布你的回复">Unsent draft</textarea><button>回复</button></form></div>
-          </div>
         </div></article></div>""")
         self.page.evaluate("window.chrome = {runtime: {onMessage: {addListener() {}}}}")
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
         self.page.add_script_tag(path=ROOT / "content.js")
-        source_height = self.page.locator("#card").bounding_box()["height"]
         snapshot = "xShotReadPost(document.querySelector('article'))"
-        with_composer = self.page.evaluate(snapshot)
         colors = [(17, 211, 52), (24, 79, 236), (220, 40, 130)]
-        result = self.render([with_composer], theme="dark", scan_colors=colors)
-        actions, related, composer = result["spans"]
-        self.assertGreater(actions["size"], 30)
-        self.assertGreater(related["size"], 30)
-        self.assertEqual(composer["size"], 0)
-        self.assertLessEqual(result["height"] - related["last"] - 1, 32)
-        self.assertNotIn("Unsent draft", str(with_composer))
-        self.assertEqual(self.page.locator("#card").bounding_box()["height"], source_height)
-        self.assertEqual(self.page.locator("textarea").input_value(), "Unsent draft")
-        self.page.locator("#composer").evaluate("composer => composer.remove()")
-        without_composer = self.render([self.page.evaluate(snapshot)], theme="dark", scan_colors=colors)
-        self.assertEqual(result["width"], without_composer["width"])
-        self.assertEqual(result["spans"], without_composer["spans"])
-        self.assertLessEqual(result["height"], without_composer["height"])
+        original = self.render([self.page.evaluate(snapshot)], theme="dark", scan_colors=colors, scan_x=0.8)
+        self.assertGreater(original["spans"][0]["size"], 30)
+        self.assertGreater(original["spans"][1]["size"], 30)
+
+        for layout in ("form", "formless", "display-contents", "earlier-hidden-form"):
+            with self.subTest(layout=layout):
+                self.page.locator(".details").evaluate("""(post, layout) => {
+                  const editor = '<textarea aria-label="发布你的回复" placeholder="发布你的回复">Unsent draft</textarea>';
+                  const submit = '<button slot="xds-button" type="button">回复</button>';
+                  const controls = layout === "formless"
+                    ? '<div class="reply-controls cursor-text"><span>My avatar</span><div>' + editor + submit + '</div></div>'
+                    : '<form class="reply-controls">' + editor + submit + '</form>';
+                  if (layout === "earlier-hidden-form") {
+                    post.insertAdjacentHTML("afterbegin", '<form hidden><textarea>Hidden draft</textarea></form>');
+                  }
+                  const style = layout === "display-contents" ? ' style="display:contents"' : '';
+                  post.insertAdjacentHTML("beforeend",
+                    '<div id="composer"' + style + '><div class="-mx-horizontal"><div class="border-divider border-t"></div></div>' +
+                    '<div>' + controls + '</div></div>');
+                }""", layout)
+                try:
+                    source_height = self.page.locator("#card").bounding_box()["height"]
+                    captured = self.page.evaluate(snapshot)
+                    result = self.render([captured], theme="dark", scan_colors=colors, scan_x=0.8)
+                    self.assertEqual(result["spans"], original["spans"])
+                    self.assertEqual((result["width"], result["height"]), (original["width"], original["height"]))
+                    self.assertNotIn("Unsent draft", str(captured))
+                    self.assertIn("View quotes", str(captured["render"]["root"]))
+                    self.assertEqual(self.page.locator("#card").bounding_box()["height"], source_height)
+                    self.assertEqual(self.page.locator("#composer textarea").input_value(), "Unsent draft")
+                finally:
+                    self.page.locator(".details").evaluate("""post => {
+                      post.querySelector("#composer").remove();
+                      post.querySelector("form[hidden]")?.remove();
+                    }""")
 
 
 if __name__ == "__main__":

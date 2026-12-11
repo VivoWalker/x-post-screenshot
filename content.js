@@ -52,13 +52,21 @@ function xShotPostBox(article) {
 }
 
 function xShotReplyComposer(article, box = article) {
-  let composer = Array.from(box?.querySelectorAll("form") || []).find((form) =>
-    (form.closest("article") || article) === article &&
-    !form.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]') &&
-    form.querySelector('textarea, [data-testid^="tweetTextarea_"], [role="textbox"][contenteditable="true"]'));
-  if (!composer) return null;
+  const editors = box?.querySelectorAll(
+    'textarea, [data-testid^="tweetTextarea_"], [role="textbox"][contenteditable="true"]'
+  );
+  const ownEditors = Array.from(editors || []).filter((element) =>
+    (element.closest("article") || article) === article &&
+    !element.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="dialog"]') &&
+    !element.closest('[data-testid="tweetText"], [data-slot="post-text"], div[dir="auto"].whitespace-pre-wrap'));
+  // Original captures can already have hidden the same composer before inspecting media.
+  const editor = ownEditors.find((element) => element.getClientRects().length) ||
+    ownEditors.find((element) => element.closest(".x-shot-transient-hidden"));
+  if (!editor) return null;
 
-  const container = article.contains(composer) ? article : box;
+  const container = article.contains(editor) ? article : box;
+  const row = editor.closest("form") || editor.closest(".cursor-text");
+  let composer = row && row !== container && container.contains(row) ? row : editor;
   while (composer.parentElement !== container) {
     const parent = composer.parentElement;
     const divider = composer.previousElementSibling;
@@ -370,7 +378,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function postSelectionRect(article) {
     const box = xShotPostBox(article);
     const rect = box.getBoundingClientRect();
-    const composerRect = xShotReplyComposer(article, box)?.getBoundingClientRect();
+    const composer = xShotReplyComposer(article, box);
+    let composerRect = composer?.getBoundingClientRect();
+    if (composer && !composerRect.height) {
+      // A display:contents wrapper has no box, but its reply controls still occupy space.
+      const contents = document.createRange();
+      contents.selectNodeContents(composer);
+      composerRect = contents.getBoundingClientRect();
+    }
     if (composerRect?.height && composerRect.top > rect.top && composerRect.top < rect.bottom) {
       return new DOMRect(rect.left, rect.top, rect.width, composerRect.top - rect.top);
     }
