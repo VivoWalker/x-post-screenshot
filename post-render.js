@@ -752,7 +752,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(xml);
   }
 
-  return async function xShotRenderPostSnapshot(snapshot, signal) {
+  return async function xShotRenderPostSnapshot(snapshot, signal, encodePng) {
     signal?.throwIfAborted();
     if (!Array.isArray(snapshot?.posts) || !snapshot.posts.length) throw new Error("没有可截图的帖子内容");
     const work = new AbortController();
@@ -807,7 +807,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
         context.fillRect(0, 0, width, height);
       }
       context.drawImage(image, 0, 0);
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const blob = encodePng
+        ? await encodePng(canvas, work.signal)
+        : await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
       work.signal.throwIfAborted();
       if (!blob?.size) throw new Error("PNG 编码失败");
       return { ok: true, blob, width, height, scaled: scale < baseScale };

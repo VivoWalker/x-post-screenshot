@@ -163,10 +163,12 @@ class XShotPngStitcher {
     }
   }
 
-  async finishBlob() {
+  async finishBlob(encodePng) {
     try {
       const { canvas, width, height, scaled } = this.finalizeCanvas();
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const blob = encodePng
+        ? await encodePng(canvas)
+        : await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
       if (!blob?.size) throw new Error("PNG 编码失败");
       return { ok: true, blob, width, height, scaled };
     } finally {
