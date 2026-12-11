@@ -170,6 +170,7 @@ html.x-shot-selecting::after {
 }
 
 html.x-shot-capturing #x-shot-toast,
+html.x-shot-capturing .x-shot-selection-box,
 html.x-shot-capturing header[role="banner"],
 html.x-shot-capturing [data-testid="BottomBar"],
 html.x-shot-capturing [data-testid="mask"],
@@ -201,7 +202,7 @@ html.x-shot-capturing :is(
 /* Enter can make X's focused post draw a ring inside the captured card. */
 html.x-shot-capturing .x-shot-target:focus-visible,
 html.x-shot-capturing .x-shot-target :focus-visible,
-html.x-shot-capturing [role="link"][data-href]:focus-visible:has(> .x-shot-target) {
+html.x-shot-capturing :is([role="link"][data-href], .px-horizontal.py-vertical):focus-visible:has(.x-shot-target) {
   outline: none !important;
 }
 

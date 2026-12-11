@@ -260,6 +260,48 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual([result["capture"][axis] for axis in ("left", "top", "width", "height")],
                          [bounds[axis] for axis in ("x", "y", "width", "height")])
 
+    def test_nested_timeline_card_uses_the_post_wrapper_in_both_capture_modes(self):
+        self.select_redesigned_layout("/home")
+        self.script("post-snapshot.js")
+        self.page.locator("#reply-card").evaluate("""link => {
+          const article = link.querySelector("article");
+          const card = document.createElement("div");
+          card.id = "padded-post";
+          card.className = "px-horizontal py-vertical";
+          link.before(card);
+          link.classList.remove("px-horizontal", "py-vertical");
+          card.append(link);
+          const mount = document.createElement("div");
+          link.append(mount);
+          mount.append(article);
+          article.insertAdjacentHTML("beforeend",
+            '<div data-slot="embedded-tweet-frame"><article>引用帖</article></div>');
+          card.append(document.createElement("span"));
+        }""")
+        card = self.page.locator("#padded-post")
+        article = self.page.locator("#modern-reply")
+        self.assertLess(article.bounding_box()["width"], card.bounding_box()["width"])
+        article.hover()
+        mark = self.page.locator(".x-shot-hover-box")
+        expect(mark).to_be_visible()
+
+        with self.subTest(mode="background"):
+            post = article.evaluate("article => xShotReadPost(article)")
+            self.assertEqual(post["id"], "22")
+            self.assertEqual(post["render"]["width"], card.bounding_box()["width"])
+            self.assertNotIn("独立卡片", json.dumps(post["render"]["root"], ensure_ascii=False))
+
+        with self.subTest(mode="original"):
+            self.assertEqual(mark.bounding_box(), card.bounding_box())
+            card.click(position={"x": 5, "y": 5})
+            self.assertEqual(self.page.evaluate("selection.selection.ids"), ["22"])
+            prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+            self.assertTrue(prepared["ok"], prepared)
+            bounds = card.bounding_box()
+            self.assertEqual([prepared["capture"][axis] for axis in ("left", "top", "width", "height")],
+                             [bounds[axis] for axis in ("x", "y", "width", "height")])
+            self.assertEqual(self.page.locator(".x-shot-selection-box").count(), 0)
+
     def test_redesigned_quote_hover_resolves_to_owning_post(self):
         self.select_redesigned_layout()
         self.page.locator("#embedded").hover()
@@ -282,10 +324,13 @@ class BrowserSmoke(unittest.TestCase):
 
     def test_detail_selection_and_conversation_capture_exclude_composer(self):
         self.select_redesigned_layout()
-        self.page.locator("#focal").evaluate("""post => post.insertAdjacentHTML("beforeend",
-          '<div id="actions" role="group"><button data-testid="reply">2</button></div>' +
-          '<div id="composer"><div class="-mx-horizontal"><div class="border-divider border-t"> </div></div>' +
-          '<div><form><textarea>unsent draft</textarea><button type="button">Reply</button></form></div></div>')""")
+        self.page.locator("#focal").evaluate("""post => {
+          post.insertAdjacentHTML("beforeend",
+            '<div id="actions" role="group"><button data-testid="reply">2</button></div>');
+          post.insertAdjacentHTML("afterend",
+            '<div id="composer"><div class="-mx-horizontal"><div class="border-divider border-t"> </div></div>' +
+            '<div><form><textarea>unsent draft</textarea><button type="button">Reply</button></form></div></div>');
+        }""")
         self.page.locator("#actions").hover(position={"x": 4, "y": 4})
         mark = self.page.locator(".x-shot-hover-box")
         mark.wait_for(state="visible", timeout=1500)
@@ -373,7 +418,13 @@ class BrowserSmoke(unittest.TestCase):
     def test_multiselect_capture_hides_card_focus_outline_only_during_capture(self):
         self.select_redesigned_layout("/home")
         card = self.page.locator("#next-card")
-        card.evaluate("(card) => { card.tabIndex = 0; }")
+        card.evaluate("""card => {
+          card.tabIndex = 0;
+          const article = card.querySelector("article");
+          const mount = document.createElement("div");
+          card.append(mount);
+          mount.append(article);
+        }""")
         self.page.add_style_tag(content="""
             #next-card { background: #101820; border: 1px solid #536471; }
             #next-card:focus-visible { outline: 2px solid white; outline-offset: -2px; }
