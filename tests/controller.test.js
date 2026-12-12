@@ -538,6 +538,7 @@ test("multi-selected posts inside the same viewport reuse a single verified capt
   assert.equal(f.trace.filter((m) => m.type === "X_SHOT_SCROLL").length, 0);
   assert.equal(visibleCaptures, 1);
   assert.equal(f.trace.filter((m) => m.type === "X_SHOT_VERIFY").length, 1);
+  assert.deepEqual(f.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => m.dataUrl), ["frame", null]);
   assert.deepEqual(
     f.trace.filter((m) => m.type === "X_SHOT_FRAME").map((m) => [m.frame.regionIndex, m.frame.contentTop, m.frame.contentBottom]),
     [[0, 40, 160], [1, 300, 480]]

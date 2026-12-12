@@ -8,6 +8,7 @@ class XShotPngStitcher {
     this.job = {
       capture,
       canvas: null,
+      viewport: null,
       context: null,
       outputScale: null,
       sourceScale: null,
@@ -19,8 +20,20 @@ class XShotPngStitcher {
   async addFrame(dataUrl, frame) {
     const job = this.job;
     if (!job) throw new Error("截图任务不存在");
-    const image = await this.loadImage(dataUrl);
-    if (job !== this.job) throw new Error("截图任务已取消");
+    let image;
+    if (dataUrl === null) {
+      const previous = job.viewport;
+      if (!previous || previous.scrollY !== frame.scrollY ||
+          previous.viewportWidth !== frame.viewportWidth || previous.viewportHeight !== frame.viewportHeight) {
+        throw new Error("截图视口已变化，请重试");
+      }
+      image = previous.image;
+    } else {
+      job.viewport = null;
+      image = await this.loadImage(dataUrl);
+      if (job !== this.job) throw new Error("截图任务已取消");
+      if (job.capture.regions) job.viewport = { ...frame, image };
+    }
     if (!job.canvas) this.initializeCanvas(image, frame);
 
     const sourceScaleX = image.naturalWidth / frame.viewportWidth;

@@ -157,7 +157,7 @@ async function captureFrames(job, capture, addFrame, stitchReady) {
   let scrollY = capture.scrollY;
   let outputTop = 0;
   let frameCount = 0;
-  let lastSnapshot = null;
+  let lastPosition = null;
   let pendingStitch = stitchReady ?? null;
   let stitchError = null;
   const enqueueFrame = (url, frame) => {
@@ -198,8 +198,10 @@ async function captureFrames(job, capture, addFrame, stitchReady) {
 
       let position;
       let url;
-      if (unchangedViewport && lastSnapshot && Math.abs(lastSnapshot.position.scrollY - scrollY) <= 0.5) {
-        ({ position, url } = lastSnapshot);
+      if (unchangedViewport && lastPosition && Math.abs(lastPosition.scrollY - scrollY) <= 0.5) {
+        // Ordered stitch jobs retain the last multi-selection viewport. Send only the next crop.
+        position = lastPosition;
+        url = null;
       } else {
         position = frameCount === 0 && unchangedViewport && hasExplicitInset
           ? { scrollY: capture.scrollY, viewportWidth: capture.viewportWidth, viewportHeight: capture.viewportHeight }
@@ -210,7 +212,7 @@ async function captureFrames(job, capture, addFrame, stitchReady) {
             position.viewportHeight !== capture.viewportHeight) throw new Error("页面尺寸或滚动位置变化，请重试");
         url = await captureVisibleFrame(job);
         await job.page("X_SHOT_VERIFY", { position });
-        lastSnapshot = { position, url };
+        lastPosition = capture.regions ? position : null;
       }
 
       const end = snapBottom(position.scrollY, position.viewportHeight);
