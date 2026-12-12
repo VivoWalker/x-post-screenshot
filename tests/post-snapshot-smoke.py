@@ -234,6 +234,22 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual(len(post["images"]), 2)
         self.assertTrue(post["needsLoad"])
 
+    def test_batch_matches_individual_reads_and_releases_style_probes(self):
+        self.page.set_content("""<style>article {width:360px; font:15px Arial}</style>
+          <article><a href="/a/status/1"><time>1</time></a><div data-testid="tweetText">Post</div></article>
+          <article><a href="/b/status/2"><time>2</time></a><div data-testid="tweetText"><b>Reply</b></div></article>""")
+        result = self.page.evaluate("""() => {
+          const articles = [...document.querySelectorAll("article")];
+          const original = document.body.innerHTML;
+          const individual = articles.map(a => xShotReadPost(a));
+          const batch = xShotReadPosts(articles);
+          articles[1].querySelectorAll = () => { throw Error("interrupted"); };
+          let error;
+          try { xShotReadPosts(articles); } catch (e) { error = e.message; }
+          return [JSON.stringify(individual) === JSON.stringify(batch), error, original === document.body.innerHTML];
+        }""")
+        self.assertEqual(result, [True, "interrupted", True])
+
     def test_preaborted_signal_keeps_work_tab_unmodified(self):
         self.prepare_carousel(missing_last=False)
         self.snapshot()

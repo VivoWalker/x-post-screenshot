@@ -2,6 +2,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const MAX_SIDE = 16_000;
   const MAX_PIXELS = 100_000_000;
   const OUTPUT_SCALE = 2;
+  const CARD_CONCURRENCY = 4;
   const IMAGE_TIMEOUT = 12_000;
   const FONT_TIMEOUT = 5_000;
   const FONT_CACHE_NAME = "x-shot-fonts-v1";
@@ -160,9 +161,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     throw new Error("配图地址不可用");
   }
 
-  async function rasterMime(blob, allowSvg = false) {
-    const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
-    const header = String.fromCharCode(...bytes);
+  function rasterMime(header, allowSvg = false) {
     if (header.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
     if (header.startsWith("\xff\xd8\xff")) return "image/jpeg";
     if (header.startsWith("GIF87a") || header.startsWith("GIF89a")) return "image/gif";
@@ -243,13 +242,20 @@ globalThis.xShotRenderPostSnapshot = (() => {
 
   async function loadRaster(source, signal, allowSvg = false) {
     signal.throwIfAborted();
-    const url = rasterUrl(source);
-    const isRemote = url.startsWith("https://");
     const request = new AbortController();
     const abort = () => request.abort(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
     const timer = setTimeout(() => request.abort(new DOMException("配图加载超时", "TimeoutError")), IMAGE_TIMEOUT);
     try {
+      // Already encoded screenshots and video stills need no fetch/blob/base64 round trip.
+      // Only reuse canonical raster data with a matching signature. Image still validates the full file.
+      const inline = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]{16})[A-Za-z0-9+/]*={0,2}$/.exec(source);
+      if (inline && rasterMime(atob(inline[2])) === inline[1]) {
+        const image = await loadImage(source, request.signal);
+        return { dataUrl: source, width: image.naturalWidth, height: image.naturalHeight };
+      }
+      const url = rasterUrl(source);
+      const isRemote = url.startsWith("https://");
       // Keep cookies, referrers, and redirects out of extension-origin image requests.
       const response = await fetch(url, {
         credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
@@ -257,7 +263,8 @@ globalThis.xShotRenderPostSnapshot = (() => {
       if (!response.ok) throw new Error("配图请求失败");
       const blob = await response.blob();
       const svgAllowed = allowSvg && isRemote && isTwimgHost(new URL(url).hostname);
-      const mime = await rasterMime(blob, svgAllowed);
+      const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
+      const mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
       const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
       const image = await loadImage(dataUrl, request.signal);
       if (mime === "image/svg+xml") return rasterizeSvgImage(image);
@@ -567,9 +574,37 @@ globalThis.xShotRenderPostSnapshot = (() => {
 
   async function renderCardEntry(post, render, prefix, context, options = {}) {
     if (!render?.root) return null;
-    const rewrittenStyles = await Promise.all(
-      (render.styles || []).map((css) => rewriteCssText(css, context.load, context.signal, prefix))
-    );
+    const extraClasses = [];
+    const overrides = [];
+    if (options.fitParentWidth) {
+      extraClasses.push(`${prefix}-fit`);
+      overrides.push(`#xshot .${prefix}-fit{width:100%!important;max-width:100%!important;min-height:0!important;border:0!important;border-radius:0!important;}`);
+    }
+    if (options.addDivider) {
+      const rootCss = render.styles?.[render.root.s] || "";
+      if (!/border-bottom\s*:/.test(rootCss)) {
+        const dark = isDarkColor(render.background || context.background);
+        extraClasses.push(`${prefix}-divider`);
+        overrides.push(`#xshot .${prefix}-divider{border-bottom:1px solid ${dark ? "rgb(47, 51, 54)" : "rgb(239, 243, 244)"};}`);
+      }
+    }
+
+    const fonts = (render.fonts || []).map((font) => {
+      const key = `${font.family}|${font.weight}|${font.style}|${font.src}`;
+      if (!context.fontJobs.has(key)) {
+        context.fontJobs.set(key, loadFontRule(font, context.signal));
+      }
+      return context.fontJobs.get(key);
+    });
+
+    // CSS images, SVG definitions, fonts and normal images are independent.
+    const [rewrittenStyles, defs, rootEl] = await Promise.all([
+      Promise.all((render.styles || []).map((css) => rewriteCssText(css, context.load, context.signal, prefix))),
+      Promise.all((render.defs || []).map((spec) => buildDomTree(spec, prefix, context, null))),
+      buildDomTree(render.root, prefix, context, { post, extraClasses }, true),
+      Promise.all(fonts)
+    ]);
+    context.defs.push(...defs.filter(Boolean));
     rewrittenStyles.forEach((cssText, idx) => {
       if (!cssText) return;
       context.cssRules.push(`#xshot .${prefix}s${idx}{${cssText}}`);
@@ -580,41 +615,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
       if (!cssText) continue;
       context.cssRules.push(`#xshot [data-xshot-p="${prefix}_${pseudoId}"]::${kind}{${cssText}}`);
     }
-    const extraClasses = [];
-    if (options.fitParentWidth) {
-      extraClasses.push(`${prefix}-fit`);
-      context.cssRules.push(`#xshot .${prefix}-fit{width:100%!important;max-width:100%!important;min-height:0!important;border:0!important;border-radius:0!important;}`);
-    }
-    if (options.addDivider) {
-      const rootCss = rewrittenStyles[render.root.s] || "";
-      if (!/border-bottom\s*:/.test(rootCss)) {
-        const dark = isDarkColor(render.background || context.background);
-        extraClasses.push(`${prefix}-divider`);
-        context.cssRules.push(`#xshot .${prefix}-divider{border-bottom:1px solid ${dark ? "rgb(47, 51, 54)" : "rgb(239, 243, 244)"};}`);
-      }
-    }
-
-    for (const font of render.fonts || []) {
-      const key = `${font.family}|${font.weight}|${font.style}|${font.src}`;
-      if (!context.fontJobs.has(key)) {
-        context.fontJobs.set(key, loadFontRule(font, context.signal));
-      }
-    }
-
-    if (Array.isArray(render.defs)) {
-      for (const defSpec of render.defs) {
-        const defEl = await buildDomTree(defSpec, prefix, context, null);
-        if (defEl) context.defs.push(defEl);
-      }
-    }
-
-    const rootEl = await buildDomTree(
-      render.root,
-      prefix,
-      context,
-      { post, extraClasses },
-      true
-    );
+    context.cssRules.push(...overrides);
     if (!rootEl) return null;
 
     if (post.extraTranslation) {
@@ -665,13 +666,27 @@ globalThis.xShotRenderPostSnapshot = (() => {
       );
     }
 
+    // Limit simultaneous cards and preserve selection order, including CSS and SVG definitions.
+    const cards = new Array(snapshot.posts.length);
+    let next = 0;
+    async function renderNext() {
+      while (next < cards.length) {
+        signal.throwIfAborted();
+        const i = next++;
+        const post = snapshot.posts[i];
+        const local = { ...context, cssRules: [], defs: [] };
+        const card = await renderCardEntry(post, post.render, `p${i}`, local, {
+          addDivider: Boolean(snapshot.multi && i < cards.length - 1)
+        });
+        cards[i] = { card, cssRules: local.cssRules, defs: local.defs };
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CARD_CONCURRENCY, cards.length) }, renderNext));
     const cardNodes = [];
-    for (let i = 0; i < snapshot.posts.length; i++) {
-      const post = snapshot.posts[i];
-      const card = await renderCardEntry(post, post.render, `p${i}`, context, {
-        addDivider: Boolean(snapshot.multi && i < snapshot.posts.length - 1)
-      });
+    for (const { card, cssRules, defs } of cards) {
       if (card) cardNodes.push(card);
+      context.cssRules.push(...cssRules);
+      context.defs.push(...defs);
     }
     if (!cardNodes.length) throw new Error("没有可截图的帖子内容");
 

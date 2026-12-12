@@ -31,6 +31,28 @@ test("late image decode cannot allocate into a replacement stitch job", async ()
   })()`, ctx).then(() => assert.fail("accepted stale frame"), (e) => assert.match(e.message, /取消/));
 });
 
+test("repeated crops decode once and never reuse another viewport or job", async () => {
+  const draws = [];
+  const ctx = context({ document: { createElement: () => ({
+    getContext: () => ({ fillRect() {}, drawImage: (image, x, y) => draws.push([image.id, x, y]) })
+  }) } });
+  const stitch = new ctx.XShotPngStitcher();
+  let decodes = 0;
+  stitch.loadImage = async () => ({ id: ++decodes, naturalWidth: 120, naturalHeight: 400 });
+  const regions = [10, 100, 430].map((top, i) => ({ left: i, top, width: 80, height: 50 }));
+  const capture = { width: 80, height: 150, regions };
+  const crop = (i, scrollY) => ({ regionIndex: i, scrollY, viewportWidth: 120, viewportHeight: 400,
+    contentBottom: regions[i].top + 50, outputTop: i * 50 });
+  stitch.begin(capture);
+  await stitch.addFrame("first", crop(0, 0));
+  await stitch.addFrame(null, crop(1, 0));
+  await assert.rejects(stitch.addFrame(null, crop(2, 400)), /视口/);
+  await stitch.addFrame("second", crop(2, 400));
+  assert.deepEqual(draws, [[1, 0, 10], [1, 1, 100], [2, 2, 30]]);
+  stitch.begin(capture);
+  await assert.rejects(stitch.addFrame(null, crop(2, 400)), /视口/);
+});
+
 test("size threshold requests one stop; oversized final flush cannot produce a download", () => {
   const ctx = context();
   const threshold = 38_000_000;

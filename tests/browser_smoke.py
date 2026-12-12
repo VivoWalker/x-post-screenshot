@@ -172,10 +172,50 @@ class BrowserSmoke(unittest.TestCase):
         }""")
         self.assertEqual(result, {"scroll": 500, "selected": "chosen reply", "locked": False, "capture": False})
 
+    def test_background_transport_keeps_fallback_assets_only_when_needed(self):
+        for needs_load in (False, True):
+            with self.subTest(needs_load=needs_load):
+                self.page.evaluate("""async pending => {
+                  const canvas = document.createElement("canvas");
+                  canvas.getContext("2d").fillRect(0, 0, 50, 50);
+                  window.src = canvas.toDataURL();
+                  document.querySelector("main").innerHTML = '<article><a href="/b/status/2"><time>2</time></a>' +
+                    '<div data-testid="tweetText">visible text' +
+                    (pending ? '<button data-testid="tweetTextShowMore">Show more</button>' : '') +
+                    '</div><a href="/b/status/2/photo/1"><img src="' + src + '"></a></article>';
+                  await document.querySelector("img").decode();
+                }""", needs_load)
+                if not needs_load:
+                    self.script("post-snapshot.js")
+                    self.script("content.js")
+                self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+                self.page.locator("article").click()
+                result = self.page.evaluate("""async () => {
+                  const post = selection.snapshot.posts[0];
+                  complete({ok:true});
+                  return [post.needsLoad, JSON.stringify(post.render).includes(src),
+                          post.images.some(image => image.src === src)];
+                }""")
+                self.assertEqual(result, [needs_load, True, needs_load])
+
     def test_work_tab_reads_the_parent_chain_in_order(self):
         self.script("post-snapshot.js")
         self.script("content.js")
         result = self.page.evaluate("respond({type:'X_SHOT_READ_WORK_POST',postId:'2',includeParents:true})")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([post["id"] for post in result["posts"]], ["1", "2"])
+
+    def test_work_tab_waits_for_thread_images_together(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.waiting = [];
+          window.xShotWaitForCardImages = article =>
+            new Promise(resolve => waiting.push([article.id, resolve]));
+          window.readPosts = respond({type:'X_SHOT_READ_WORK_POST',postId:'2',includeParents:true});
+        }""")
+        self.assertEqual(self.page.evaluate("waiting.map(([id]) => id)"), ["parent", "reply"])
+        result = self.page.evaluate("waiting.reverse().forEach(([,done]) => done()); readPosts")
         self.assertTrue(result["ok"], result)
         self.assertEqual([post["id"] for post in result["posts"]], ["1", "2"])
 
