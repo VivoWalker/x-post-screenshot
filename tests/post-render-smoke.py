@@ -118,6 +118,61 @@ class PostRenderSmoke(unittest.TestCase):
             "scanColors": scan_colors, "scanX": scan_x,
         })
 
+    def test_parallel_card_assets_are_deduplicated_and_keep_order(self):
+        colors = [(185, 50, 81), (55, 61, 185), (120, 155, 26), (14, 183, 148), (220, 110, 72)]
+        # Hold the first requests until their peers start. Resolve in reverse order.
+        result = self.page.evaluate("""async ({photos, base}) => {
+          const requests = [];
+          const waiters = [];
+          const original = window.fetch;
+          let peak = 0;
+          let active = 0;
+          window.fetch = async (url, options) => {
+            requests.push(url);
+            peak = Math.max(peak, ++active);
+            await new Promise(resolve => waiters.push(resolve));
+            active--;
+            return original(photos[Number(url.split("?")[1])] || photos[0], options);
+          };
+          const posts = photos.map((_, i) => ({render: {
+            width: 100, styles: ['display:block;background-image:url("' + base + '?shared")', 'display:block'],
+            root: {t:"article", s:0, c:[{t:"img", s:1, m:1, a:{src:base + "?" + i}}]}
+          }}));
+          try {
+            const work = xShotRenderPostSnapshot({posts, dpr:1});
+            const release = () => waiters.splice(0).reverse().forEach(resolve => resolve());
+            const timer = setInterval(release, 15);
+            let output;
+            try { output = await work; } finally { clearInterval(timer); }
+            const bitmap = await createImageBitmap(output.blob);
+            const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+            ctx.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            return {peak, requests, rows: posts.map((_,i) =>
+              [...ctx.getImageData(10, i*20+10, 1, 1).data].slice(0,3))};
+          } finally {
+            window.fetch = original;
+          }
+        }""", {"photos": [image_data(100, [(20, c)]) for c in colors], "base": PHOTO})
+        self.assertEqual(result["rows"], [list(c) for c in colors])
+        self.assertEqual(len(result["requests"]), len(colors) + 1)
+        self.assertGreaterEqual(result["peak"], 3)
+        self.assertLess(result["peak"], len(colors) + 1)
+
+    def test_inline_png_avoids_fetch_and_spoofed_data_is_rejected(self):
+        color = (43, 112, 189)
+        self.page.evaluate("""() => {
+          const original = window.fetch;
+          window.inlineRequests = 0;
+          window.fetch = (...args) => { window.inlineRequests++; return original(...args); };
+        }""")
+        image = image_data(60, [(32, color)])
+        rendered = self.render([post(images=[{"src": image}])], scan_colors=[color])
+        self.assertGreater(rendered["spans"][0]["size"], 0)
+        self.assertEqual(self.page.evaluate("inlineRequests"), 0)
+        with self.assertRaisesRegex(Exception, "配图"):
+            self.render([post(images=[{"src": "data:image/png;base64,PHN2ZyB3aWR0aD0nMTAnLz4="}])])
+
     def test_link_card_only_post_preserves_preview_and_title_clamp(self):
         cover_color, footer_color = (33, 133, 211), (29, 175, 126)
         self.page.route(CARD_PHOTO, lambda route: route.fulfill(

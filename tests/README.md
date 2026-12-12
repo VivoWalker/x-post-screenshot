@@ -20,6 +20,8 @@ python tests/post-render-smoke.py
 
 [性能、历史回归与不变量审计](audit.md)包含选帖基准命令、属性测试覆盖和已复现的反例。
 
+运行 `python tests/png_bench.py --base e99dc81 --samples 5` 可对比后台 PNG 性能。脚本使用本地样例模拟图片请求，分别测量 DOM 读取和读取到 PNG 编码完成的中位耗时，并核对新旧输出尺寸与 RGBA 像素哈希。计时不包含扩展消息和剪贴板写入。
+
 ## 桌面浏览器验收
 
 | 场景 | 执行步骤 | 验收结果 |

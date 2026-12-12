@@ -230,10 +230,11 @@
 
   function imageUrl(image) {
     if (!image) return "";
+    const src = assetUrl(image.getAttribute("data-src")) || assetUrl(image.currentSrc) || assetUrl(image.getAttribute("src"));
+    if (src) return src;
     const srcset = image.getAttribute("srcset") || image.closest("picture")?.querySelector("source[srcset]")?.getAttribute("srcset");
     const srcsetUrl = srcset?.trim().split(/\s+/)[0].replace(/,$/, "");
-    return [image.getAttribute("data-src"), image.currentSrc, image.getAttribute("src"), srcsetUrl]
-      .map(assetUrl).find(Boolean) || "";
+    return assetUrl(srcsetUrl);
   }
 
   function quoteFrame(root) {
@@ -1120,7 +1121,7 @@
       return idx;
     }
 
-    const defaultReader = createDefaultStyleReader();
+    const defaultReader = options.batch?.reader || createDefaultStyleReader();
     let rootNode = null;
     const defs = [];
     try {
@@ -1303,7 +1304,7 @@
         }
       }
     } finally {
-      defaultReader.dispose();
+      if (!options.batch) defaultReader.dispose();
     }
 
     if (!rootNode) return null;
@@ -1316,7 +1317,7 @@
       styles,
       pseudos,
       defs,
-      fonts: collectUsedFonts(usedFamilies)
+      fonts: options.batch ? options.batch.fonts(usedFamilies) : collectUsedFonts(usedFamilies)
     };
   }
 
@@ -1374,6 +1375,26 @@
 
   function xShotReadPost(article, options = {}) {
     return readCard(article, undefined, true, options).post;
+  }
+
+  // Share UA style probes and stylesheet scans only within one synchronous selection.
+  function xShotReadPosts(articles, options = {}) {
+    if (articles.length < 2) return articles.map((article) => xShotReadPost(article, options));
+    const byFamily = new Map();
+    const batch = {
+      reader: createDefaultStyleReader(),
+      fonts(families) {
+        const key = JSON.stringify([...families].sort());
+        if (!byFamily.has(key)) byFamily.set(key, collectUsedFonts(families));
+        return byFamily.get(key);
+      }
+    };
+    try {
+      const shared = { ...options, batch };
+      return articles.map((article) => xShotReadPost(article, shared));
+    } finally {
+      batch.reader.dispose();
+    }
   }
 
   function pause(milliseconds, signal) {
@@ -1727,7 +1748,7 @@
   }
 
   Object.assign(globalThis, {
-    xShotReadPost, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotReadPost, xShotReadPosts, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
     xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();
