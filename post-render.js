@@ -5,7 +5,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const IMAGE_TIMEOUT = 12_000;
   const FONT_TIMEOUT = 5_000;
   const FONT_CACHE_NAME = "x-shot-fonts-v1";
-  const MAX_FONT_CACHE_ENTRIES = 24;
+  const MAX_FONT_CACHE_ENTRIES = 48;
   const fontRuleCache = new Map();
   const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const METRIC_LABELS = new Map([
@@ -653,14 +653,15 @@ globalThis.xShotRenderPostSnapshot = (() => {
       signal,
       background,
       cssRules: [
-        `#xshot{margin:0;padding:${pad}px;box-sizing:border-box;display:flex;flex-direction:column;width:${sheetWidth + pad * 2}px;background:${sanitizeCssDeclarations(outerBg)};color:rgb(0,0,0);direction:ltr;}`
+        `#xshot{margin:0;padding:${pad}px;box-sizing:border-box;display:flex;flex-direction:column;width:${sheetWidth + pad * 2}px;background:${sanitizeCssDeclarations(outerBg)};color:rgb(0,0,0);direction:ltr;}`,
+        "#xshot *::-webkit-scrollbar{display:none!important;}"
       ],
       defs: [],
       fontJobs: new Map()
     };
     if (snapshot.cardPadding) {
       context.cssRules.push(
-        `#xshot .x-shot-card-frame{display:flex;flex-direction:column;width:100%;border-radius:16px;overflow:hidden;border:1px solid ${sheetDark ? "rgb(47, 51, 54)" : "rgb(207, 217, 222)"};background:${sanitizeCssDeclarations(background)};}`
+        `#xshot .x-shot-card-frame{display:flex;flex-direction:column;width:100%;border-radius:16px;overflow:hidden;box-shadow:0 0 0 1px ${sheetDark ? "rgb(47, 51, 54)" : "rgb(207, 217, 222)"};background:${sanitizeCssDeclarations(background)};}`
       );
     }
 

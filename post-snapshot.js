@@ -12,6 +12,7 @@
   const MORE_LABEL = /^(?:show more|read more|显示更多|顯示更多|展开全文|展開全文|查看更多|もっと見る|続きを読む|더 보기|ver más|voir plus|mehr anzeigen)$/i;
   const PHOTO = '[data-testid="tweetPhoto"], [data-slot="post-media-item"]';
   const VIDEO = '[data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"]';
+  const LINK_PREVIEW = '[data-testid="card.wrapper"]';
   const MEDIA_LINK = 'a[href*="/photo/"], a[href*="/video/"]';
   const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const HIDDEN = '[hidden], [aria-hidden="true"], .sr-only, .visually-hidden';
@@ -46,7 +47,7 @@
   ];
   const COUNT = /\p{Nd}+(?:[.,'’\u00a0\u202f ]\p{Nd}+)*(?:[ \u00a0\u202f]?(?:[KMB](?![\p{L}\p{N}])|万|萬|億|亿|천|만))?/iu;
   const WORK_TIMEOUT = 8000;
-  const MAX_FONTS = 10;
+  const MAX_FONTS = 24;
   const MAX_DEFS = 50;
 
   const INHERITED_PROPS = new Set([
@@ -98,7 +99,8 @@
     "border-start-start-radius", "border-start-end-radius",
     "border-end-start-radius", "border-end-end-radius",
     "contain-intrinsic-inline-size", "contain-intrinsic-block-size",
-    "overflow-inline", "overflow-block", "page", "orphans", "widows", "speak",
+    "overflow-inline", "overflow-block", "scrollbar-color", "scrollbar-gutter",
+    "page", "orphans", "widows", "speak",
     "cursor", "pointer-events", "user-select", "touch-action", "caret-color",
     "resize", "will-change", "content-visibility", "timeline-scope",
     "position-anchor", "position-area", "position-try-fallbacks", "position-try-order",
@@ -107,7 +109,7 @@
   ]);
 
   const SKIP_PREFIXES = [
-    "--", "animation-", "transition-", "scroll-", "overscroll-", "scrollbar-",
+    "--", "animation-", "transition-", "scroll-", "overscroll-",
     "contain", "view-transition-", "anchor-", "break-", "math-", "ruby-",
     "font-synthesis-"
   ];
@@ -140,11 +142,24 @@
     }
   }
 
+  function findStandaloneWrapper(article, selector) {
+    const wrapper = article?.parentElement?.closest?.(selector);
+    if (!wrapper || wrapper.closest?.("article") || wrapper.matches?.("main")) return null;
+    const row = article.closest?.('[data-testid="cellInnerDiv"], li, main');
+    if (row && wrapper.contains && !row.contains(wrapper)) return null;
+    for (const post of wrapper.querySelectorAll?.("article") || []) {
+      if (!article.contains?.(post)) return null;
+    }
+    return wrapper;
+  }
+
   function postLinkWrapper(article) {
     if (typeof xShotPostLink === "function") return xShotPostLink(article);
-    const parent = article?.parentElement;
-    if (!parent?.matches('[role="link"][data-href]:not([data-slot="embedded-tweet-frame"])')) return null;
-    return statusIdFromHref(parent.getAttribute("data-href")) ? parent : null;
+    const link = findStandaloneWrapper(
+      article,
+      '[role="link"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"]), [role="article"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"])'
+    );
+    return statusIdFromHref(link?.getAttribute("data-href")) ? link : null;
   }
 
   function readArticleId(article) {
@@ -162,10 +177,9 @@
     if (!article) return article;
     if (typeof xShotPostBox === "function") return xShotPostBox(article);
     const postLink = postLinkWrapper(article);
-    if (postLink) return postLink;
-    const parent = article.parentElement;
-    if (parent?.matches(".px-horizontal.py-vertical") && parent.children.length === 1) return parent;
-    return article;
+    const padded = findStandaloneWrapper(article, ".px-horizontal.py-vertical");
+    if (padded && (!postLink || padded.contains?.(postLink))) return padded;
+    return postLink || article;
   }
 
   function isAllowedAssetHost(hostname) {
@@ -468,7 +482,16 @@
     }
     const baseProbe = document.createElement("div");
     baseProbe.style.cssText = "all:initial;display:block;direction:ltr;unicode-bidi:normal;";
-    root.append(baseProbe);
+    const inheritProbe = document.createElement("div");
+    inheritProbe.style.cssText = [
+      "all:initial", "display:block", "direction:ltr", "unicode-bidi:normal",
+      "color:rgb(1, 2, 3)", "-webkit-text-fill-color:rgb(1, 2, 3)",
+      "font-family:__xshot_probe__", "font-size:23px", "font-weight:700", "font-style:italic",
+      "line-height:37px", "letter-spacing:3px", "word-spacing:5px",
+      "text-transform:uppercase", "text-indent:7px", "text-align:right",
+      "text-shadow:1px 1px 0px rgb(1, 2, 3)", "white-space:pre"
+    ].join(";");
+    root.append(baseProbe, inheritProbe);
     const mount = document.body || document.documentElement;
     mount.append(host);
 
@@ -479,6 +502,19 @@
       baseValues[prop] = baseComputed.getPropertyValue(prop);
     }
 
+    const inheritSpan = document.createElement("span");
+    inheritProbe.append(inheritSpan);
+    const inheritBaseComputed = getComputedStyle(inheritSpan);
+    const supportsCssInheritance = inheritBaseComputed.getPropertyValue("color") === "rgb(1, 2, 3)" &&
+      inheritBaseComputed.getPropertyValue("line-height") === "37px";
+    const inheritBaseValues = Object.create(null);
+    if (supportsCssInheritance) {
+      for (const prop of visualProps) {
+        if (INHERITED_PROPS.has(prop)) inheritBaseValues[prop] = inheritBaseComputed.getPropertyValue(prop);
+      }
+    }
+    inheritSpan.remove();
+
     const cache = new Map();
     const svgWrapper = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     root.append(svgWrapper);
@@ -487,6 +523,7 @@
       const key = (isSvg ? "svg:" : "") + tag;
       if (cache.has(key)) return cache.get(key);
       let el;
+      let inheritEl = null;
       if (isSvg) {
         el = document.createElementNS("http://www.w3.org/2000/svg", tag);
         if (tag === "svg") root.append(el);
@@ -494,14 +531,21 @@
       } else {
         el = document.createElement(tag);
         baseProbe.append(el);
+        if (supportsCssInheritance) {
+          inheritEl = document.createElement(tag);
+          inheritProbe.append(inheritEl);
+        }
       }
       const computed = getComputedStyle(el);
+      const inheritComputed = inheritEl ? getComputedStyle(inheritEl) : null;
       const values = Object.create(null);
       const uaOverridden = new Set();
       for (const prop of visualProps) {
         const val = computed.getPropertyValue(prop);
         values[prop] = val;
-        if (INHERITED_PROPS.has(prop) && !isSvg && val !== baseValues[prop]) {
+        if (!isSvg && INHERITED_PROPS.has(prop) &&
+            (val !== baseValues[prop] ||
+             (inheritComputed && inheritComputed.getPropertyValue(prop) !== inheritBaseValues[prop]))) {
           uaOverridden.add(prop);
         }
       }
@@ -566,10 +610,49 @@
         const tag = child.tagName?.toUpperCase();
         if (SKIP_TAGS.has(tag) || tag === "SVG" || tag === "VIDEO" || tag === "CANVAS") continue;
         if (child.matches?.(TRANSIENT_EXCLUDE)) continue;
+        const pos = getComputedStyle(child).position;
+        if (pos === "absolute" || pos === "fixed") continue;
         if (child.textContent && /\S/.test(child.textContent)) return true;
       }
     }
     return false;
+  }
+
+  function contentBoxHeight(rect, values) {
+    return Math.max(0, rect.height -
+      (parseFloat(values["padding-top"] || 0) || 0) - (parseFloat(values["padding-bottom"] || 0) || 0) -
+      (parseFloat(values["border-top-width"] || 0) || 0) - (parseFloat(values["border-bottom-width"] || 0) || 0));
+  }
+
+  function measureFlowChildren(el, rect, values) {
+    const contentH = contentBoxHeight(rect, values);
+    let maxChildH = 0;
+    let hasFlowElementChild = false;
+    let hasOverflowingChild = false;
+    const visit = (nodes) => {
+      for (const child of nodes || []) {
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        if (child.tagName?.toUpperCase() === "SLOT" && typeof child.assignedNodes === "function") {
+          visit(child.assignedNodes({ flatten: true }));
+          continue;
+        }
+        if (child.matches?.(TRANSIENT_EXCLUDE)) continue;
+        const cs = getComputedStyle(child);
+        if (cs.display === "none" || cs.position === "absolute" || cs.position === "fixed") continue;
+        hasFlowElementChild = true;
+        const cr = child.getBoundingClientRect();
+        const mt = parseFloat(cs.getPropertyValue("margin-top") || 0) || 0;
+        const mb = parseFloat(cs.getPropertyValue("margin-bottom") || 0) || 0;
+        const spanH = cr.height + mt + mb;
+        if (spanH > maxChildH) maxChildH = spanH;
+        if (rect.height > 0 && spanH > contentH + 1) hasOverflowingChild = true;
+      }
+    };
+    visit(el.shadowRoot ? el.shadowRoot.childNodes : el.childNodes);
+    const lineH = parseFloat(values["line-height"]);
+    const intrinsicH = hasFlowElementChild ? maxChildH : (Number.isFinite(lineH) ? lineH : 0);
+    const hasVerticalSlack = rect.height > 0 && rect.height <= 64 && contentH > intrinsicH + 1;
+    return { hasOverflowingChild, hasVerticalSlack };
   }
 
   function appendBorderCss(decls, values, defaults) {
@@ -631,6 +714,12 @@
     const strokeWidth = values["-webkit-text-stroke-width"];
     const colRuleStyle = values["column-rule-style"];
     const textEmpStyle = values["text-emphasis-style"];
+    const lineClamp = values["-webkit-line-clamp"];
+    const isLineClamped = !isSvg && Boolean(
+      lineClamp && lineClamp !== "none" && lineClamp !== "0" &&
+      values["-webkit-box-orient"] === "vertical" &&
+      (values["overflow-y"] === "hidden" || values["overflow-y"] === "clip")
+    );
 
     for (const prop of defaultReader.visualProps) {
       if (!isSvg && SVG_ONLY_PROPS.has(prop)) continue;
@@ -663,6 +752,14 @@
 
       let val = values[prop];
       if (!val) continue;
+
+      if (prop === "display" && isLineClamped) {
+        // Chromium reports computed display:"flow-root" for display:-webkit-box; restore -webkit-box so -webkit-line-clamp stays active.
+        val = (display === "inline-block" || display === "inline-flex" || display === "-webkit-inline-box")
+          ? "-webkit-inline-box" : "-webkit-box";
+        decls.push(`display:${val}`);
+        continue;
+      }
 
       let baseline;
       if (isRoot || !parentValues || !INHERITED_PROPS.has(prop) || def.uaOverridden.has(prop)) {
@@ -700,9 +797,9 @@
         );
       }
 
-      if (!isSvg && display !== "inline") {
-        const upperTag = el.tagName.toUpperCase();
-        const isReplaced = REPLACED_TAGS.has(upperTag);
+      const upperTag = el.tagName.toUpperCase();
+      const isReplaced = !isSvg && REPLACED_TAGS.has(upperTag);
+      if (!isSvg && (display !== "inline" || isReplaced)) {
         const hasText = !isReplaced && hasVisibleFlowText(el);
         const hasBg = bgImage && bgImage !== "none";
         const hasAspect = values["aspect-ratio"] && values["aspect-ratio"] !== "auto";
@@ -738,13 +835,23 @@
           } else if (!isAbs || values["top"] === "auto" || values["bottom"] === "auto" || isReplaced) {
             if (h && h !== "auto" && h !== def.height) decls.push(`height:${h}`);
           }
-        } else if (isAbs && (values["top"] === "auto" || values["bottom"] === "auto")) {
-          if (h && h !== "auto" && h !== def.height) decls.push(`height:${h}`);
-        } else if ((overflowY === "hidden" || overflowY === "clip") && h && h !== "auto" && parseFloat(h) > 0) {
-          if (values["white-space-collapse"] === "collapse" && values["text-wrap-mode"] === "nowrap") {
+        } else if (!reflowHeight && !headerMinHeight && !isLineClamped && h && h !== "auto" && h !== def.height) {
+          const { hasOverflowingChild, hasVerticalSlack } = measureFlowChildren(el, rect, values);
+          const isFixedHeightControl = upperTag === "BUTTON" || display === "inline-flex" ||
+            (display === "flex" &&
+              (values["flex-direction"] === "row" || values["flex-direction"] === "row-reverse") &&
+              values["flex-wrap"] === "nowrap" &&
+              (values["align-items"] === "center" || values["align-items"] === "flex-end"));
+          if (hasOverflowingChild || (isFixedHeightControl && hasVerticalSlack)) {
             decls.push(`height:${h}`);
-          } else if (values["min-height"] === "0px" || values["min-height"] === "auto") {
-            decls.push(`min-height:${h}`);
+          } else if (isAbs && (values["top"] === "auto" || values["bottom"] === "auto")) {
+            decls.push(`height:${h}`);
+          } else if ((overflowY === "hidden" || overflowY === "clip") && parseFloat(h) > 0) {
+            if (values["white-space-collapse"] === "collapse" && values["text-wrap-mode"] === "nowrap") {
+              decls.push(`height:${h}`);
+            } else if (values["min-height"] === "0px" || values["min-height"] === "auto") {
+              decls.push(`min-height:${h}`);
+            }
           }
         }
       } else if (isSvg && el.localName === "svg") {
@@ -851,18 +958,53 @@
     }
   }
 
+  function normalizeFontWeight(weight) {
+    const raw = String(weight || "400").trim().toLowerCase();
+    if (!raw || raw === "normal") return "400";
+    if (raw === "bold") return "700";
+    return raw;
+  }
+
+  function normalizeUnicodeRange(range) {
+    return String(range || "")
+      .toUpperCase()
+      .replace(/\s+/g, "")
+      .replace(/([+-])0+([0-9A-F])/g, "$1$2");
+  }
+
+  function fontWeightMatches(faceWeight, ruleWeight) {
+    if (faceWeight === ruleWeight) return true;
+    const parts = ruleWeight.split(/\s+/).map(Number);
+    const fw = Number(faceWeight);
+    return parts.length === 2 && Number.isFinite(fw) && Number.isFinite(parts[0]) &&
+      Number.isFinite(parts[1]) && fw >= parts[0] && fw <= parts[1];
+  }
+
   function collectUsedFonts(usedFamilies) {
     if (!usedFamilies.size) return [];
     const loadedFamilies = new Set();
+    const loadedFaces = new Map();
     try {
       for (const face of document.fonts || []) {
-        if (face.status === "loaded" && face.family) {
-          loadedFamilies.add(face.family.trim().replace(/^["']|["']$/g, "").toLowerCase());
-        }
+        if (face.status !== "loaded" || !face.family) continue;
+        const lower = face.family.trim().replace(/^["']|["']$/g, "").toLowerCase();
+        if (!lower) continue;
+        loadedFamilies.add(lower);
+        const list = loadedFaces.get(lower) || [];
+        list.push({
+          hasWeight: Boolean(face.weight),
+          weight: normalizeFontWeight(face.weight),
+          style: String(face.style || "normal").trim().toLowerCase(),
+          hasRange: Boolean(face.unicodeRange),
+          unicodeRange: normalizeUnicodeRange(face.unicodeRange)
+        });
+        loadedFaces.set(lower, list);
       }
     } catch { /* document.fonts unavailable */ }
 
-    const fonts = [];
+    const tier1 = [];
+    const tier2 = [];
+    const tier3 = [];
     const seen = new Set();
     const urlPattern = /url\(\s*["']?([^"')\s]+)["']?\s*\)(?:\s*format\(\s*["']?([^"')\s]+)["']?\s*\))?/gi;
     try {
@@ -906,22 +1048,40 @@
             const key = `${lower}|${weight}|${style}|${pickedUrl}`;
             if (seen.has(key)) continue;
             seen.add(key);
-            fonts.push({ family, src: pickedUrl, format: pickedFormat, weight, style, unicodeRange });
-            if (fonts.length >= MAX_FONTS) return true;
+
+            const fontEntry = { family, src: pickedUrl, format: pickedFormat, weight, style, unicodeRange };
+            if (!loadedFamilies.size) {
+              tier2.push(fontEntry);
+              continue;
+            }
+            const faces = loadedFaces.get(lower) || [];
+            const normW = normalizeFontWeight(weight);
+            const normS = String(style).trim().toLowerCase();
+            const normR = normalizeUnicodeRange(unicodeRange);
+            const matchedStyleWeight = faces.filter((f) =>
+              (!f.hasWeight || fontWeightMatches(f.weight, normW)) && f.style === normS);
+            if (matchedStyleWeight.some((f) =>
+              !normR || !f.hasRange || f.unicodeRange === "U+0-10FFFF" || f.unicodeRange === normR)) {
+              tier1.push(fontEntry);
+            } else if (matchedStyleWeight.length) {
+              tier2.push(fontEntry);
+            } else if (faces.every((f) => !f.hasWeight)) {
+              tier3.push(fontEntry);
+            }
           } else if (rule.cssRules) {
-            if (visitRules(rule.cssRules, base)) return true;
+            visitRules(rule.cssRules, base);
           }
         }
-        return false;
       }
 
       for (const sheet of document.styleSheets || []) {
         let rules;
         try { rules = sheet.cssRules; } catch { continue; }
-        if (visitRules(rules, sheet.href || location.href)) return fonts;
+        visitRules(rules, sheet.href || location.href);
       }
     } catch { /* stylesheet enumeration failed */ }
-    return fonts;
+    if (tier1.length || tier2.length) return [...tier1, ...tier2].slice(0, MAX_FONTS);
+    return tier3.slice(0, MAX_FONTS);
   }
 
   function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article), options = {}, galleries = null) {
@@ -934,7 +1094,7 @@
     const engagementBars = options.hideMetrics && typeof xShotEngagementBars === "function"
       ? new Set(xShotEngagementBars(article)) : null;
     const reflowTargets = galleries ? [...galleries.keys()] : [];
-    if (composer?.getClientRects().length) reflowTargets.push(composer);
+    if (composer) reflowTargets.push(composer);
     if (engagementBars) {
       for (const bar of engagementBars) {
         if (bar.getClientRects().length) reflowTargets.push(bar);
@@ -1147,7 +1307,8 @@
     }
 
     if (!rootNode) return null;
-    const computedWidth = Math.ceil(cardRect.width) || Math.ceil(parseFloat(getComputedStyle(cardBox).width) || 0) || 600;
+    const computedWidth = (cardRect.width > 0 ? Math.round(cardRect.width * 100) / 100 : 0) ||
+      Math.ceil(parseFloat(getComputedStyle(cardBox).width) || 0) || 600;
     return {
       width: computedWidth,
       background,
@@ -1161,6 +1322,10 @@
 
   function findReplyComposer(article) {
     return typeof xShotReplyComposer === "function" ? xShotReplyComposer(article, resolvePostBox(article)) : null;
+  }
+
+  function hasPostContent(post, hasLinkPreview) {
+    return Boolean(post.text || post.images.length || post.quote || hasLinkPreview);
   }
 
   function readCard(root, frame, withRender = !frame, options = {}) {
@@ -1185,7 +1350,9 @@
     const entries = readMedia(own, root, id);
     const images = mediaImages(entries);
     const quote = embedded && readCard(embedded.matches("article") ? embedded : embedded.querySelector("article") || embedded, embedded, false);
-    const emptyBody = !text && !images.length && !quote;
+    const hasLinkPreview = !text && !images.length && !quote && own(LINK_PREVIEW).some((node) =>
+      node.getClientRects().length && !node.closest(`${HIDDEN}, [aria-busy="true"]`) &&
+      (compactText(node) || backgroundImage(node) || Array.from(node.querySelectorAll("img")).some(imageUrl)));
     const reply = Boolean(own(REPLY_CONTEXT)[0]) || Boolean(body && own("div[dir]").some((node) =>
       !node.contains(body) && (node.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING) &&
       node.querySelector("a[href]") && REPLY_LABEL.test(compactText(node))));
@@ -1193,10 +1360,12 @@
       id, ...readAuthor(own, body, permalink), text, translation: readText(translationBody), time,
       metrics: !frame && options.hideMetrics ? [] : readMetrics(own), images,
       quote: quote?.post || null,
-      needsLoad: Boolean(more || emptyBody || entries.some((entry) => !entry.src || entry.scroller)),
       reply
     };
-    const card = { root, embedded, post, more, quote, entries, readEntries: () => readMedia(own, root, id) };
+    post.needsLoad = Boolean(
+      more || !hasPostContent(post, hasLinkPreview) || entries.some((entry) => !entry.src || entry.scroller)
+    );
+    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id) };
     if (!frame && withRender) {
       post.render = captureCardRender(article || root, embedded, composer, options, mountedGalleryReplacements(card));
     }
@@ -1483,7 +1652,9 @@
     const images = mediaImages([...photos, ...(initial?.post.images || [])]);
     const quote = card.quote ? await completeMedia(card.quote, initial?.quote, deadline, signal, expansions) : initial?.post.quote || null;
     signal.throwIfAborted();
-    return { ...card.post, images, quote, needsLoad: incomplete || (!card.post.text && !images.length && !quote) };
+    const post = { ...card.post, images, quote };
+    post.needsLoad = incomplete || !hasPostContent(post, card.hasLinkPreview);
+    return post;
   }
 
   async function xShotLoadPost(article, signal, options = {}) {
@@ -1516,12 +1687,12 @@
       for (let depth = 0; cardAtDepth(card, depth) && performance.now() < deadline; depth++) {
         const current = cardAtDepth(card, depth);
         const missing = current.entries.find((entry) => !entry.src && !entry.scroller);
-        if (!missing && (current.post.text || current.post.quote || current.post.images.length)) continue;
+        if (!missing && hasPostContent(current.post, current.hasLinkPreview)) continue;
         (missing?.node || current.root).scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
         await waitForMediaChange(current.root, () => {
           card = refresh();
           const next = cardAtDepth(card, depth);
-          return Boolean(next && (next.post.text || next.post.quote || next.post.images.length) &&
+          return Boolean(next && hasPostContent(next.post, next.hasLinkPreview) &&
             !next.entries.some((entry) => !entry.src && !entry.scroller));
         }, Math.min(900, Math.max(0, deadline - performance.now())), signal);
         card = refresh();
