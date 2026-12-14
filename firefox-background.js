@@ -57,13 +57,14 @@ installCaptureController(async (job, selection, snapshot) => {
 async function firefoxSelectionOptions() {
   const storage = (globalThis.browser ?? chrome).storage?.local;
   const settings = storage ? await storage.get([
-    "backgroundPng", "outputAction", "hideMetrics", "cardPadding", "exportScale"
+    "backgroundPng", "outputAction", "hideMetrics", "cardPadding", "galleryLayout", "exportScale"
   ]) : {};
   return {
     backgroundPng: settings.backgroundPng !== false,
     recordMp4: false,
     outputAction: ["copy", "download", "both"].includes(settings.outputAction) ? settings.outputAction : "copy",
     hideMetrics: settings.hideMetrics === true,
+    galleryLayout: settings.galleryLayout === "original" ? "original" : "smart",
     cardPadding: settings.cardPadding === true,
     exportScale: ["auto", "1", "2", "3"].includes(settings.exportScale) ? settings.exportScale : "auto"
   };

@@ -357,7 +357,7 @@
       seen.add(node);
       const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || imageSrc || backgroundImage(node);
       const alt = image?.alt?.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
-      entries.push({ node, src, alt, slot: permalink?.slot, scroller: horizontalScroller(node, root) });
+      entries.push({ node, src, alt, width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root) });
     }
     return entries;
   }
@@ -1094,6 +1094,13 @@
     const headerHeights = measureAuthorHeaderHeights(cardBox);
     const engagementBars = options.hideMetrics && typeof xShotEngagementBars === "function"
       ? new Set(xShotEngagementBars(article)) : null;
+    if (options.galleryLayout !== "original") {
+      for (const link of article.querySelectorAll('a[href*="/photo/1"]')) {
+        if (composer?.contains(link) || link.closest(HIDDEN) || horizontalScroller(link, article)) continue;
+        const items = xShotLargePhotoGrid(link);
+        if (items) (galleries ??= new Map()).set(link.parentElement, items);
+      }
+    }
     const reflowTargets = galleries ? [...galleries.keys()] : [];
     if (composer) reflowTargets.push(composer);
     if (engagementBars) {
@@ -1135,7 +1142,7 @@
         if (node === composer || SKIP_TAGS.has(upperTag) || engagementBars?.has(node)) return null;
         if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
         const gallery = galleries?.get(node);
-        if (gallery) return carouselGallerySpec(gallery, internStyle);
+        if (gallery) return carouselGallerySpec(gallery, internStyle, options.galleryLayout);
 
         const isSvg = inSvg || node.namespaceURI === "http://www.w3.org/2000/svg" || upperTag === "SVG";
         const tag = isSvg ? node.localName : node.tagName.toLowerCase();
@@ -1584,6 +1591,27 @@
     return Math.abs(end - scroller.scrollWidth) <= gap ? items : null;
   }
 
+  // Only replace a complete, photo-only grid. Never absorb an author, quote or controls.
+  function xShotLargePhotoGrid(link) {
+    const grid = link.parentElement;
+    if (!grid || grid.children.length < 5 || getComputedStyle(grid).display !== "grid" ||
+        grid.scrollWidth > grid.clientWidth + 4 || grid.querySelector("video, button, time, article") ||
+        grid.textContent.trim()) return null;
+    const id = mediaPermalink(link)?.id;
+    if (!id) return null;
+    const items = [];
+    for (const child of grid.children) {
+      if (!child.matches(MEDIA_LINK)) return null;
+      const ref = mediaPermalink(child);
+      const image = child.querySelector("img");
+      const src = imageUrl(image);
+      if (ref?.id !== id || ref.slot !== "photo/" + (items.length + 1) ||
+          !src || !image.complete || !image.naturalWidth || !image.naturalHeight) return null;
+      items.push({ src, alt: image.alt, width: image.naturalWidth, height: image.naturalHeight });
+    }
+    return items;
+  }
+
   function mountedGalleryReplacements(card) {
     const replacements = new Map();
     for (let current = card; current; current = current.quote) {
@@ -1610,7 +1638,66 @@
     return replacements;
   }
 
-  function carouselGallerySpec(items, styleIndex) {
+  // Partition contiguous images into rows with similar total aspect ratios.
+  // At a fixed gallery width this keeps row heights close without cropping.
+  function smartGallerySpec(items, styleIndex) {
+    const n = items.length;
+    const ratios = items.map((item) => {
+      const image = item.width && item.height ? null : item.node?.querySelector?.("img");
+      const width = item.width || image?.naturalWidth;
+      const height = item.height || image?.naturalHeight;
+      return width && height ? Math.min(3, Math.max(0.4, width / height)) : 1;
+    });
+    const columns = n === 4 ? 2 : n <= 9 ? 3 : n <= 16 ? 4 : 5;
+    const total = ratios.reduce((a, b) => a + b, 0);
+    const rows = n === 3 && ratios[0] >= ratios[1] + ratios[2] ? 2 : Math.ceil(n / columns);
+    const target = total / rows;
+    const breaks = [];
+    let costs = [0];
+    for (let row = 1; row <= rows; row++) {
+      const next = [];
+      const starts = [];
+      const min = n === 3 ? 1 : 2;
+      const low = Math.max(row * min, n - (rows - row) * columns);
+      const high = Math.min(row * columns, n - (rows - row) * min);
+      for (let end = low; end <= high; end++) {
+        let sum = 0;
+        for (let start = end - 1; start >= Math.max(0, end - columns); start--) {
+          sum += ratios[start];
+          if (end - start < min || costs[start] === undefined) continue;
+          const cost = costs[start] + (sum - target) ** 2;
+          if (cost <= (next[end] ?? Infinity)) {
+            starts[end] = start;
+            next[end] = cost;
+          }
+        }
+      }
+      breaks.push(starts);
+      costs = next;
+    }
+
+    const groups = [];
+    let end = n;
+    for (let row = rows - 1; row >= 0; row--) {
+      const start = breaks[row][end];
+      const tracks = ratios.slice(start, end).map((r) => `minmax(0,${r}fr)`).join(" ");
+      groups.push({
+        t: "div", s: styleIndex(`display:grid;grid-template-columns:${tracks};gap:2px;width:100%`),
+        c: items.slice(start, end).map((item, i) => ({
+          t: "img", m: 1, a: { src: item.src, alt: item.alt || "帖子图片" },
+          s: styleIndex("display:block;min-width:0;width:100%;height:auto;max-height:none;object-fit:contain;aspect-ratio:" + ratios[start + i])
+        }))
+      });
+      end = start;
+    }
+    return {
+      t: "div", c: groups.reverse(),
+      s: styleIndex("display:flex;flex-direction:column;gap:2px;width:100%;margin-top:12px;overflow:hidden;border-radius:16px;direction:ltr")
+    };
+  }
+
+  function carouselGallerySpec(items, styleIndex, layout) {
+    if (layout !== "original" && items.length >= 2) return smartGallerySpec(items, styleIndex);
     const galleryStyle = [
       "display:grid",
       `grid-template-columns:${items.length === 1 ? "minmax(0,1fr)" : "repeat(2,minmax(0,1fr))"}`,
@@ -1636,7 +1723,7 @@
     }) };
   }
 
-  function buildTemporaryGallery(items) {
+  function buildTemporaryGallery(items, layout) {
     function create(spec) {
       const element = document.createElement(spec.t);
       element.style.cssText = spec.s;
@@ -1647,7 +1734,7 @@
       if (spec.c) element.append(...spec.c.map(create));
       return element;
     }
-    return create(carouselGallerySpec(items, (css) => css));
+    return create(carouselGallerySpec(items, (css) => css, layout));
   }
 
   async function completeMedia(card, initial, deadline, signal, expansions) {
@@ -1724,7 +1811,7 @@
         if (!scroller.isConnected || !card.root.contains(root)) continue;
         const mediaBlock = xShotCarouselMediaBlock(scroller, root);
         if (!mediaBlock) continue;
-        const gallery = buildTemporaryGallery(items);
+        const gallery = buildTemporaryGallery(items, options.galleryLayout);
         const hadVideo = Boolean(mediaBlock.querySelector("video"));
         const prevDisplay = mediaBlock.style.display;
         if (!hadVideo) mediaBlock.style.display = "none";
@@ -1749,6 +1836,6 @@
 
   Object.assign(globalThis, {
     xShotReadPost, xShotReadPosts, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
-    xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
+    xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();

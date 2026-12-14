@@ -144,6 +144,13 @@ setupSettingControl({
   enabled: hasStorage
 });
 setupSettingControl({
+  prefix: "gallery-layout",
+  controlId: "gallery-layout",
+  key: "galleryLayout",
+  ...selectSetting(["smart", "original"], "smart"),
+  enabled: hasStorage
+});
+setupSettingControl({
   prefix: "export-scale",
   controlId: "export-scale",
   key: "exportScale",

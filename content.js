@@ -256,7 +256,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       return;
     }
     if (message?.type === "X_SHOT_READ_WORK_POST") {
-      readWorkPosts(message.postId, message.includeParents, { hideMetrics: Boolean(message.hideMetrics) }).then(
+      readWorkPosts(message.postId, message.includeParents, { hideMetrics: Boolean(message.hideMetrics), galleryLayout: message.galleryLayout }).then(
         (posts) => sendResponse({ ok: true, posts }),
         (error) => sendResponse({ ok: false, error: error.message }));
       return true;
@@ -611,6 +611,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const configuredSelection = {
       ...selection,
       outputAction,
+      galleryLayout: state.captureOptions?.galleryLayout,
       hideMetrics: Boolean(state.captureOptions?.hideMetrics),
       cardPadding: Boolean(state.captureOptions?.cardPadding),
       exportScale: state.captureOptions?.exportScale || "auto",
@@ -645,7 +646,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function snapshotPosts(articles, selection) {
-    const posts = xShotReadPosts(articles, { hideMetrics: Boolean(selection.hideMetrics) });
+    const posts = xShotReadPosts(articles, { hideMetrics: Boolean(selection.hideMetrics), galleryLayout: selection.galleryLayout });
     // Complete DOM snapshots already include the image bytes. Keep fallback data
     // whenever merging a work-tab result could require the simplified renderer.
     if (!selection.multi && posts[0]?.reply) return posts;
@@ -873,7 +874,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
     hideTransientUi();
     watchNewPostsUi();
-    await expandScrollableMedia(targets, signal);
+    await expandScrollableMedia(targets, signal, !stillOnly && state.recordingVideo ? "original" : selection.galleryLayout);
     signal.throwIfAborted();
     const refreshedVideo = selection.multi ? null : xShotPostMediaElements(targets.at(-1), "video")[0] || null;
     if (refreshedVideo && refreshedVideo !== state.recordingVideo) {
@@ -1372,14 +1373,23 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     });
   }
 
-  async function expandScrollableMedia(articles, signal) {
+  async function expandScrollableMedia(articles, signal, layout) {
     const processedScrollers = new Set();
     const processedBlocks = new Set();
     for (const article of articles) {
       const mediaItems = xShotPostMediaElements(article, 'a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"], video');
       for (const item of mediaItems) {
         const scroller = findHorizontalScroller(item, article);
-        if (!scroller || processedScrollers.has(scroller)) continue;
+        if (!scroller) {
+          const link = item.closest('a[href*="/photo/1"]');
+          if (layout !== "original" && link && !processedBlocks.has(link.parentElement) &&
+              typeof xShotLargePhotoGrid === "function") {
+            const items = xShotLargePhotoGrid(link);
+            if (items) await insertGallery(link.parentElement, items);
+          }
+          continue;
+        }
+        if (processedScrollers.has(scroller)) continue;
         processedScrollers.add(scroller);
 
         const originalScrollLeft = scroller.scrollLeft;
@@ -1393,15 +1403,19 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
         const mediaBlock = xShotCarouselMediaBlock(scroller, article);
         if (!mediaBlock || processedBlocks.has(mediaBlock)) continue;
-        processedBlocks.add(mediaBlock);
-        const gallery = buildMediaGallery(items);
-        // Mixed carousels must keep the playable video visible in the post.
-        if (!mediaBlock.querySelector("video")) mediaBlock.classList.add("x-shot-original-media-hidden");
-        mediaBlock.insertAdjacentElement("afterend", gallery);
-        state.expandedMedia.push({ original: mediaBlock, gallery });
-        await waitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal);
-        signal.throwIfAborted();
+        await insertGallery(mediaBlock, items);
       }
+    }
+
+    async function insertGallery(mediaBlock, items) {
+      processedBlocks.add(mediaBlock);
+      const gallery = buildMediaGallery(items, layout);
+      // Mixed carousels must keep the playable video visible in the post.
+      if (!mediaBlock.querySelector("video")) mediaBlock.classList.add("x-shot-original-media-hidden");
+      mediaBlock.insertAdjacentElement("afterend", gallery);
+      state.expandedMedia.push({ original: mediaBlock, gallery });
+      await waitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal);
+      signal.throwIfAborted();
     }
   }
 
@@ -1453,7 +1467,13 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     throw new Error("横向图库过长，无法完整截取");
   }
 
-  function buildMediaGallery(items) {
+  function buildMediaGallery(items, layout) {
+    if (layout !== "original" && items.length >= 2) {
+      const gallery = xShotBuildGallery(items, layout);
+      gallery.className = "x-shot-media-gallery";
+      gallery.style.setProperty("display", "flex", "important");
+      return gallery;
+    }
     const gallery = document.createElement("div");
     gallery.className = "x-shot-media-gallery";
     gallery.dataset.count = String(items.length);
