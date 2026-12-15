@@ -78,6 +78,20 @@
         <p id="card-padding-status" class="status" aria-live="polite"></p>
       </section>
 
+      <section id="gallery-layout-settings" class="capture-setting" aria-labelledby="gallery-layout-title" hidden>
+        <div class="setting-panel">
+          <div>
+            <h2 id="gallery-layout-title"><label for="gallery-layout">多图布局</label></h2>
+            <p id="gallery-layout-hint">智能布局按图片数量和比例拼排，保留完整画面。原始布局沿用旧版双列排版。</p>
+          </div>
+          <select id="gallery-layout" aria-describedby="gallery-layout-hint" disabled>
+            <option value="smart">智能布局</option>
+            <option value="original">原始布局</option>
+          </select>
+        </div>
+        <p id="gallery-layout-status" class="status" aria-live="polite"></p>
+      </section>
+
       <section id="export-scale-settings" class="capture-setting" aria-labelledby="export-scale-title" hidden>
         <div class="setting-panel">
           <div>

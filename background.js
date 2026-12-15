@@ -110,13 +110,14 @@ async function canRecordMp4(mp4Enabled) {
 
 async function chromeSelectionOptions() {
   const settings = await chrome.storage.local.get([
-    "backgroundPng", "mp4Enabled", "outputAction", "hideMetrics", "cardPadding", "exportScale"
+    "backgroundPng", "mp4Enabled", "outputAction", "hideMetrics", "cardPadding", "galleryLayout", "exportScale"
   ]);
   return {
     backgroundPng: settings.backgroundPng !== false,
     recordMp4: await canRecordMp4(settings.mp4Enabled),
     outputAction: ["copy", "download", "both"].includes(settings.outputAction) ? settings.outputAction : "copy",
     hideMetrics: settings.hideMetrics === true,
+    galleryLayout: settings.galleryLayout === "original" ? "original" : "smart",
     cardPadding: settings.cardPadding === true,
     exportScale: ["auto", "1", "2", "3"].includes(settings.exportScale) ? settings.exportScale : "auto"
   };

@@ -438,6 +438,53 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreater(result["spans"][1]["size"], 50)
         self.assertEqual(self.requests, [PHOTO])
 
+    def test_smart_gallery_compacts_nine_portraits_without_reordering(self):
+        colors = [(30 + i * 20, 105, 140) for i in range(9)]
+        photos = "".join(f'<a href="https://x.com/editor/status/42/photo/{i}">'
+                         f'<img src="{image_data(60, [(100, color)])}"></a>'
+                         for i, color in enumerate(colors, 1))
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        for kind in ("carousel", "grid"):
+            with self.subTest(kind=kind):
+                self.page.set_content(f"""<style>
+                  article {{width:360px}} .carousel {{display:flex;overflow-x:auto}}
+                  .carousel a {{flex:none;width:360px}} .grid {{display:grid;grid-template-columns:1fr 1fr}}
+                  img {{width:100%;height:auto;display:block}}
+                  header,footer {{height:30px;line-height:30px}}
+                </style><article><header><a href="https://x.com/editor/status/42"><time>Author</time></a></header>
+                  <div class="{kind}">{photos}</div><footer>Likes</footer></article>""")
+                smart, original = self.page.locator("article").evaluate("""async article => {
+                  await Promise.all([...article.querySelectorAll("img")].map(img => img.decode()));
+                  return [xShotReadPost(article), xShotReadPost(article, {galleryLayout:"original"})];
+                }""")
+                self.assertFalse(smart["needsLoad"])
+                previous = self.render([original], dpr=1)
+                for col in range(3):
+                    result = self.render([smart], scan_colors=colors[col::3], scan_x=(col+.5)/3, dpr=1)
+                    self.assertEqual(result["width"], previous["width"])
+                    self.assertLess(result["height"], previous["height"] * .6)
+                    for row, span in enumerate(result["spans"]):
+                        self.assertAlmostEqual(span["first"], 42 + 200 * row, delta=2)
+                        self.assertAlmostEqual(span["size"], 198, delta=2)
+
+    def test_smart_gallery_mixed_sizes_and_order(self):
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.page.evaluate("""() => {
+          for (let n = 2; n <= 40; n++) {
+            const items = Array.from({length:n}, (_,i) => ({
+              src:"", alt:String(i), width:[2,1,3,4,1][i%5], height:[3,1,2,1,5][i%5]
+            }));
+            const gallery = xShotBuildGallery(items);
+            document.body.append(gallery);
+            const images = [...gallery.querySelectorAll("img")];
+            if (images.length !== n || images.some((img,i) => img.alt !== String(i) ||
+                getComputedStyle(img).objectFit !== "contain" || !img.offsetWidth || !img.offsetHeight))
+              throw Error("Missing or reordered photo at count " + n);
+            if (gallery.scrollWidth > gallery.clientWidth + 1) throw Error("Horizontal overflow");
+            gallery.remove();
+          }
+        }""")
+
     def test_detail_carousel_png_keeps_author_above_photos(self):
         author = (205, 55, 95)
         photos = [(17, 211, 52), (24, 79, 236)]

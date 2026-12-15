@@ -838,6 +838,7 @@ test("chromeSelectionOptions returns outputAction, hideMetrics, cardPadding, and
     outputAction: "both",
     hideMetrics: true,
     cardPadding: true,
+    galleryLayout: "original",
     exportScale: "1"
   });
   const opts = await f.context.chromeSelectionOptions();
@@ -847,6 +848,7 @@ test("chromeSelectionOptions returns outputAction, hideMetrics, cardPadding, and
     outputAction: "both",
     hideMetrics: true,
     cardPadding: true,
+    galleryLayout: "original",
     exportScale: "1"
   });
 });

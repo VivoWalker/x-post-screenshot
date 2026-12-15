@@ -373,7 +373,7 @@ async function completePostSnapshot(job, selection, snapshot) {
   const posts = [...snapshot.posts];
   if (!posts.length) throw new Error("没有读到所选帖子，请重新选择");
   if (!selection.multi && posts[0].reply) {
-    const ancestors = await readPostInWorkTab(job, posts[0].id, true, selection.hideMetrics);
+    const ancestors = await readPostInWorkTab(job, posts[0].id, true, selection);
     if (ancestors.length < 2) throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
     posts.splice(0, 1, ...ancestors.slice(0, -1), mergePostSnapshot(posts[0], ancestors.at(-1)));
   }
@@ -381,7 +381,7 @@ async function completePostSnapshot(job, selection, snapshot) {
   async function complete(original) {
     let post = original;
     if (post.needsLoad) {
-      const [loaded] = await readPostInWorkTab(job, post.id, false, selection.hideMetrics);
+      const [loaded] = await readPostInWorkTab(job, post.id, false, selection);
       if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
       post = mergePostSnapshot(original, loaded);
     }
@@ -405,7 +405,7 @@ async function completePostSnapshot(job, selection, snapshot) {
   return { ...snapshot, posts: completed };
 }
 
-async function readPostInWorkTab(job, postId, includeParents = false, hideMetrics = false) {
+async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}) {
   if (!/^\d+$/.test(postId || "")) throw new Error("找不到未加载帖子的链接，请打开帖子详情后重试");
   await job.step(() => staleWorkTabCleanup);
   await notify(job.tabId, "progress", "正在后台加载帖子内容…");
@@ -420,7 +420,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, hideMetric
     const deadline = performance.now() + 16000;
     do {
       const result = await job.step(() => extensionApi.tabs.sendMessage(id, {
-        type: "X_SHOT_READ_WORK_POST", postId, includeParents, hideMetrics: Boolean(hideMetrics)
+        type: "X_SHOT_READ_WORK_POST", postId, includeParents, galleryLayout, hideMetrics: Boolean(hideMetrics)
       }).catch(() => null), 45000);
       if (result) {
         requireSuccess(result);
