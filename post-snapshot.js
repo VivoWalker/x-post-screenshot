@@ -1638,52 +1638,44 @@
     return replacements;
   }
 
-  // Partition contiguous images into rows with similar total aspect ratios.
-  // At a fixed gallery width this keeps row heights close without cropping.
   function smartGallerySpec(items, styleIndex) {
-    const n = items.length;
     const ratios = items.map((item) => {
       const image = item.width && item.height ? null : item.node?.querySelector?.("img");
       const width = item.width || image?.naturalWidth;
       const height = item.height || image?.naturalHeight;
-      return width && height ? Math.min(3, Math.max(0.4, width / height)) : 1;
+      return width > 0 && height > 0 ? width / height : 1;
     });
-    // Keep a readable minimum width for portraits, even in large galleries.
-    const columns = n === 4 ? 2 : 3;
-    const total = ratios.reduce((a, b) => a + b, 0);
-    const rows = n === 3 && ratios[0] >= ratios[1] + ratios[2] ? 2 : Math.ceil(n / columns);
-    const target = total / rows;
+
+    // A justified row's height is its available width divided by the sum of
+    // aspect ratios. Choose breaks and row count together, preserving order.
+    const costs = [0];
     const breaks = [];
-    let costs = [0];
-    for (let row = 1; row <= rows; row++) {
-      const next = [];
-      const starts = [];
-      const min = 1;
-      const low = Math.max(row * min, n - (rows - row) * columns);
-      const high = Math.min(row * columns, n - (rows - row) * min);
-      for (let end = low; end <= high; end++) {
-        let sum = 0;
-        for (let start = end - 1; start >= Math.max(0, end - columns); start--) {
-          sum += ratios[start];
-          if (costs[start] === undefined) continue;
-          // A wide slide can fill a row without forcing narrow portraits beside it.
-          if (end - start === 1 && n !== 3 && sum < 1.35) continue;
-          const cost = costs[start] + (sum - target) ** 2;
-          if (cost <= (next[end] ?? Infinity)) {
-            starts[end] = start;
-            next[end] = cost;
-          }
+    for (let end = 1; end <= items.length; end++) {
+      let sum = 0;
+      let narrowest = Infinity;
+      for (let start = end - 1; start >= Math.max(0, end - 3); start--) {
+        sum += ratios[start];
+        narrowest = Math.min(narrowest, ratios[start]);
+        // Prefer rows about 45% as tall as the gallery is wide. Discourage
+        // extra rows and thumbnails narrower than a quarter of the gallery.
+        const heightError = Math.log(sum / 2.2);
+        const widthDeficit = Math.max(0, 1 - 4 * narrowest / sum);
+        const cost = costs[start] + 1 + 4 * heightError ** 2 + 12 * widthDeficit ** 2;
+        if (cost < (costs[end] ?? Infinity)) {
+          breaks[end] = start;
+          costs[end] = cost;
         }
       }
-      breaks.push(starts);
-      costs = next;
     }
 
     const groups = [];
-    let end = n;
-    for (let row = rows - 1; row >= 0; row--) {
-      const start = breaks[row][end];
-      const tracks = ratios.slice(start, end).map((r) => `minmax(0,${r}fr)`).join(" ");
+    let end = items.length;
+    while (end > 0) {
+      const start = breaks[end];
+      const row = ratios.slice(start, end);
+      // CSS Grid leaves unused space when the flex factors sum to less than one.
+      const unit = Math.min(...row);
+      const tracks = row.map((r) => `minmax(0,${r / unit}fr)`).join(" ");
       groups.push({
         t: "div", s: styleIndex(`display:grid;grid-template-columns:${tracks};gap:2px;width:100%`),
         c: items.slice(start, end).map((item, i) => ({

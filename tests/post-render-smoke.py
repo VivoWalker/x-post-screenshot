@@ -500,6 +500,37 @@ class PostRenderSmoke(unittest.TestCase):
             self.assertEqual(wide["rowWidth"], 360)
             self.assertAlmostEqual(wide["size"], 225, delta=2)
 
+    def test_smart_rows_use_intrinsic_ratios_and_fill_width(self):
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        for sizes, expected in [
+            ([(20, 100), (25, 100)], [2]),
+            ([(400, 100), (60, 100), (60, 100), (60, 100)], [1, 3]),
+            ([(60, 100)] * 4, [2, 2]),
+            ([(180, 100)] * 4, [2, 2]),
+            ([(320, 100)] * 4, [1, 1, 1, 1]),
+        ]:
+            with self.subTest(sizes=sizes):
+                items = [dict(width=w, height=h, src=image_data(w, [(h, (10+i, 180, 90))]))
+                         for i, (w,h) in enumerate(sizes)]
+                rows = self.page.evaluate("""async items => {
+                  const gallery = xShotBuildGallery(items);
+                  gallery.style.width = "540px";
+                  document.body.append(gallery);
+                  await Promise.all([...gallery.querySelectorAll("img")].map(img => img.decode()));
+                  const rows = [...gallery.children].map(row => [...row.children].map(img => {
+                    const {width, height} = img.getBoundingClientRect();
+                    return [width, height, img.naturalWidth / img.naturalHeight];
+                  }));
+                  gallery.remove();
+                  return rows;
+                }""", items)
+                self.assertEqual([len(row) for row in rows], expected)
+                for row in rows:
+                    self.assertAlmostEqual(sum(w for w,h,r in row) + 2*(len(row)-1), 540, delta=.1)
+                    for width, height, ratio in row:
+                        self.assertAlmostEqual(width, height * ratio, delta=.1)
+                        self.assertAlmostEqual(height, row[0][1], delta=.2)
+
     def test_smart_gallery_mixed_sizes_and_order(self):
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
         self.page.evaluate("""() => {
