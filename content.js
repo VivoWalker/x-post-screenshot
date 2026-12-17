@@ -60,8 +60,26 @@ function xShotReplyComposer(article, box = article) {
     !element.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="dialog"]') &&
     !element.closest('[data-testid="tweetText"], [data-slot="post-text"], div[dir="auto"].whitespace-pre-wrap'));
   // Original captures can already have hidden the same composer before inspecting media.
-  const editor = ownEditors.find((element) => element.getClientRects().length) ||
+  let editor = ownEditors.find((element) => element.getClientRects().length) ||
     ownEditors.find((element) => element.closest(".x-shot-transient-hidden"));
+  // X can show a collapsed reply prompt before mounting the editable field.
+  if (!editor) {
+    const prompt = /^(?:发布你的回复|發佈你的回覆|發表你的回覆|post your reply|返信をポスト|返信を入力)[…。.]*$/i;
+    for (const control of box?.querySelectorAll("button, [role=button]") || []) {
+      if (!/^(回复|回覆|reply|返信)$/i.test(control.textContent.trim()) ||
+          control.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="dialog"], [role="group"]') ||
+          (control.closest("article") || article) !== article) continue;
+      for (let row = control.parentElement; row && row !== box && row !== article; row = row.parentElement) {
+        if (row.querySelector('article, time, [role="group"], [data-testid="tweetText"], [data-slot="post-text"]')) break;
+        if ([...row.querySelectorAll("span, div, [role=textbox]")].some(node =>
+          prompt.test(node.textContent.trim()) && (node.getClientRects().length || node.closest(".x-shot-transient-hidden")))) {
+          editor = row;
+          break;
+        }
+      }
+      if (editor) break;
+    }
+  }
   if (!editor) return null;
 
   const container = article.contains(editor) ? article : box;
@@ -1416,6 +1434,19 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       state.expandedMedia.push({ original: mediaBlock, gallery });
       await waitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal);
       signal.throwIfAborted();
+      if (layout !== "original" && items.length >= 2) {
+        const measured = xShotMeasuredGalleryItems(gallery, items);
+        if (measured.some((item, i) => item.width !== items[i].width || item.height !== items[i].height)) {
+          const updated = xShotBuildGallery(measured, layout);
+          // Keep the loaded image nodes when regrouping rows.
+          const images = gallery.querySelectorAll("img");
+          updated.querySelectorAll("img").forEach((next, i) => {
+            images[i].style.cssText = next.style.cssText;
+            next.replaceWith(images[i]);
+          });
+          gallery.replaceChildren(...updated.children);
+        }
+      }
     }
   }
 

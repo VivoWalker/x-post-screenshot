@@ -1648,7 +1648,8 @@
       const height = item.height || image?.naturalHeight;
       return width && height ? Math.min(3, Math.max(0.4, width / height)) : 1;
     });
-    const columns = n === 4 ? 2 : n <= 9 ? 3 : n <= 16 ? 4 : 5;
+    // Keep a readable minimum width for portraits, even in large galleries.
+    const columns = n === 4 ? 2 : 3;
     const total = ratios.reduce((a, b) => a + b, 0);
     const rows = n === 3 && ratios[0] >= ratios[1] + ratios[2] ? 2 : Math.ceil(n / columns);
     const target = total / rows;
@@ -1657,14 +1658,16 @@
     for (let row = 1; row <= rows; row++) {
       const next = [];
       const starts = [];
-      const min = n === 3 ? 1 : 2;
+      const min = 1;
       const low = Math.max(row * min, n - (rows - row) * columns);
       const high = Math.min(row * columns, n - (rows - row) * min);
       for (let end = low; end <= high; end++) {
         let sum = 0;
         for (let start = end - 1; start >= Math.max(0, end - columns); start--) {
           sum += ratios[start];
-          if (end - start < min || costs[start] === undefined) continue;
+          if (costs[start] === undefined) continue;
+          // A wide slide can fill a row without forcing narrow portraits beside it.
+          if (end - start === 1 && n !== 3 && sum < 1.35) continue;
           const cost = costs[start] + (sum - target) ** 2;
           if (cost <= (next[end] ?? Infinity)) {
             starts[end] = start;
@@ -1721,6 +1724,16 @@
         }]
       };
     }) };
+  }
+
+  // Lazy slides may have only a placeholder size when first collected.
+  function xShotMeasuredGalleryItems(gallery, items) {
+    const images = gallery.querySelectorAll("img");
+    return items.map((item, index) => {
+      const image = images[index];
+      return image?.naturalWidth && image.naturalHeight
+        ? { ...item, width: image.naturalWidth, height: image.naturalHeight } : item;
+    });
   }
 
   function buildTemporaryGallery(items, layout) {
@@ -1816,14 +1829,20 @@
         const prevDisplay = mediaBlock.style.display;
         if (!hadVideo) mediaBlock.style.display = "none";
         mediaBlock.insertAdjacentElement("afterend", gallery);
-        expandedTemporarily.push({ mediaBlock, gallery, hadVideo, prevDisplay });
+        expandedTemporarily.push({ mediaBlock, gallery, items, hadVideo, prevDisplay });
       }
       if (card.root.isConnected) {
         await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())));
       }
       signal.throwIfAborted();
       if (options.hideMetrics) post.metrics = [];
-      post.render = card.root.isConnected ? captureCardRender(card.root, card.embedded, undefined, options) : null;
+      const galleries = new Map();
+      if (options.galleryLayout !== "original") {
+        for (const { gallery, items } of expandedTemporarily) {
+          if (items.length >= 2) galleries.set(gallery, xShotMeasuredGalleryItems(gallery, items));
+        }
+      }
+      post.render = card.root.isConnected ? captureCardRender(card.root, card.embedded, undefined, options, galleries) : null;
       return post;
     } finally {
       for (const { mediaBlock, gallery, hadVideo, prevDisplay } of expandedTemporarily) {
@@ -1836,6 +1855,6 @@
 
   Object.assign(globalThis, {
     xShotReadPost, xShotReadPosts, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
-    xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
+    xShotMeasuredGalleryItems, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();

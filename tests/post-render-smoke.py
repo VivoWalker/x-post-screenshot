@@ -467,6 +467,39 @@ class PostRenderSmoke(unittest.TestCase):
                         self.assertAlmostEqual(span["first"], 42 + 200 * row, delta=2)
                         self.assertAlmostEqual(span["size"], 198, delta=2)
 
+    def test_lazy_portraits_remeasure_before_export_and_wide_last_slide_fills_row(self):
+        colors = [(20 + 15*i, 88, 167) for i in range(13)]
+        slides = "".join(f'<a href="https://x.com/editor/status/42/photo/{i+1}">'
+                         f'<img src="{image_data(160 if i == 12 else 56, [(100, color)])}"></a>'
+                         for i, color in enumerate(colors))
+        self.page.set_content(f"""<style>
+          body {{margin:0}} article {{width:360px}} .strip {{display:flex;overflow-x:auto}}
+          .strip a {{flex:none;width:360px}} .strip img {{width:100%;height:100px}}
+        </style><article><a href="https://x.com/editor/status/42"><time>Author</time></a>
+          <div class="strip">{slides}</div><footer>Like</footer></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.locator("article").evaluate("""async article => {
+          for (const img of article.querySelectorAll(".strip img")) {
+            Object.defineProperty(img, "naturalWidth", {value:0});
+            Object.defineProperty(img, "naturalHeight", {value:0});
+          }
+          return xShotLoadPost(article, new AbortController().signal);
+        }""")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual(len(post["images"]), 13)
+        for col in range(3):
+            result = self.render([post], scan_colors=colors[col:12:3]+[colors[-1]], scan_x=(col+.5)/3, dpr=1)
+            previous = 0
+            for span in result["spans"][:-1]:
+                self.assertGreater(span["first"], previous)
+                self.assertAlmostEqual(span["size"], 212, delta=2)
+                self.assertAlmostEqual(span["rowWidth"], 119, delta=2)
+                previous = span["last"]
+            wide = result["spans"][-1]
+            self.assertGreater(wide["first"], previous)
+            self.assertEqual(wide["rowWidth"], 360)
+            self.assertAlmostEqual(wide["size"], 225, delta=2)
+
     def test_smart_gallery_mixed_sizes_and_order(self):
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
         self.page.evaluate("""() => {
@@ -675,12 +708,14 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreater(original["spans"][0]["size"], 30)
         self.assertGreater(original["spans"][1]["size"], 30)
 
-        for layout in ("form", "formless", "display-contents", "earlier-hidden-form"):
+        for layout in ("form", "formless", "display-contents", "earlier-hidden-form", "collapsed"):
             with self.subTest(layout=layout):
                 self.page.locator(".details").evaluate("""(post, layout) => {
                   const editor = '<textarea aria-label="发布你的回复" placeholder="发布你的回复">Unsent draft</textarea>';
                   const submit = '<button slot="xds-button" type="button">回复</button>';
-                  const controls = layout === "formless"
+                  const controls = layout === "collapsed"
+                    ? '<div class="reply-controls"><span>发布你的回复</span><div>' + submit + '</div></div>'
+                    : layout === "formless"
                     ? '<div class="reply-controls cursor-text"><span>My avatar</span><div>' + editor + submit + '</div></div>'
                     : '<form class="reply-controls">' + editor + submit + '</form>';
                   if (layout === "earlier-hidden-form") {
@@ -700,7 +735,10 @@ class PostRenderSmoke(unittest.TestCase):
                     self.assertNotIn("Unsent draft", str(captured))
                     self.assertIn("View quotes", str(captured["render"]["root"]))
                     self.assertEqual(self.page.locator("#card").bounding_box()["height"], source_height)
-                    self.assertEqual(self.page.locator("#composer textarea").input_value(), "Unsent draft")
+                    if layout == "collapsed":
+                        self.assertNotIn("发布你的回复", str(captured))
+                    else:
+                        self.assertEqual(self.page.locator("#composer textarea").input_value(), "Unsent draft")
                 finally:
                     self.page.locator(".details").evaluate("""post => {
                       post.querySelector("#composer").remove();
