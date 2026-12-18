@@ -1085,6 +1085,45 @@
     return tier3.slice(0, MAX_FONTS);
   }
 
+  // The reply avatar and separator can live outside the form, even before
+  // X mounts the editor. Drop the whole branch below the detail footer.
+  function replyBranches(article, box, composer) {
+    const excluded = new Set(composer ? [composer] : []);
+    const outsidePost = `${QUOTE_FRAME}, ${BODY}, ${TRANSLATION}, [role="dialog"]`;
+    const own = node => (node.closest("article") || article) === article && !node.closest(outsidePost);
+    const avatars = [...box.querySelectorAll(`${AVATAR}, ${PROFILE_IMAGE}`)].filter(own);
+    if (!avatars.length && !composer) return excluded;
+
+    const after = (a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+    const bar = [...article.querySelectorAll('[role="group"]')].find(node =>
+      own(node) && node.querySelector('[data-testid="reply"], [data-engagement-action="reply"], [data-testid="like"], [data-engagement-action="like"]'));
+    const avatar = bar && avatars.find(node => after(bar, node) && !bar.contains(node));
+    if (bar && !avatar && !composer) return excluded;
+
+    const footer = [...box.querySelectorAll('a, button, [role="link"], [role="button"], span')].find(node =>
+      (node.matches('[href*="/status/"][href$="/quotes"]') ||
+       /^(查看引用帖?|查看引用貼文|view quotes|引用を表示)$/i.test(node.textContent.trim())) &&
+      own(node) && (!bar || after(bar, node)));
+    const marker = composer || avatar || (footer && avatars.find(node => after(footer, node)));
+    if (footer && marker && after(footer, marker) && !footer.contains(marker)) {
+      // Keep the complete quotes row, including its icons. Walk back over
+      // sibling branches to include any standalone divider and avatar.
+      let branch = marker;
+      while (!branch.parentElement.contains(footer)) branch = branch.parentElement;
+      for (; branch && !branch.contains(footer); branch = branch.previousElementSibling) {
+        excluded.add(branch);
+      }
+    } else if (avatar) {
+      for (let row = avatar; row !== box && !row.contains(bar); row = row.parentElement) {
+        if (row.querySelector(".border-divider.border-t") || (composer && row.contains(composer))) {
+          excluded.add(row);
+          break;
+        }
+      }
+    }
+    return excluded;
+  }
+
   function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article), options = {}, galleries = null) {
     const cardBox = resolvePostBox(article);
     if (!cardBox) return null;
@@ -1102,7 +1141,8 @@
       }
     }
     const reflowTargets = galleries ? [...galleries.keys()] : [];
-    if (composer) reflowTargets.push(composer);
+    const replies = replyBranches(article, cardBox, composer);
+    reflowTargets.push(...replies);
     if (engagementBars) {
       for (const bar of engagementBars) {
         if (bar.getClientRects().length) reflowTargets.push(bar);
@@ -1139,7 +1179,7 @@
         if (node.nodeType !== Node.ELEMENT_NODE) return null;
 
         const upperTag = node.tagName.toUpperCase();
-        if (node === composer || SKIP_TAGS.has(upperTag) || engagementBars?.has(node)) return null;
+        if (replies.has(node) || SKIP_TAGS.has(upperTag) || engagementBars?.has(node)) return null;
         if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
         const gallery = galleries?.get(node);
         if (gallery) return carouselGallerySpec(gallery, internStyle, options.galleryLayout);

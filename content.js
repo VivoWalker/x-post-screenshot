@@ -64,7 +64,7 @@ function xShotReplyComposer(article, box = article) {
     ownEditors.find((element) => element.closest(".x-shot-transient-hidden"));
   // X can show a collapsed reply prompt before mounting the editable field.
   if (!editor) {
-    const prompt = /^(?:发布你的回复|發佈你的回覆|發表你的回覆|post your reply|返信をポスト|返信を入力)[…。.]*$/i;
+    const prompt = /^(?:发布你的回复|请输入回复|請輸入回覆|發佈你的回覆|發表你的回覆|post your reply|返信をポスト|返信を入力)[…。.]*$/i;
     for (const control of box?.querySelectorAll("button, [role=button]") || []) {
       if (!/^(回复|回覆|reply|返信)$/i.test(control.textContent.trim()) ||
           control.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="dialog"], [role="group"]') ||
