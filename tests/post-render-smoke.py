@@ -728,7 +728,7 @@ class PostRenderSmoke(unittest.TestCase):
         </style><div class="px-horizontal py-vertical" id="card"><article><div class="details">
           <div data-testid="tweetText">Post content</div>
           <div class="actions" role="group"><button data-engagement-action="reply">2</button></div>
-          <div class="related">Related · View quotes</div>
+          <div class="related">Related · <a href="/user/status/123/quotes">View quotes</a></div>
         </div></article></div>""")
         self.page.evaluate("window.chrome = {runtime: {onMessage: {addListener() {}}}}")
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
@@ -739,18 +739,29 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreater(original["spans"][0]["size"], 30)
         self.assertGreater(original["spans"][1]["size"], 30)
 
-        for layout in ("form", "formless", "display-contents", "earlier-hidden-form", "collapsed"):
+        for layout in ("form", "formless", "display-contents", "earlier-hidden-form", "collapsed", "avatar-sibling", "avatar-only", "split-divider"):
             with self.subTest(layout=layout):
                 self.page.locator(".details").evaluate("""(post, layout) => {
                   const editor = '<textarea aria-label="发布你的回复" placeholder="发布你的回复">Unsent draft</textarea>';
                   const submit = '<button slot="xds-button" type="button">回复</button>';
-                  const controls = layout === "collapsed"
+                  const avatar = '<div data-testid="UserAvatar-Container-me">Reply avatar</div>';
+                  const controls = layout === "avatar-only"
+                    ? avatar
+                    : layout === "avatar-sibling"
+                    ? avatar + '<form class="reply-controls">' + editor + submit + '</form>'
+                    : layout === "collapsed"
                     ? '<div class="reply-controls"><span>发布你的回复</span><div>' + submit + '</div></div>'
                     : layout === "formless"
                     ? '<div class="reply-controls cursor-text"><span>My avatar</span><div>' + editor + submit + '</div></div>'
                     : '<form class="reply-controls">' + editor + submit + '</form>';
                   if (layout === "earlier-hidden-form") {
                     post.insertAdjacentHTML("afterbegin", '<form hidden><textarea>Hidden draft</textarea></form>');
+                  }
+                  if (layout === "split-divider") {
+                    post.insertAdjacentHTML("beforeend",
+                      '<div id="separator" class="border-t"></div><div id="reply-user">' + avatar + '</div>' +
+                      '<div id="composer">' + controls + '</div>');
+                    return;
                   }
                   const style = layout === "display-contents" ? ' style="display:contents"' : '';
                   post.insertAdjacentHTML("beforeend",
@@ -764,15 +775,18 @@ class PostRenderSmoke(unittest.TestCase):
                     self.assertEqual(result["spans"], original["spans"])
                     self.assertEqual((result["width"], result["height"]), (original["width"], original["height"]))
                     self.assertNotIn("Unsent draft", str(captured))
+                    self.assertNotIn("Reply avatar", str(captured))
                     self.assertIn("View quotes", str(captured["render"]["root"]))
                     self.assertEqual(self.page.locator("#card").bounding_box()["height"], source_height)
                     if layout == "collapsed":
                         self.assertNotIn("发布你的回复", str(captured))
-                    else:
+                    elif layout != "avatar-only":
                         self.assertEqual(self.page.locator("#composer textarea").input_value(), "Unsent draft")
                 finally:
                     self.page.locator(".details").evaluate("""post => {
                       post.querySelector("#composer").remove();
+                      post.querySelector("#separator")?.remove();
+                      post.querySelector("#reply-user")?.remove();
                       post.querySelector("form[hidden]")?.remove();
                     }""")
 
