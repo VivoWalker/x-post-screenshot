@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  test-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run unit tests
+        run: npm test
+      - name: Build Firefox package
+        run: npm run build:firefox
+      - name: Verify Chrome & Firefox release archives
+        run: npm run pack:check

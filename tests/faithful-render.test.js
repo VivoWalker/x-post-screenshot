@@ -1224,3 +1224,185 @@ test("xShotLoadPost expands carousel into grid render without rAF and post-rende
   assert.ok(!legacySvg.includes('<div class="x-shot-share-metrics"'));
   assert.ok(!legacySvg.includes("喜欢"));
 });
+
+test("dom-shared hides detail-page views and stats rows while keeping timestamps, and post-snapshot handles srcset, ALT badges, and UA border resets", () => {
+  const { doc, getComputedStyle } = createFakeDom("https://x.com/author/status/42");
+  const article = doc.createElement("article");
+  article.setAttribute("data-testid", "tweet");
+  article._rect = { width: 598, height: 300 };
+  article._computed = { display: "flex", "flex-direction": "column", width: "598px", height: "300px" };
+
+  const body = doc.createElement("div");
+  body.setAttribute("data-testid", "tweetText");
+  body.textContent = "Detail post body";
+
+  // Detail timestamp row with inline dot + Views counter
+  const metaRow = doc.createElement("div");
+  const timeLink = doc.createElement("a");
+  timeLink.setAttribute("href", "/author/status/42");
+  const timeEl = doc.createElement("time");
+  timeEl.textContent = "10:00 PM · Dec 27, 2026";
+  timeLink.append(timeEl);
+  const dotSep = doc.createElement("span");
+  dotSep.textContent = "·";
+  const viewsLink = doc.createElement("a");
+  viewsLink.setAttribute("href", "/author/status/42/analytics");
+  viewsLink.textContent = "1.5K Views";
+  metaRow.append(timeLink, dotSep, viewsLink);
+
+  // Standalone detail stats row (Reposts / Quotes / Likes)
+  const statsRow = doc.createElement("div");
+  const rtLink = doc.createElement("a");
+  rtLink.setAttribute("href", "/author/status/42/retweets");
+  rtLink.textContent = "12 Reposts";
+  const qLink = doc.createElement("a");
+  qLink.setAttribute("href", "/author/status/42/quotes");
+  qLink.textContent = "3 Quotes";
+  statsRow.append(rtLink, qLink);
+
+  // Primary action bar
+  const group = doc.createElement("div");
+  group.setAttribute("role", "group");
+  const likeBtn = doc.createElement("button");
+  likeBtn.setAttribute("data-testid", "like");
+  likeBtn.textContent = "99";
+  group.append(likeBtn);
+
+  // 5-photo grid where photos carry ALT badges
+  const grid = doc.createElement("div");
+  grid._computed = { display: "grid" };
+  grid.clientWidth = 500;
+  grid.scrollWidth = 500;
+  for (let i = 1; i <= 5; i++) {
+    const a = doc.createElement("a");
+    a.setAttribute("href", `/author/status/42/photo/${i}`);
+    const img = doc.createElement("img");
+    img.setAttribute("srcset", `https://pbs.twimg.com/media/p${i}?name=small 360w, https://pbs.twimg.com/media/p${i}?name=large 1200w`);
+    img.complete = true;
+    img.naturalWidth = 1200;
+    img.naturalHeight = 900;
+    const altBtn = doc.createElement("button");
+    altBtn.textContent = "ALT";
+    a.append(img, altBtn);
+    grid.append(a);
+  }
+
+  article.append(body, metaRow, statsRow, group, grid);
+  doc.body.append(article);
+
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: "https://x.com/author/status/42" },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+    URL,
+    getComputedStyle,
+    performance
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("post-snapshot.js"), ctx);
+
+  // xShotEngagementBars catches group, statsRow, viewsLink, and separator dot, while preserving timeLink!
+  const hidden = ctx.xShotEngagementBars(article);
+  assert.ok(hidden.includes(group));
+  assert.ok(hidden.includes(statsRow));
+  assert.ok(hidden.includes(viewsLink));
+  assert.ok(hidden.includes(dotSep));
+  assert.ok(!hidden.includes(metaRow));
+  assert.ok(!hidden.includes(timeLink));
+
+  // xShotLargePhotoGrid tolerates ALT badges and srcset picks highest resolution (1200w)
+  const items = ctx.xShotLargePhotoGrid(grid.children[0]);
+  assert.equal(items.length, 5);
+  assert.equal(items[0].src, "https://pbs.twimg.com/media/p1?name=large");
+
+  // hideMetrics snapshot keeps timestamp & body, drops statsRow, viewsLink, dotSep, and group
+  const post = ctx.xShotReadPost(article, { hideMetrics: true });
+  const serialized = JSON.stringify(post.render.root);
+  assert.ok(serialized.includes("10:00 PM · Dec 27, 2026"));
+  assert.ok(serialized.includes("Detail post body"));
+  assert.ok(!serialized.includes("1.5K Views"));
+  assert.ok(!serialized.includes("12 Reposts"));
+  assert.ok(!serialized.includes("99"));
+});
+
+test("post-render uses minimal SVG percent-encoding, parallel createImageBitmap validation, and multi-format output", async () => {
+  const { doc } = createFakeDom("https://x.com/home");
+  let capturedSvgUrl = "";
+  let bitmapValidated = 0;
+  let bitmapClosed = 0;
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const docCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = docCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({ fillRect() {}, drawImage() {} });
+      el.toBlob = (cb, mime) => cb(new Blob([pngBytes], { type: mime || "image/png" }));
+    }
+    if (tag === "main") el.getBoundingClientRect = () => ({ width: 500, height: 200 });
+    return el;
+  };
+  function ser(node) {
+    if (node.nodeType === 3) return node.nodeValue;
+    const attrs = Array.from(node.attributesMap, ([k, v]) => ` ${k}="${v}"`).join("");
+    return `<${node.tagName}${attrs}>${node.childNodes.map(ser).join("")}</${node.tagName}>`;
+  }
+  class FakeFileReader {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then((buf) => {
+        this.result = `data:${blob.type};base64,${Buffer.from(buf).toString("base64")}`;
+        this.onload?.();
+        this.onloadend?.();
+      });
+    }
+  }
+  const ctx = vm.createContext({
+    document: doc,
+    Image: class {
+      set src(v) {
+        if (v.startsWith("data:image/svg+xml")) capturedSvgUrl = v;
+        else throw new Error("faithful mode should validate via createImageBitmap instead of Image");
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    createImageBitmap: async () => {
+      bitmapValidated += 1;
+      return { width: 100, height: 80, close() { bitmapClosed += 1; } };
+    },
+    XMLSerializer: class { serializeToString(n) { return ser(n); } },
+    FileReader: FakeFileReader,
+    fetch: async () => ({ ok: true, blob: async () => new Blob([pngBytes]) }),
+    AbortController, DOMException, URL, Blob, Uint8Array, setTimeout, clearTimeout
+  });
+  vm.runInContext(readSource("post-render.js"), ctx);
+
+  const res = await ctx.xShotRenderPostSnapshot(
+    {
+      theme: "light",
+      dpr: 1,
+      posts: [{
+        id: "1",
+        render: {
+          width: 500,
+          background: "rgb(255, 255, 255)",
+          styles: ["width:500px"],
+          pseudos: [],
+          defs: [],
+          fonts: [],
+          root: { t: "article", s: 0, c: [{ t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/a.png" } }] }
+        }
+      }]
+    },
+    new AbortController().signal,
+    undefined,
+    { mimeType: "image/png", extraFormat: { mimeType: "image/webp", quality: 0.92 } }
+  );
+
+  assert.equal(bitmapValidated, 1);
+  assert.equal(bitmapClosed, 1);
+  // Base64 characters (+, /, =) inside the SVG data URL are NOT expanded to %2B/%2F/%3D.
+  assert.ok(capturedSvgUrl.includes("data:image/png;base64,iVBORw0KGgoAAAAA"));
+  assert.ok(!capturedSvgUrl.includes("%3D"));
+  assert.ok(decodeURIComponent(capturedSvgUrl).includes("data:image/png;base64,iVBORw0KGgoAAAAA"));
+  assert.equal(res.blob.type, "image/png");
+  assert.equal(res.downloadBlob.type, "image/webp");
+});

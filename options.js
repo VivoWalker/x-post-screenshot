@@ -114,10 +114,25 @@ setupSettingControl({
   beforeSave: async (value) => {
     if ((value === "download" || value === "both") && optionalPermissions.includes("downloads")) {
       const granted = await ensureOptionalPermissions(["downloads"]);
-      if (!granted) return { cancel: false, message: "未授予扩展下载权限，将使用页面方式直接下载 PNG。" };
+      if (!granted) return { cancel: false, message: "未授予扩展下载权限，将使用页面方式直接下载到默认下载目录。" };
     }
     return null;
   }
+});
+setupSettingControl({
+  prefix: "download-format",
+  controlId: "download-format",
+  key: "downloadFormat",
+  ...selectSetting(["png", "webp", "jpeg"], "png"),
+  enabled: hasStorage
+});
+setupSettingControl({
+  prefix: "filename-timestamp",
+  controlId: "filename-timestamp-enabled",
+  key: "filenameTimestamp",
+  parse: (v) => v === true,
+  ...checkboxSetting,
+  enabled: hasStorage
 });
 setupSettingControl({
   prefix: "background-png",

@@ -93,6 +93,8 @@ class BrowserSmoke(unittest.TestCase):
         self.ctx.close()
 
     def script(self, name):
+        if name in ("content.js", "post-snapshot.js"):
+            self.page.add_script_tag(path=str(ROOT / "dom-shared.js"))
         self.page.add_script_tag(path=str(ROOT / name))
 
     def test_mp4_setting_persists_in_the_shortcut_options(self):

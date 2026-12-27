@@ -731,6 +731,7 @@ class PostRenderSmoke(unittest.TestCase):
           <div class="related">Related · <a href="/user/status/123/quotes">View quotes</a></div>
         </div></article></div>""")
         self.page.evaluate("window.chrome = {runtime: {onMessage: {addListener() {}}}}")
+        self.page.add_script_tag(path=ROOT / "dom-shared.js")
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
         self.page.add_script_tag(path=ROOT / "content.js")
         snapshot = "xShotReadPost(document.querySelector('article'))"

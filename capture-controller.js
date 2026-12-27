@@ -1,8 +1,24 @@
 // Shared background logic. Only the browser-specific controller owns the output.
 const extensionApi = globalThis.browser ?? chrome;
 const WORK_TAB_PREFIX = "backgroundWorkTab:";
+const X_SHOT_CONTENT_FILES = {
+  js: ["dom-shared.js", "post-snapshot.js", "content.js"],
+  css: ["content.css"]
+};
+const X_SHOT_OPTION_KEYS = [
+  "backgroundPng",
+  "outputAction",
+  "hideMetrics",
+  "cardPadding",
+  "galleryLayout",
+  "exportScale",
+  "downloadFormat",
+  "filenameTimestamp"
+];
+const MAX_QUEUED_BACKGROUND_JOBS = 10;
 const staleWorkTabCleanup = removeInterruptedWorkTabs().catch(() => {});
 let activeCapture = null;
+const pendingBackgroundJobs = [];
 const CAPTURE_WINDOW_MS = 1100;
 const captureCallTimes = [];
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -25,6 +41,73 @@ function bounded(promise, ms, signal) {
   }).finally(() => {
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
+  });
+}
+
+async function hasOptionalPermission(name) {
+  if (typeof extensionApi.permissions?.contains !== "function") return true;
+  if (extensionApi.runtime?.getManifest?.()?.permissions?.includes(name)) return true;
+  return Boolean(await extensionApi.permissions.contains({ permissions: [name] }));
+}
+
+async function readSelectionOptions(extraKeys = [], defaults = {}) {
+  const storage = extensionApi.storage?.local;
+  const keys = extraKeys.length ? [...X_SHOT_OPTION_KEYS, ...extraKeys] : X_SHOT_OPTION_KEYS;
+  const settings = storage ? await storage.get(keys) : {};
+  return {
+    settings,
+    options: {
+      backgroundPng: settings.backgroundPng !== false,
+      recordMp4: false,
+      outputAction: ["copy", "download", "both"].includes(settings.outputAction) ? settings.outputAction : "copy",
+      hideMetrics: settings.hideMetrics === true,
+      galleryLayout: settings.galleryLayout === "original" ? "original" : "smart",
+      cardPadding: settings.cardPadding === true,
+      exportScale: ["auto", "1", "2", "3"].includes(settings.exportScale) ? settings.exportScale : "auto",
+      downloadFormat: ["png", "webp", "jpeg"].includes(settings.downloadFormat) ? settings.downloadFormat : "png",
+      filenameTimestamp: settings.filenameTimestamp === true,
+      ...defaults
+    }
+  };
+}
+
+function formatDownloadMeta(format) {
+  if (format === "webp") return { format: "webp", mimeType: "image/webp", ext: "webp", label: "WebP", quality: 0.92 };
+  if (format === "jpeg") return { format: "jpeg", mimeType: "image/jpeg", ext: "jpg", label: "JPEG", quality: 0.92 };
+  return { format: "png", mimeType: "image/png", ext: "png", label: "PNG" };
+}
+
+function downloadDisplayPath(filename, nativeDownload) {
+  if (nativeDownload) return filename;
+  return String(filename || "").split("/").pop() || filename;
+}
+
+function waitForDownload(id, label = "PNG") {
+  const downloads = extensionApi.downloads;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timeout = setTimeout(() => {
+      downloads.cancel?.(id)?.catch?.(() => {});
+      finish(new Error(`${label} 下载超时`));
+    }, 120000);
+    function finish(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      downloads.onChanged.removeListener(onChanged);
+      if (error) reject(error); else resolve();
+    }
+    function onChanged(change) {
+      if (change.id !== id || !change.state) return;
+      if (change.state.current === "complete") finish();
+      if (change.state.current === "interrupted") finish(new Error(`${label} 下载中断`));
+    }
+    downloads.onChanged.addListener(onChanged);
+    downloads.search({ id }).then(([item]) => {
+      if (!item) return finish(new Error(`找不到 ${label} 下载任务`));
+      if (item.state === "complete") finish();
+      if (item?.state === "interrupted") finish(new Error(`${label} 下载中断`));
+    }).catch(finish);
   });
 }
 
@@ -55,19 +138,57 @@ function installCaptureController(run, cleanup, selectionOptions) {
   extensionApi.runtime.onMessage.addListener((message, sender, respond) => {
     const job = activeCapture;
     if (message?.type === "X_SHOT_ALIVE") {
-      respond({ alive: Boolean(job && job.id === message.jobId && !job.controller.signal.aborted) });
+      const queued = pendingBackgroundJobs.some((entry) => entry.message.jobId === message.jobId);
+      respond({ alive: Boolean((job && job.id === message.jobId && !job.controller.signal.aborted) || queued) });
       return;
     }
-    if (message?.type === "X_SHOT_CANCEL" && sender.tab?.id === job?.tabId && job?.id === message.jobId) {
-      cancelCapture("截图已取消");
-      respond({ ok: true });
+    if (message?.type === "X_SHOT_CANCEL") {
+      const queuedIndex = pendingBackgroundJobs.findIndex(
+        (entry) => entry.message.jobId === message.jobId && entry.tab.id === sender.tab?.id
+      );
+      if (queuedIndex >= 0) {
+        const [removed] = pendingBackgroundJobs.splice(queuedIndex, 1);
+        removed.respond({ ok: false, error: "截图已取消" });
+        respond({ ok: true });
+        return;
+      }
+      if (sender.tab?.id === job?.tabId && job?.id === message.jobId) {
+        if (message.cancelQueued) {
+          for (let i = pendingBackgroundJobs.length - 1; i >= 0; i--) {
+            if (pendingBackgroundJobs[i].tab.id === sender.tab.id) {
+              const [removed] = pendingBackgroundJobs.splice(i, 1);
+              removed.respond({ ok: false, error: "截图已取消" });
+            }
+          }
+        }
+        cancelCapture("截图已取消");
+        respond({ ok: true });
+      }
       return;
     }
     if (message?.type !== "X_SHOT_SELECTION" || sender.tab?.id == null || !message.jobId) return;
+    if (activeCapture && message.snapshot && activeCapture.independent) {
+      if (pendingBackgroundJobs.length >= MAX_QUEUED_BACKGROUND_JOBS) {
+        respond({ ok: false, error: "后台截图队列已满，请稍候重试" });
+        return;
+      }
+      const ahead = pendingBackgroundJobs.length + 1;
+      pendingBackgroundJobs.push({ tab: sender.tab, message, run, cleanup, respond });
+      void notify(sender.tab.id, "progress", `已加入后台队列（前方还有 ${ahead} 条）…`);
+      return true;
+    }
     captureSelection(sender.tab, message, run, cleanup)
       .then(() => respond({ ok: true }), (error) => respond({ ok: false, error: readableError(error) }));
     return true;
   });
+}
+
+function drainBackgroundQueue() {
+  if (activeCapture || !pendingBackgroundJobs.length) return;
+  const next = pendingBackgroundJobs.shift();
+  void notify(next.tab.id, "progress", "正在后台生成截图…");
+  captureSelection(next.tab, next.message, next.run, next.cleanup)
+    .then(() => next.respond({ ok: true }), (error) => next.respond({ ok: false, error: readableError(error) }));
 }
 
 function cancelCapture(reason = "标签页或窗口已变化，截图已取消") {
@@ -81,6 +202,8 @@ async function captureSelection(tab, message, run, cleanup) {
     id: message.jobId, tabId: tab.id, windowId: tab.windowId, url: tab.url, controller,
     independent: Boolean(message.snapshot),
     copyInPage: message.copyInPage === true,
+    succeeded: false,
+    usedMedia: false,
     step(fn, ms = 15000) {
       controller.signal.throwIfAborted();
       return bounded(fn(), ms, controller.signal);
@@ -98,6 +221,7 @@ async function captureSelection(tab, message, run, cleanup) {
       await ensureSelectedTab(job);
     }
     await run(job, message.selection, message.snapshot);
+    job.succeeded = true;
   } finally {
     controller.abort(new Error("截图任务已结束"));
     try {
@@ -106,7 +230,10 @@ async function captureSelection(tab, message, run, cleanup) {
           bounded(extensionApi.tabs.sendMessage(tab.id, { type: "X_SHOT_RESTORE", jobId: job.id }), 3000),
         cleanup?.(job)
       ]);
-    } finally { activeCapture = null; }
+    } finally {
+      activeCapture = null;
+      if (pendingBackgroundJobs.length) Promise.resolve().then(drainBackgroundQueue);
+    }
   }
 }
 
@@ -241,6 +368,16 @@ async function captureFrames(job, capture, addFrame, stitchReady) {
   if (stitchError) throw stitchError;
 }
 
+async function ensureContentInjected(tabId, { css = true } = {}) {
+  const manifestScripts = extensionApi.runtime?.getManifest?.()?.content_scripts?.[0];
+  const files = manifestScripts?.js?.length ? manifestScripts.js : X_SHOT_CONTENT_FILES.js;
+  const cssFiles = manifestScripts?.css?.length ? manifestScripts.css : X_SHOT_CONTENT_FILES.css;
+  await extensionApi.scripting.executeScript({ target: { tabId }, files });
+  if (css && cssFiles?.length && typeof extensionApi.scripting.insertCSS === "function") {
+    await extensionApi.scripting.insertCSS({ target: { tabId }, files: cssFiles });
+  }
+}
+
 async function enterSelectionMode(tab, selectionOptions) {
   const [activeTab] = tab?.id
     ? [tab]
@@ -252,15 +389,7 @@ async function enterSelectionMode(tab, selectionOptions) {
   try {
     await extensionApi.tabs.sendMessage(activeTab.id, message);
   } catch {
-    const scripts = extensionApi.runtime.getManifest().content_scripts[0];
-    await extensionApi.scripting.executeScript({
-      target: { tabId: activeTab.id },
-      files: scripts.js
-    });
-    await extensionApi.scripting.insertCSS({
-      target: { tabId: activeTab.id },
-      files: scripts.css
-    });
+    await ensureContentInjected(activeTab.id, { css: true });
     await extensionApi.tabs.sendMessage(activeTab.id, message);
   }
 }
@@ -291,7 +420,7 @@ async function blobToDataUrl(blob) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(reader.error || new Error("无法读取 PNG 数据"));
+      reader.onerror = () => reject(reader.error || new Error("无法读取图片数据"));
       reader.readAsDataURL(blob);
     });
   }
@@ -317,21 +446,28 @@ async function copyPngThroughPage(job, blob) {
   }
 }
 
-function buildPngFilename(selection, snapshot) {
+function formatLocalTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+function buildPngFilename(selection, snapshot, now) {
   const rawHandle = snapshot?.posts?.at(-1)?.handle || selection?.filenameHint?.handle || "";
   const handle = rawHandle.replace(/^@/, "").replace(/[^\w-]/g, "");
   const rawId = snapshot?.posts?.at(-1)?.id || selection?.filenameHint?.id ||
     selection?.selectedId || selection?.ids?.at(-1) || "";
   const id = /^\d+$/.test(String(rawId)) ? String(rawId) : String(Date.now());
-  return `X-Post-Screenshot/x-${handle || "post"}-${id}.png`;
+  const { ext } = formatDownloadMeta(selection?.downloadFormat);
+  const prefix = selection?.filenameTimestamp ? `${formatLocalTimestamp(now)}-` : "";
+  return `X-Post-Screenshot/${prefix}x-${handle || "post"}-${id}.${ext}`;
 }
 
-function notifyPngReady(tabId, result, { wantsCopy = true, wantsDownload = false, filename = "" } = {}) {
+function notifyPngReady(tabId, result, { wantsCopy = true, wantsDownload = false, filename = "", formatLabel = "PNG" } = {}) {
   let text;
   if (wantsCopy && wantsDownload) {
     text = `已复制到剪贴板并保存至下载目录/${filename}`;
   } else if (wantsDownload) {
-    text = `PNG 已保存至下载目录/${filename}`;
+    text = `${formatLabel} 已保存至下载目录/${filename}`;
   } else {
     text = result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板";
   }
@@ -416,12 +552,25 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
     if (extensionApi.storage?.session?.set) {
       await job.step(() => extensionApi.storage.session.set({ [WORK_TAB_PREFIX + id]: postId }));
     }
-    // The initial message may race document_idle, or X may still be loading the post.
     const deadline = performance.now() + 16000;
+    let injected = false;
     do {
-      const result = await job.step(() => extensionApi.tabs.sendMessage(id, {
+      let result = await job.step(() => extensionApi.tabs.sendMessage(id, {
         type: "X_SHOT_READ_WORK_POST", postId, includeParents, galleryLayout, hideMetrics: Boolean(hideMetrics)
       }).catch(() => null), 45000);
+      if (!result && !injected && typeof extensionApi.scripting?.executeScript === "function") {
+        // On-demand injection for background work tabs (CSS is unnecessary offscreen).
+        const ok = await job.step(
+          () => ensureContentInjected(id, { css: false }).then(() => true, () => false),
+          5000
+        );
+        if (ok) {
+          injected = true;
+          result = await job.step(() => extensionApi.tabs.sendMessage(id, {
+            type: "X_SHOT_READ_WORK_POST", postId, includeParents, galleryLayout, hideMetrics: Boolean(hideMetrics)
+          }).catch(() => null), 45000);
+        }
+      }
       if (result) {
         requireSuccess(result);
         if (result.posts?.length && result.posts.at(-1).id === postId) return result.posts;

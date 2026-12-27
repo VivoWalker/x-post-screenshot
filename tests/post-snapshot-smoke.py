@@ -34,6 +34,8 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.page.route(URL, lambda route: route.fulfill(body='<meta charset="utf-8">', content_type='text/html'))
         self.page.goto(URL)
         self.page.evaluate('window.chrome = {runtime:{onMessage:{addListener(){}}, sendMessage:async () => ({})}}')
+        if (ROOT / 'dom-shared.js').is_file():
+            self.page.add_script_tag(path=ROOT / 'dom-shared.js')
         self.page.add_script_tag(path=ROOT / 'content.js')
         if (ROOT / 'post-snapshot.js').is_file():
             self.page.add_script_tag(path=ROOT / 'post-snapshot.js')

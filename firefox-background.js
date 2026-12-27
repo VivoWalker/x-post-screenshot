@@ -1,10 +1,121 @@
+let firefoxEncodeWorker = null;
+let firefoxEncodeId = 1;
+const firefoxPendingEncodes = new Map();
+
+function resetFirefoxEncodeWorker(error) {
+  if (firefoxEncodeWorker) {
+    firefoxEncodeWorker.onmessage = firefoxEncodeWorker.onerror = firefoxEncodeWorker.onmessageerror = null;
+    firefoxEncodeWorker.terminate();
+    firefoxEncodeWorker = null;
+  }
+  for (const [, pending] of firefoxPendingEncodes) {
+    pending.reject(error || new Error("PNG 编码线程已重置"));
+  }
+  firefoxPendingEncodes.clear();
+}
+
+function getFirefoxEncodeWorker() {
+  if (firefoxEncodeWorker) return firefoxEncodeWorker;
+  const worker = new Worker("png-encode-worker.js");
+  worker.onmessage = ({ data }) => {
+    const entry = data && typeof data === "object" && "id" in data
+      ? firefoxPendingEncodes.get(data.id)
+      : firefoxPendingEncodes.values().next().value;
+    if (!entry) return;
+    firefoxPendingEncodes.delete(entry.id);
+    if (data.error) entry.reject(new Error(data.error));
+    else entry.resolve(data.blob);
+  };
+  worker.onerror = (error) => resetFirefoxEncodeWorker(new Error(error.message || "无法启动 PNG 编码线程"));
+  worker.onmessageerror = () => resetFirefoxEncodeWorker(new Error("无法读取 PNG 编码结果"));
+  firefoxEncodeWorker = worker;
+  return worker;
+}
+
+async function encodeImageInFirefoxWorker(canvas, signal, { mimeType = "image/png", quality } = {}) {
+  signal?.throwIfAborted();
+  if (typeof Worker !== "function" || typeof createImageBitmap !== "function") {
+    return new Promise((resolve) => canvas.toBlob(resolve, mimeType, quality));
+  }
+  let bitmap;
+  let abort;
+  const id = firefoxEncodeId++;
+  try {
+    bitmap = await createImageBitmap(canvas);
+    signal?.throwIfAborted();
+    const worker = getFirefoxEncodeWorker();
+    return await new Promise((resolve, reject) => {
+      abort = () => {
+        firefoxPendingEncodes.delete(id);
+        resetFirefoxEncodeWorker(signal.reason);
+        reject(signal.reason);
+      };
+      firefoxPendingEncodes.set(id, { id, resolve, reject });
+      signal?.addEventListener("abort", abort, { once: true });
+      worker.postMessage({ id, bitmap, mimeType, quality }, [bitmap]);
+    });
+  } catch {
+    firefoxPendingEncodes.delete(id);
+    signal?.throwIfAborted();
+    return new Promise((resolve) => canvas.toBlob(resolve, mimeType, quality));
+  } finally {
+    if (abort) signal?.removeEventListener("abort", abort);
+    bitmap?.close?.();
+  }
+}
+
+async function deliverFirefoxDownload(job, { blob, dataUrl, filename, formatMeta }) {
+  const downloads = globalThis.browser?.downloads;
+  const canNativeDownload = typeof downloads?.download === "function" &&
+    (typeof hasOptionalPermission !== "function" || await hasOptionalPermission("downloads"));
+  if (canNativeDownload && (blob || dataUrl)) {
+    let objectUrl = null;
+    try {
+      const url = blob && typeof URL?.createObjectURL === "function"
+        ? (objectUrl = URL.createObjectURL(blob))
+        : dataUrl;
+      job.downloading = true;
+      const downloadId = await job.step(() => downloads.download({
+        url, filename, saveAs: false, conflictAction: "uniquify"
+      }));
+      if (typeof waitForDownload === "function") {
+        await waitForDownload(downloadId, formatMeta.label);
+      }
+      return typeof downloadDisplayPath === "function" ? downloadDisplayPath(filename, true) : filename;
+    } finally {
+      job.downloading = false;
+      if (objectUrl) {
+        const revokeTimer = setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
+        revokeTimer?.unref?.();
+      }
+    }
+  }
+  const resolvedDataUrl = dataUrl || await job.step(() => blobToDataUrl(blob));
+  await job.page("X_SHOT_DOWNLOAD", { dataUrl: resolvedDataUrl, filename });
+  return typeof downloadDisplayPath === "function"
+    ? downloadDisplayPath(filename, false)
+    : (filename.split("/").pop() || filename);
+}
+
 installCaptureController(async (job, selection, snapshot) => {
+  const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
+  const wantsCopy = action !== "download";
+  const wantsDownload = action === "download" || action === "both";
+  const formatMeta = typeof formatDownloadMeta === "function"
+    ? formatDownloadMeta(selection?.downloadFormat)
+    : { format: "png", mimeType: "image/png", ext: "png", label: "PNG" };
+  const primarySpec = action === "download" ? formatMeta : { mimeType: "image/png" };
+  const extraSpec = action === "both" && formatMeta.mimeType !== "image/png" ? formatMeta : null;
+
   if (snapshot) {
     const complete = await completePostSnapshot(job, selection, snapshot);
-    const result = await xShotRenderPostSnapshot(complete, job.controller.signal);
-    if (!result?.blob?.size) throw new Error("后台截图未生成有效的 PNG");
-    const wantsCopy = selection?.outputAction !== "download";
-    const wantsDownload = selection?.outputAction === "download" || selection?.outputAction === "both";
+    const result = await xShotRenderPostSnapshot(
+      complete,
+      job.controller.signal,
+      encodeImageInFirefoxWorker,
+      { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
+    );
+    if (!result?.blob?.size) throw new Error("后台截图未生成有效的图片");
     let dataUrl = null;
     const getDataUrl = async () => dataUrl ||= await job.step(() => blobToDataUrl(result.blob));
     if (wantsCopy) {
@@ -18,12 +129,23 @@ installCaptureController(async (job, selection, snapshot) => {
         }
       }
     }
-    let filename = "";
+    let savedPath = "";
     if (wantsDownload) {
-      filename = buildPngFilename(selection, complete);
-      await job.page("X_SHOT_DOWNLOAD", { dataUrl: await getDataUrl(), filename });
+      const filename = buildPngFilename(selection, complete);
+      const downloadBlob = result.downloadBlob || result.blob;
+      savedPath = await deliverFirefoxDownload(job, {
+        blob: downloadBlob,
+        dataUrl: downloadBlob === result.blob ? dataUrl : null,
+        filename,
+        formatMeta
+      });
     }
-    await notifyPngReady(job.tabId, result, { wantsCopy, wantsDownload, filename });
+    await notifyPngReady(job.tabId, result, {
+      wantsCopy,
+      wantsDownload,
+      filename: savedPath,
+      formatLabel: formatMeta.label
+    });
     return;
   }
 
@@ -32,20 +154,47 @@ installCaptureController(async (job, selection, snapshot) => {
   try {
     stitcher.begin(prepared.capture);
     await captureFrames(job, prepared.capture, (url, frame) => stitcher.addFrame(url, frame));
-    const result = stitcher.finish();
-    const wantsCopy = selection?.outputAction !== "download";
-    const wantsDownload = selection?.outputAction === "download" || selection?.outputAction === "both";
-    if (wantsCopy) await copyPng(job, result.dataUrl);
-    let filename = "";
+    const useBlob = typeof stitcher.finishBlob === "function" &&
+      (typeof Worker === "function" && typeof createImageBitmap === "function");
+    const result = useBlob
+      ? await stitcher.finishBlob(
+        (canvas, opts) => encodeImageInFirefoxWorker(canvas, job.controller?.signal, opts),
+        { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
+      )
+      : stitcher.finish(primarySpec.mimeType, primarySpec.quality, extraSpec);
+    if (wantsCopy) {
+      if (result.blob) {
+        const copied = await copyBlob(job, result.blob);
+        if (!copied) {
+          await ensureSelectedTab(job);
+          await job.page("X_SHOT_COPY", { dataUrl: await job.step(() => blobToDataUrl(result.blob)) });
+        }
+      } else {
+        await copyPng(job, result.dataUrl);
+      }
+    }
+    let savedPath = "";
     if (wantsDownload) {
-      filename = typeof buildPngFilename === "function"
-        ? buildPngFilename(selection) : `X-Post-Screenshot/x-post-${Date.now()}.png`;
-      await job.page("X_SHOT_DOWNLOAD", { dataUrl: result.dataUrl, filename });
+      const filename = typeof buildPngFilename === "function"
+        ? buildPngFilename(selection) : `X-Post-Screenshot/x-post-${Date.now()}.${formatMeta.ext}`;
+      const downloadBlob = result.downloadBlob || result.blob || null;
+      const downloadDataUrl = result.downloadDataUrl || (downloadBlob ? null : result.dataUrl);
+      savedPath = await deliverFirefoxDownload(job, {
+        blob: downloadBlob,
+        dataUrl: downloadDataUrl,
+        filename,
+        formatMeta
+      });
     }
     if (prepared.hasVideo && wantsCopy && !wantsDownload) {
       await notify(job.tabId, "success", "视频帖已复制静态截图（Firefox 版暂不录制视频）");
     } else if (typeof notifyPngReady === "function") {
-      await notifyPngReady(job.tabId, result, { wantsCopy, wantsDownload, filename });
+      await notifyPngReady(job.tabId, result, {
+        wantsCopy,
+        wantsDownload,
+        filename: savedPath,
+        formatLabel: formatMeta.label
+      });
     } else {
       await notify(job.tabId, "success", result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板");
     }
@@ -55,9 +204,14 @@ installCaptureController(async (job, selection, snapshot) => {
 }, undefined, firefoxSelectionOptions);
 
 async function firefoxSelectionOptions() {
+  if (typeof readSelectionOptions === "function") {
+    const { options } = await readSelectionOptions();
+    return { ...options, recordMp4: false };
+  }
   const storage = (globalThis.browser ?? chrome).storage?.local;
   const settings = storage ? await storage.get([
-    "backgroundPng", "outputAction", "hideMetrics", "cardPadding", "galleryLayout", "exportScale"
+    "backgroundPng", "outputAction", "hideMetrics", "cardPadding", "galleryLayout",
+    "exportScale", "downloadFormat", "filenameTimestamp"
   ]) : {};
   return {
     backgroundPng: settings.backgroundPng !== false,
@@ -66,7 +220,9 @@ async function firefoxSelectionOptions() {
     hideMetrics: settings.hideMetrics === true,
     galleryLayout: settings.galleryLayout === "original" ? "original" : "smart",
     cardPadding: settings.cardPadding === true,
-    exportScale: ["auto", "1", "2", "3"].includes(settings.exportScale) ? settings.exportScale : "auto"
+    exportScale: ["auto", "1", "2", "3"].includes(settings.exportScale) ? settings.exportScale : "auto",
+    downloadFormat: ["png", "webp", "jpeg"].includes(settings.downloadFormat) ? settings.downloadFormat : "png",
+    filenameTimestamp: settings.filenameTimestamp === true
   };
 }
 

@@ -240,7 +240,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return { dataUrl, width: natW, height: natH };
   }
 
-  async function loadRaster(source, signal, allowSvg = false) {
+  async function loadRaster(source, signal, allowSvg = false, needDimensions = true) {
     signal.throwIfAborted();
     const request = new AbortController();
     const abort = () => request.abort(signal.reason);
@@ -265,7 +265,24 @@ globalThis.xShotRenderPostSnapshot = (() => {
       const svgAllowed = allowSvg && isRemote && isTwimgHost(new URL(url).hostname);
       const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
       const mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
-      const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
+      const typedBlob = blob.slice(0, blob.size, mime);
+      // In faithful mode we do not need intrinsic dimensions: validate decodability
+      // off-main-thread via createImageBitmap concurrently with Base64 encoding.
+      if (!needDimensions && mime !== "image/svg+xml" && typeof createImageBitmap === "function") {
+        const [dataUrl, bitmap] = await Promise.all([
+          blobDataUrl(typedBlob, request.signal),
+          createImageBitmap(typedBlob).catch(() => {
+            request.signal.throwIfAborted();
+            throw new Error("无法读取图片");
+          })
+        ]);
+        const width = bitmap.width;
+        const height = bitmap.height;
+        bitmap.close();
+        request.signal.throwIfAborted();
+        return { dataUrl, width, height };
+      }
+      const dataUrl = await blobDataUrl(typedBlob, request.signal);
       const image = await loadImage(dataUrl, request.signal);
       if (mime === "image/svg+xml") return rasterizeSvgImage(image);
       return { dataUrl, width: image.naturalWidth, height: image.naturalHeight };
@@ -453,7 +470,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         return SAFE_DATA_IMAGE.test(raw) ? `url("${raw}")` : "none";
       }
       try {
-        const raster = await load(raw, true);
+        const raster = await load(raw, true, false);
         return `url("${raster.dataUrl}")`;
       } catch {
         signal.throwIfAborted();
@@ -517,7 +534,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
             el.setAttribute("href", `#${prefix}_${val.slice(1)}`);
           } else if (lowerTag === "image") {
             try {
-              const raster = await context.load(val, true);
+              const raster = await context.load(val, true, false);
               el.setAttribute("href", raster.dataUrl);
             } catch {
               context.signal.throwIfAborted();
@@ -530,7 +547,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     } else if (lowerTag === "img") {
       if (typeof attrs.src === "string" && attrs.src) {
         try {
-          const raster = await context.load(attrs.src, true);
+          const raster = await context.load(attrs.src, true, false);
           el.setAttribute("src", raster.dataUrl);
         } catch {
           context.signal.throwIfAborted();
@@ -764,11 +781,15 @@ globalThis.xShotRenderPostSnapshot = (() => {
     // XML escapes markup, while these characters must be replaced for XML to parse.
     const xml = new XMLSerializer().serializeToString(svg)
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff\uD800-\uDFFF]/gu, "\ufffd");
+    // Minimal percent-encoding avoids 3x expansion of inline Base64 data URLs and CSS syntax.
     // A blob URL containing foreignObject taints the canvas in Chrome.
-    return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(xml);
+    const encoded = xml.replace(/[%#\r\n\t<>"{}|\\^`]/g, (ch) =>
+      "%" + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")
+    );
+    return "data:image/svg+xml;charset=utf-8," + encoded;
   }
 
-  return async function xShotRenderPostSnapshot(snapshot, signal, encodePng) {
+  return async function xShotRenderPostSnapshot(snapshot, signal, encodeImage, formatOptions = {}) {
     signal?.throwIfAborted();
     if (!Array.isArray(snapshot?.posts) || !snapshot.posts.length) throw new Error("没有可截图的帖子内容");
     const work = new AbortController();
@@ -777,9 +798,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
     let canvas;
     try {
       const images = new Map();
-      const load = (src, allowSvg = false) => {
+      const load = (src, allowSvg = false, needDimensions = true) => {
         const key = `${allowSvg ? "1" : "0"}:${src}`;
-        if (!images.has(key)) images.set(key, loadRaster(src, work.signal, allowSvg));
+        if (!images.has(key)) images.set(key, loadRaster(src, work.signal, allowSvg, needDimensions));
         return images.get(key);
       };
 
@@ -823,12 +844,22 @@ globalThis.xShotRenderPostSnapshot = (() => {
         context.fillRect(0, 0, width, height);
       }
       context.drawImage(image, 0, 0);
-      const blob = encodePng
-        ? await encodePng(canvas, work.signal)
-        : await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const mimeType = formatOptions.mimeType || "image/png";
+      const quality = formatOptions.quality;
+      const encode = (type, q) => encodeImage
+        ? encodeImage(canvas, work.signal, { mimeType: type, quality: q })
+        : new Promise((resolve) => canvas.toBlob(resolve, type, q));
+      const blob = await encode(mimeType, quality);
       work.signal.throwIfAborted();
       if (!blob?.size) throw new Error("PNG 编码失败");
-      return { ok: true, blob, width, height, scaled: scale < baseScale };
+      let downloadBlob;
+      const extraFormat = formatOptions.extraFormat;
+      if (extraFormat?.mimeType && extraFormat.mimeType !== mimeType) {
+        downloadBlob = await encode(extraFormat.mimeType, extraFormat.quality);
+        work.signal.throwIfAborted();
+        if (!downloadBlob?.size) throw new Error("图片编码失败");
+      }
+      return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled: scale < baseScale };
     } finally {
       work.abort();
       signal?.removeEventListener("abort", abort);

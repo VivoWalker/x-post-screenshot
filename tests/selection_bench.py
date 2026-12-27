@@ -101,6 +101,8 @@ def run_fixture(browser, source, config):
         page.goto("https://x.com/home")
         page.add_style_tag(path=ROOT / "content.css")
         page.evaluate(FIXTURE, config)
+        if "function getStatusId(" not in source and (ROOT / "dom-shared.js").is_file():
+            page.add_script_tag(path=ROOT / "dom-shared.js")
         page.add_script_tag(content=source.replace(marker, hook + marker, 1))
         result = page.evaluate("benchRun()")
         return median(result["times"]), result["reads"]

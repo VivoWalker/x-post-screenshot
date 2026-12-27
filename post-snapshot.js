@@ -1,4 +1,6 @@
 (() => {
+  if (globalThis.__xShotSnapshotLoaded) return;
+  globalThis.__xShotSnapshotLoaded = true;
   const QUOTE_FRAME = '[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]';
   const AUTHOR = '[data-testid="User-Name"], [data-slot="post-author"], [data-slot="user-name"]';
   const AVATAR = '[data-post-avatar], [data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-slot="post-avatar"]';
@@ -127,8 +129,25 @@
   const BORDER_EDGE_PROPS = new Set(BORDER_EDGES.flatMap((edge) =>
     ["width", "style", "color"].map((part) => `border-${edge}-${part}`)));
   const TEXT_PAINT_PROPS = new Set(["color", "-webkit-text-fill-color"]);
+  const GUARD_PROPS = [
+    "position", "display", "transform", "perspective", "offset-path",
+    "text-decoration-line", "background-image", "-webkit-text-stroke-width",
+    "column-rule-style", "text-emphasis-style", "-webkit-line-clamp",
+    "-webkit-box-orient", "overflow-y"
+  ];
+  const POS_PROPS = new Set(["top", "right", "bottom", "left"]);
+  const TEXT_DEC_PROPS = new Set([
+    "text-decoration-color", "text-decoration-style",
+    "text-decoration-thickness", "text-underline-offset"
+  ]);
+  const BG_SUB_PROPS = new Set([
+    "background-position", "background-position-x", "background-position-y",
+    "background-size", "background-repeat", "background-origin", "background-attachment"
+  ]);
+  const OFFSET_SUB_PROPS = new Set(["offset-anchor", "offset-position"]);
 
   let cachedVisualProps = null;
+  let cachedHtmlProps = null;
 
   function statusIdFromHref(href) {
     if (typeof xShotStatusId === "function") return xShotStatusId(href);
@@ -228,13 +247,35 @@
     }
   }
 
+  function bestSrcsetUrl(srcset) {
+    if (!srcset) return "";
+    let bestUrl = "";
+    let bestScore = -1;
+    // Split on comma followed by whitespace so commas inside URL paths stay intact.
+    for (const part of srcset.trim().split(/,\s+/)) {
+      const tokens = part.trim().split(/\s+/);
+      const rawUrl = tokens[0]?.replace(/,$/, "");
+      const candidate = assetUrl(rawUrl);
+      if (!candidate) continue;
+      const descriptor = tokens[1] || "";
+      const match = descriptor.match(/^(\d+(?:\.\d+)?)([wx])$/i);
+      const score = match
+        ? (match[2].toLowerCase() === "w" ? Number(match[1]) : Number(match[1]) * 1000)
+        : 0;
+      if (score >= bestScore) {
+        bestScore = score;
+        bestUrl = candidate;
+      }
+    }
+    return bestUrl;
+  }
+
   function imageUrl(image) {
     if (!image) return "";
     const src = assetUrl(image.getAttribute("data-src")) || assetUrl(image.currentSrc) || assetUrl(image.getAttribute("src"));
     if (src) return src;
     const srcset = image.getAttribute("srcset") || image.closest("picture")?.querySelector("source[srcset]")?.getAttribute("srcset");
-    const srcsetUrl = srcset?.trim().split(/\s+/)[0].replace(/,$/, "");
-    return assetUrl(srcsetUrl);
+    return bestSrcsetUrl(srcset);
   }
 
   function quoteFrame(root) {
@@ -322,6 +363,7 @@
   }
 
   function horizontalScroller(node, root) {
+    if (typeof xShotHorizontalScroller === "function") return xShotHorizontalScroller(node, root);
     for (let parent = node.parentElement; parent && parent !== root; parent = parent.parentElement) {
       if (parent.clientWidth && parent.scrollWidth > parent.clientWidth + 4 &&
           ["auto", "scroll", "hidden"].includes(getComputedStyle(parent).overflowX)) return parent;
@@ -363,6 +405,7 @@
   }
 
   function assetKey(src) {
+    if (typeof xShotNormalizeMediaKey === "function") return xShotNormalizeMediaKey(src);
     if (src.startsWith("data:")) return src;
     const url = new URL(src);
     url.searchParams.delete("name");
@@ -471,6 +514,7 @@
       props.push(prop);
     }
     cachedVisualProps = props;
+    cachedHtmlProps = props.filter((prop) => !SVG_ONLY_PROPS.has(prop));
     return props;
   }
 
@@ -562,14 +606,54 @@
 
     return {
       visualProps,
+      htmlProps: cachedHtmlProps || visualProps,
       getDefault,
       dispose() { host.remove(); }
     };
   }
 
-  function snapshotStyleValues(computed, props) {
+  function snapshotStyleValues(computed, props, isSvg = false) {
     const out = Object.create(null);
-    for (const prop of props) out[prop] = computed.getPropertyValue(prop);
+    for (const guard of GUARD_PROPS) {
+      out[guard] = computed.getPropertyValue(guard);
+    }
+    const skipPos = out["position"] === "static";
+    const skipTransformOrigin = out["transform"] === "none";
+    const skipPerspectiveOrigin = out["perspective"] === "none";
+    const skipOffsetSub = out["offset-path"] === "none";
+    const skipTextDec = out["text-decoration-line"] === "none";
+    const skipBgSub = out["background-image"] === "none";
+    const skipStrokeColor = out["-webkit-text-stroke-width"] === "0px";
+    const skipColRule = out["column-rule-style"] === "none";
+    const skipTextEmp = out["text-emphasis-style"] === "none";
+
+    // Read border widths first so style/color are skipped when width is 0px.
+    const zeroBorderEdges = new Set();
+    for (const edge of BORDER_EDGES) {
+      const wProp = `border-${edge}-width`;
+      const wVal = computed.getPropertyValue(wProp);
+      out[wProp] = wVal;
+      if (wVal === "0px") zeroBorderEdges.add(edge);
+    }
+
+    for (const prop of props) {
+      if (prop in out) continue;
+      if (!isSvg && SVG_ONLY_PROPS.has(prop)) continue;
+      if (BORDER_EDGE_PROPS.has(prop)) {
+        const edge = prop.slice(7, prop.indexOf("-", 7));
+        if (zeroBorderEdges.has(edge)) continue;
+      }
+      if (skipPos && POS_PROPS.has(prop)) continue;
+      if (skipTransformOrigin && prop === "transform-origin") continue;
+      if (skipPerspectiveOrigin && prop === "perspective-origin") continue;
+      if (skipOffsetSub && OFFSET_SUB_PROPS.has(prop)) continue;
+      if (skipTextDec && TEXT_DEC_PROPS.has(prop)) continue;
+      if (skipBgSub && BG_SUB_PROPS.has(prop)) continue;
+      if (skipStrokeColor && prop === "-webkit-text-stroke-color") continue;
+      if (skipColRule && prop === "column-rule-color") continue;
+      if (skipTextEmp && prop === "text-emphasis-color") continue;
+      out[prop] = computed.getPropertyValue(prop);
+    }
     return out;
   }
 
@@ -660,10 +744,13 @@
     for (const edge of BORDER_EDGES) {
       const prop = `border-${edge}`;
       const width = values[`${prop}-width`];
+      // A zero-width solid border would become medium-width if only its style were copied.
+      if (width === "0px") {
+        if (defaults[`${prop}-width`] !== "0px") decls.push(`${prop}:0px none`);
+        continue;
+      }
       const style = values[`${prop}-style`];
       const color = values[`${prop}-color`];
-      // A zero-width solid border would become medium-width if only its style were copied.
-      if (width === "0px" && defaults[`${prop}-width`] === width) continue;
       if (width && style && color) decls.push(`${prop}:${width} ${style} ${color}`);
     }
   }
@@ -701,8 +788,11 @@
   }) {
     const tag = isSvg ? el.localName : el.tagName.toLowerCase();
     const def = defaultReader.getDefault(tag, isSvg);
-    const values = snapshotStyleValues(computed, defaultReader.visualProps);
+    const activeProps = isSvg ? defaultReader.visualProps : defaultReader.htmlProps;
+    const values = snapshotStyleValues(computed, activeProps, isSvg);
     const decls = [];
+    let measuredRect = null;
+    const getRect = () => (measuredRect ??= el.getBoundingClientRect());
 
     const pos = values["position"];
     const display = values["display"];
@@ -722,8 +812,7 @@
       (values["overflow-y"] === "hidden" || values["overflow-y"] === "clip")
     );
 
-    for (const prop of defaultReader.visualProps) {
-      if (!isSvg && SVG_ONLY_PROPS.has(prop)) continue;
+    for (const prop of activeProps) {
       if (BORDER_EDGE_PROPS.has(prop)) continue;
 
       if (isRoot) {
@@ -807,7 +896,7 @@
         const overflowY = values["overflow-y"];
         const w = computed.getPropertyValue("width");
         const h = reflowHeight ? "auto" : computed.getPropertyValue("height");
-        const rect = el.getBoundingClientRect();
+        const rect = getRect();
         const isAbs = pos === "absolute" || pos === "fixed";
 
         let emitWidth = false;
@@ -865,7 +954,7 @@
 
     if (headerMinHeight) decls.push(`min-height:${headerMinHeight}px`);
 
-    const parentContentWidth = Math.max(0, el.getBoundingClientRect().width -
+    const parentContentWidth = Math.max(0, getRect().width -
       parseFloat(values["padding-left"] || 0) - parseFloat(values["padding-right"] || 0) -
       parseFloat(values["border-left-width"] || 0) - parseFloat(values["border-right-width"] || 0));
     const isFlex = display === "flex" || display === "inline-flex";
@@ -887,15 +976,15 @@
     if (display === "none") return "";
 
     const def = defaultReader.getDefault("span", false);
-    const values = snapshotStyleValues(pseudoStyle, defaultReader.visualProps);
+    const values = snapshotStyleValues(pseudoStyle, defaultReader.htmlProps, false);
     const decls = [`content:${content}`];
-    const pos = pseudoStyle.getPropertyValue("position");
-    const transform = pseudoStyle.getPropertyValue("transform");
-    const bgImage = pseudoStyle.getPropertyValue("background-image");
-    const textDecLine = pseudoStyle.getPropertyValue("text-decoration-line");
+    const pos = values["position"];
+    const transform = values["transform"];
+    const bgImage = values["background-image"];
+    const textDecLine = values["text-decoration-line"];
 
-    for (const prop of defaultReader.visualProps) {
-      if (SVG_ONLY_PROPS.has(prop) || BORDER_EDGE_PROPS.has(prop)) continue;
+    for (const prop of defaultReader.htmlProps) {
+      if (BORDER_EDGE_PROPS.has(prop)) continue;
       if (prop === "transform-origin" && transform === "none") continue;
       if ((prop === "top" || prop === "right" || prop === "bottom" || prop === "left") && pos === "static") continue;
       if ((prop === "text-decoration-color" || prop === "text-decoration-style" ||
@@ -1148,6 +1237,13 @@
         if (bar.getClientRects().length) reflowTargets.push(bar);
       }
     }
+    const reflowAncestors = new Set();
+    for (const target of reflowTargets) {
+      for (let cur = target; cur; cur = cur.parentElement) {
+        reflowAncestors.add(cur);
+        if (cur === cardBox) break;
+      }
+    }
 
     const styleIndex = new Map();
     const styles = [];
@@ -1200,7 +1296,7 @@
           isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
           usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node),
           // Drop the source height of excluded ancestors so the copy can shrink.
-          reflowHeight: reflowTargets.some((target) => node.contains(target))
+          reflowHeight: reflowAncestors.has(node)
         });
         const sIdx = internStyle(cssText);
 
@@ -1424,23 +1520,31 @@
     return readCard(article, undefined, true, options).post;
   }
 
-  // Share UA style probes and stylesheet scans only within one synchronous selection.
-  function xShotReadPosts(articles, options = {}) {
-    if (articles.length < 2) return articles.map((article) => xShotReadPost(article, options));
+  function xShotCreateSnapshotBatch() {
     const byFamily = new Map();
-    const batch = {
-      reader: createDefaultStyleReader(),
+    const reader = createDefaultStyleReader();
+    return {
+      reader,
       fonts(families) {
         const key = JSON.stringify([...families].sort());
         if (!byFamily.has(key)) byFamily.set(key, collectUsedFonts(families));
         return byFamily.get(key);
+      },
+      dispose() {
+        reader.dispose();
       }
     };
+  }
+
+  // Share UA style probes and stylesheet scans only within one synchronous selection.
+  function xShotReadPosts(articles, options = {}) {
+    if (articles.length < 2) return articles.map((article) => xShotReadPost(article, options));
+    const batch = xShotCreateSnapshotBatch();
     try {
       const shared = { ...options, batch };
       return articles.map((article) => xShotReadPost(article, shared));
     } finally {
-      batch.reader.dispose();
+      batch.dispose();
     }
   }
 
@@ -1471,6 +1575,9 @@
   }
 
   function waitForMediaChange(root, ready, timeout, signal) {
+    if (typeof xShotWaitForMediaChange === "function") {
+      return xShotWaitForMediaChange(root, ready, timeout, signal);
+    }
     signal.throwIfAborted();
     if (ready()) return Promise.resolve();
     return new Promise((resolve, reject) => {
@@ -1496,6 +1603,9 @@
     const pending = Array.from(article.querySelectorAll("img"))
       .filter((img) => img.getClientRects().length && !img.complete);
     if (!pending.length) return Promise.resolve();
+    if (typeof xShotWaitForImageElements === "function") {
+      return xShotWaitForImageElements(pending, timeout, signal, { requireLoaded: false });
+    }
     return new Promise((resolve, reject) => {
       const remaining = new Set(pending);
       let timer;
@@ -1524,10 +1634,8 @@
   }
 
   async function scanCarousel(card, scroller, deadline, signal) {
-    scroller.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
     const slots = new Map();
-    const direction = getComputedStyle(scroller).direction === "rtl" ? -1 : 1;
-    function collect(entries) {
+    function collect(direction, entries) {
       const bounds = scroller.getBoundingClientRect();
       let bestOverlap = 0;
       let visibleAsset = false;
@@ -1546,35 +1654,50 @@
       }
       return visibleAsset;
     }
-    collect(card.entries);
 
     let reachedEnd = false;
-    const previousLeft = scroller.scrollLeft;
-    const previousSnap = scroller.style.getPropertyValue("scroll-snap-type");
-    const previousPriority = scroller.style.getPropertyPriority("scroll-snap-type");
-    scroller.style.setProperty("scroll-snap-type", "none", "important");
-    try {
-      let position = 0;
-      for (let pass = 0; pass < 30 && scroller.isConnected && performance.now() < deadline; pass++) {
-        signal.throwIfAborted();
-        scroller.scrollTo({ left: direction * position, behavior: "instant" });
-        await waitForMediaChange(scroller, () => collect(card.readEntries()),
-          Math.min(900, Math.max(0, deadline - performance.now())), signal);
-        if (!scroller.isConnected) break;
-        const maximum = scroller.scrollWidth - scroller.clientWidth;
-        const actual = direction * scroller.scrollLeft;
-        const visibleAsset = collect(card.readEntries());
-        if (Math.abs(actual - position) > 2 || !scroller.clientWidth) break;
-        if (actual >= maximum - 1) {
-          reachedEnd = visibleAsset;
-          break;
+    if (typeof xShotScanCarouselTrack === "function") {
+      let initial = true;
+      const result = await xShotScanCarouselTrack(
+        scroller,
+        (direction) => {
+          const list = initial ? (initial = false, card.entries) : card.readEntries();
+          return collect(direction, list);
+        },
+        { deadline, stepRatio: 0.85, maxPasses: 30, stepWaitMs: 900, signal }
+      );
+      reachedEnd = result.reachedEnd;
+    } else {
+      scroller.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      const direction = getComputedStyle(scroller).direction === "rtl" ? -1 : 1;
+      collect(direction, card.entries);
+      const previousLeft = scroller.scrollLeft;
+      const previousSnap = scroller.style.getPropertyValue("scroll-snap-type");
+      const previousPriority = scroller.style.getPropertyPriority("scroll-snap-type");
+      scroller.style.setProperty("scroll-snap-type", "none", "important");
+      try {
+        let position = 0;
+        for (let pass = 0; pass < 30 && scroller.isConnected && performance.now() < deadline; pass++) {
+          signal.throwIfAborted();
+          scroller.scrollTo({ left: direction * position, behavior: "instant" });
+          await waitForMediaChange(scroller, () => collect(direction, card.readEntries()),
+            Math.min(900, Math.max(0, deadline - performance.now())), signal);
+          if (!scroller.isConnected) break;
+          const maximum = scroller.scrollWidth - scroller.clientWidth;
+          const actual = direction * scroller.scrollLeft;
+          const visibleAsset = collect(direction, card.readEntries());
+          if (Math.abs(actual - position) > 2 || !scroller.clientWidth) break;
+          if (actual >= maximum - 1) {
+            reachedEnd = visibleAsset;
+            break;
+          }
+          position = Math.min(maximum, position + Math.max(1, Math.floor(scroller.clientWidth * 0.85)));
         }
-        position = Math.min(maximum, position + Math.max(1, Math.floor(scroller.clientWidth * 0.85)));
+      } finally {
+        scroller.scrollTo({ left: previousLeft, behavior: "instant" });
+        if (previousSnap) scroller.style.setProperty("scroll-snap-type", previousSnap, previousPriority);
+        else scroller.style.removeProperty("scroll-snap-type");
       }
-    } finally {
-      scroller.scrollTo({ left: previousLeft, behavior: "instant" });
-      if (previousSnap) scroller.style.setProperty("scroll-snap-type", previousSnap, previousPriority);
-      else scroller.style.removeProperty("scroll-snap-type");
     }
     const entries = Array.from(slots.values()).sort((a, b) => a.position - b.position);
     return { entries, incomplete: !reachedEnd || entries.some((entry) => !entry.src) };
@@ -1631,17 +1754,31 @@
     return Math.abs(end - scroller.scrollWidth) <= gap ? items : null;
   }
 
+  const PHOTO_BADGE_LABEL = /^(?:alt|gif|4k|hd|live|\d+:\d+)$/i;
+
+  function isHarmlessPhotoOverlayText(link) {
+    const raw = (link.textContent || "").trim();
+    if (!raw) return true;
+    const tokens = raw.split(/\s+/).filter(Boolean);
+    return tokens.length <= 2 && tokens.every((token) => PHOTO_BADGE_LABEL.test(token));
+  }
+
   // Only replace a complete, photo-only grid. Never absorb an author, quote or controls.
+  // Tolerate harmless photo overlay badges such as ALT pills inside each photo link.
   function xShotLargePhotoGrid(link) {
     const grid = link.parentElement;
     if (!grid || grid.children.length < 5 || getComputedStyle(grid).display !== "grid" ||
-        grid.scrollWidth > grid.clientWidth + 4 || grid.querySelector("video, button, time, article") ||
-        grid.textContent.trim()) return null;
+        grid.scrollWidth > grid.clientWidth + 4 || grid.querySelector("video, time, article")) return null;
     const id = mediaPermalink(link)?.id;
     if (!id) return null;
     const items = [];
     for (const child of grid.children) {
       if (!child.matches(MEDIA_LINK)) return null;
+      if (!isHarmlessPhotoOverlayText(child)) return null;
+      for (const btn of child.querySelectorAll("button")) {
+        const label = (btn.textContent || "").trim();
+        if (label && !PHOTO_BADGE_LABEL.test(label)) return null;
+      }
       const ref = mediaPermalink(child);
       const image = child.querySelector("img");
       const src = imageUrl(image);
@@ -1886,7 +2023,7 @@
   }
 
   Object.assign(globalThis, {
-    xShotReadPost, xShotReadPosts, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotReadPost, xShotReadPosts, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
     xShotMeasuredGalleryItems, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();

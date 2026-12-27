@@ -1,5 +1,12 @@
 importScripts("capture-controller.js");
 
+const OFFSCREEN_IDLE_MS = 45_000;
+const offscreenPool = {
+  reusable: false,
+  hasUserMedia: false,
+  idleTimer: null
+};
+
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.url !== chrome.runtime.getURL("offscreen.html") || !activeCapture ||
       message?.jobId !== activeCapture.id) return;
@@ -11,16 +18,29 @@ installCaptureController(async (job, selection, snapshot) => {
   const { tabId } = job;
   const offscreen = (type, fields = {}, ms) => job.step(() =>
     chrome.runtime.sendMessage({ target: "offscreen", type, jobId: job.id, ...fields }), ms).then(requireSuccess);
+  const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
+  const downloadFormat = ["png", "webp", "jpeg"].includes(selection?.downloadFormat) ? selection.downloadFormat : "png";
+
   if (snapshot) {
     const complete = await completePostSnapshot(job, selection, snapshot);
     await ensureOffscreenDocument(job, ["BLOBS"]);
-    const result = await offscreen("X_SHOT_RENDER_POSTS", { snapshot: complete }, 60000);
+    const result = await offscreen("X_SHOT_RENDER_POSTS", {
+      snapshot: complete, outputAction: action, downloadFormat
+    }, 60000);
     const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
-    if (!blob.size) throw new Error("后台截图未生成有效的 PNG");
-    await deliverPngOutput(job, { blob, blobUrl: result.blobUrl, result, selection, snapshot: complete });
+    if (!blob.size) throw new Error("后台截图未生成有效的图片");
+    await deliverPngOutput(job, {
+      blob,
+      blobUrl: result.blobUrl,
+      downloadBlobUrl: result.downloadBlobUrl,
+      result,
+      selection,
+      snapshot: complete
+    });
     return;
   }
-  const offscreenReady = ensureOffscreenDocument(job);
+
+  let offscreenReady = ensureOffscreenDocument(job, ["BLOBS"]);
   offscreenReady.catch(() => {});
   job.offscreenReady = offscreenReady;
   const stillOnly = Boolean(selection.multi) || !(await job.step(async () => {
@@ -30,6 +50,13 @@ installCaptureController(async (job, selection, snapshot) => {
   const prepared = await job.page("X_SHOT_PREPARE", { selection, stillOnly }, 90000);
   const { capture } = prepared;
   const forVideo = !stillOnly && prepared.hasVideo;
+  job.usedMedia = forVideo;
+  if (forVideo) {
+    await offscreenReady;
+    offscreenReady = ensureOffscreenDocument(job, ["BLOBS", "USER_MEDIA"]);
+    offscreenReady.catch(() => {});
+    job.offscreenReady = offscreenReady;
+  }
   const stitchReady = offscreenReady.then(() => offscreen("X_SHOT_BEGIN", { capture }));
   const stitchFrame = (dataUrl, frame) => offscreen("X_SHOT_FRAME", { dataUrl, frame });
   if (forVideo) {
@@ -38,7 +65,6 @@ installCaptureController(async (job, selection, snapshot) => {
   } else {
     await Promise.all([stitchReady, captureFrames(job, capture, stitchFrame, stitchReady)]);
   }
-  const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
   const wantsCopy = action !== "download";
   const wantsDownload = action === "download" || action === "both";
   let asBlob = false;
@@ -49,7 +75,12 @@ installCaptureController(async (job, selection, snapshot) => {
       asBlob = typeof chrome.downloads?.download === "function" && await hasOptionalPermission("downloads");
     }
   }
-  const result = await offscreen("X_SHOT_FINISH", { forVideo, asBlob });
+  const result = await offscreen("X_SHOT_FINISH", {
+    forVideo,
+    asBlob,
+    outputAction: action,
+    downloadFormat
+  });
   if (forVideo) {
     if (!(await hasOptionalPermission("tabCapture"))) {
       throw new Error("请在扩展选项中重新开启 MP4 录制以授予录屏权限");
@@ -79,7 +110,7 @@ installCaptureController(async (job, selection, snapshot) => {
       url: recording.dataUrl, filename, saveAs: false, conflictAction: "uniquify"
     }));
     recording.dataUrl = null;
-    await waitForDownload(downloadId);
+    await waitForDownload(downloadId, "MP4");
     let shown = true;
     try { await chrome.downloads.show(downloadId); } catch { shown = false; }
     await notify(tabId, "success", recording.truncated
@@ -88,20 +119,36 @@ installCaptureController(async (job, selection, snapshot) => {
     return;
   }
 
-  await deliverPngOutput(job, { blobUrl: result.blobUrl, dataUrl: result.dataUrl, result, selection });
+  await deliverPngOutput(job, {
+    blobUrl: result.blobUrl,
+    downloadBlobUrl: result.downloadBlobUrl,
+    dataUrl: result.dataUrl,
+    downloadDataUrl: result.downloadDataUrl,
+    result,
+    selection
+  });
 }, async (job) => {
   await Promise.allSettled([
     job?.offscreenReady ? bounded(job.offscreenReady.catch(() => {}), 3000) : undefined,
     job?.offscreenCreating ? bounded(job.offscreenCreating.catch(() => {}), 3000) : undefined
   ]);
-  if (await bounded(hasOffscreenDocument(), 3000)) await bounded(chrome.offscreen.closeDocument(), 3000);
+  const canReuse = Boolean(
+    job?.succeeded &&
+    !job.usedMedia &&
+    !offscreenPool.hasUserMedia &&
+    OFFSCREEN_IDLE_MS > 0
+  );
+  if (canReuse && await bounded(hasOffscreenDocument(), 3000)) {
+    offscreenPool.reusable = true;
+    await bounded(
+      chrome.runtime.sendMessage({ target: "offscreen", type: "X_SHOT_RELEASE" }).catch(() => {}),
+      1500
+    );
+    scheduleOffscreenIdleClose();
+    return;
+  }
+  await closeOffscreenDocument();
 }, chromeSelectionOptions);
-
-async function hasOptionalPermission(name) {
-  if (typeof chrome.permissions?.contains !== "function") return true;
-  if (chrome.runtime.getManifest?.()?.permissions?.includes(name)) return true;
-  return Boolean(await chrome.permissions.contains({ permissions: [name] }));
-}
 
 async function canRecordMp4(mp4Enabled) {
   return mp4Enabled === true && await hasOptionalPermission("tabCapture") &&
@@ -109,30 +156,26 @@ async function canRecordMp4(mp4Enabled) {
 }
 
 async function chromeSelectionOptions() {
-  const settings = await chrome.storage.local.get([
-    "backgroundPng", "mp4Enabled", "outputAction", "hideMetrics", "cardPadding", "galleryLayout", "exportScale"
-  ]);
+  const { settings, options } = await readSelectionOptions(["mp4Enabled"]);
   return {
-    backgroundPng: settings.backgroundPng !== false,
-    recordMp4: await canRecordMp4(settings.mp4Enabled),
-    outputAction: ["copy", "download", "both"].includes(settings.outputAction) ? settings.outputAction : "copy",
-    hideMetrics: settings.hideMetrics === true,
-    galleryLayout: settings.galleryLayout === "original" ? "original" : "smart",
-    cardPadding: settings.cardPadding === true,
-    exportScale: ["auto", "1", "2", "3"].includes(settings.exportScale) ? settings.exportScale : "auto"
+    ...options,
+    recordMp4: await canRecordMp4(settings.mp4Enabled)
   };
 }
 
-async function deliverPngOutput(job, { blob, blobUrl, dataUrl, result, selection, snapshot }) {
+async function deliverPngOutput(job, {
+  blob, blobUrl, downloadBlobUrl, dataUrl, downloadDataUrl, result, selection, snapshot
+}) {
   const action = ["copy", "download", "both"].includes(selection?.outputAction) ? selection.outputAction : "copy";
   const wantsCopy = action !== "download";
   const wantsDownload = action === "download" || action === "both";
+  const formatMeta = formatDownloadMeta(selection?.downloadFormat);
   let resolvedBlob = blob || null;
   const ensureBlob = async () => {
     if (resolvedBlob) return resolvedBlob;
     if (!blobUrl) return null;
     resolvedBlob = await job.step(() => fetch(blobUrl).then((response) => response.blob()));
-    if (!resolvedBlob.size) throw new Error("原样截图未生成有效的 PNG");
+    if (!resolvedBlob.size) throw new Error("原样截图未生成有效的图片");
     return resolvedBlob;
   };
   let resolvedDataUrl = dataUrl || null;
@@ -142,6 +185,15 @@ async function deliverPngOutput(job, { blob, blobUrl, dataUrl, result, selection
     if (!sourceBlob) throw new Error("没有可导出的截图数据");
     resolvedDataUrl = await job.step(() => blobToDataUrl(sourceBlob));
     return resolvedDataUrl;
+  };
+  const ensureDownloadDataUrl = async () => {
+    if (downloadDataUrl) return downloadDataUrl;
+    if (downloadBlobUrl) {
+      const dlBlob = await job.step(() => fetch(downloadBlobUrl).then((response) => response.blob()));
+      if (!dlBlob.size) throw new Error("没有可导出的下载图片");
+      return job.step(() => blobToDataUrl(dlBlob));
+    }
+    return ensureDataUrl();
   };
 
   if (wantsCopy) {
@@ -162,25 +214,33 @@ async function deliverPngOutput(job, { blob, blobUrl, dataUrl, result, selection
   }
 
   let filename = "";
+  let savedPath = "";
   if (wantsDownload) {
     filename = buildPngFilename(selection, snapshot);
     if (typeof chrome.downloads?.download === "function" && await hasOptionalPermission("downloads")) {
-      const downloadUrl = blobUrl || await ensureDataUrl();
+      const downloadUrl = downloadBlobUrl || downloadDataUrl || blobUrl || await ensureDataUrl();
       job.downloading = true;
       try {
         const downloadId = await job.step(() => chrome.downloads.download({
           url: downloadUrl, filename, saveAs: false, conflictAction: "uniquify"
         }));
-        await waitForDownload(downloadId);
+        await waitForDownload(downloadId, formatMeta.label);
+        savedPath = downloadDisplayPath(filename, true);
       } finally {
         job.downloading = false;
       }
     } else {
-      await job.page("X_SHOT_DOWNLOAD", { dataUrl: await ensureDataUrl(), filename });
+      await job.page("X_SHOT_DOWNLOAD", { dataUrl: await ensureDownloadDataUrl(), filename });
+      savedPath = downloadDisplayPath(filename, false);
     }
   }
 
-  await notifyPngReady(job.tabId, result, { wantsCopy, wantsDownload, filename });
+  await notifyPngReady(job.tabId, result, {
+    wantsCopy,
+    wantsDownload,
+    filename: savedPath,
+    formatLabel: formatMeta.label
+  });
 }
 
 function canUseWorkerClipboard() {
@@ -201,32 +261,31 @@ async function tryWorkerClipboard(job, blob) {
   });
 }
 
-function waitForDownload(id) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const timeout = setTimeout(() => {
-      chrome.downloads.cancel(id).catch(() => {});
-      finish(new Error("MP4 下载超时"));
-    }, 120000);
-    function finish(error) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      chrome.downloads.onChanged.removeListener(onChanged);
-      if (error) reject(error); else resolve();
-    }
-    function onChanged(change) {
-      if (change.id !== id || !change.state) return;
-      if (change.state.current === "complete") finish();
-      if (change.state.current === "interrupted") finish(new Error("MP4 下载中断"));
-    }
-    chrome.downloads.onChanged.addListener(onChanged);
-    chrome.downloads.search({ id }).then(([item]) => {
-      if (!item) return finish(new Error("找不到 MP4 下载任务"));
-      if (item.state === "complete") finish();
-      if (item?.state === "interrupted") finish(new Error("MP4 下载中断"));
-    }).catch(finish);
-  });
+function clearOffscreenIdleTimer() {
+  if (offscreenPool.idleTimer != null) {
+    clearTimeout(offscreenPool.idleTimer);
+    offscreenPool.idleTimer = null;
+  }
+}
+
+function scheduleOffscreenIdleClose() {
+  clearOffscreenIdleTimer();
+  const timer = setTimeout(() => {
+    offscreenPool.idleTimer = null;
+    if (activeCapture) return;
+    void closeOffscreenDocument();
+  }, OFFSCREEN_IDLE_MS);
+  timer?.unref?.();
+  offscreenPool.idleTimer = timer;
+}
+
+async function closeOffscreenDocument() {
+  clearOffscreenIdleTimer();
+  offscreenPool.reusable = false;
+  offscreenPool.hasUserMedia = false;
+  if (await bounded(hasOffscreenDocument(), 3000)) {
+    await bounded(chrome.offscreen.closeDocument(), 3000);
+  }
 }
 
 async function hasOffscreenDocument() {
@@ -240,10 +299,21 @@ async function hasOffscreenDocument() {
 }
 
 async function ensureOffscreenDocument(job, reasons = ["BLOBS", "USER_MEDIA"]) {
+  clearOffscreenIdleTimer();
+  const needsUserMedia = reasons.includes("USER_MEDIA");
+  if (offscreenPool.reusable && (!needsUserMedia || offscreenPool.hasUserMedia)) {
+    const stillOpen = await job.step(() => hasOffscreenDocument());
+    if (stillOpen) {
+      offscreenPool.reusable = false;
+      return;
+    }
+  }
+  offscreenPool.reusable = false;
   // A previous worker may have stopped while it owned this document.
   if (await job.step(() => hasOffscreenDocument())) {
     await job.step(() => chrome.offscreen.closeDocument());
   }
+  offscreenPool.hasUserMedia = needsUserMedia;
   const creating = chrome.offscreen.createDocument({
     url: "offscreen.html",
     reasons,

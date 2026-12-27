@@ -165,25 +165,38 @@ class XShotPngStitcher {
     return { canvas: framed, width: outW, height: outH, scaled: scaled || limitScale < 0.999 };
   }
 
-  finish() {
+  finish(mimeType = "image/png", quality, extraFormat = null) {
     try {
       const { canvas, width, height, scaled } = this.finalizeCanvas();
-      const dataUrl = canvas.toDataURL("image/png");
+      const dataUrl = quality !== undefined ? canvas.toDataURL(mimeType, quality) : canvas.toDataURL(mimeType);
       if (!dataUrl || dataUrl === "data:,") throw new Error("PNG 编码失败");
-      return { ok: true, dataUrl, width, height, scaled };
+      let downloadDataUrl;
+      if (extraFormat?.mimeType && extraFormat.mimeType !== mimeType) {
+        downloadDataUrl = extraFormat.quality !== undefined
+          ? canvas.toDataURL(extraFormat.mimeType, extraFormat.quality)
+          : canvas.toDataURL(extraFormat.mimeType);
+        if (!downloadDataUrl || downloadDataUrl === "data:,") throw new Error("图片编码失败");
+      }
+      return { ok: true, dataUrl, ...(downloadDataUrl ? { downloadDataUrl } : {}), width, height, scaled };
     } finally {
       this.abort();
     }
   }
 
-  async finishBlob(encodePng) {
+  async finishBlob(encodeImage, { mimeType = "image/png", quality, extraFormat = null } = {}) {
     try {
       const { canvas, width, height, scaled } = this.finalizeCanvas();
-      const blob = encodePng
-        ? await encodePng(canvas)
-        : await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      const encode = (type, q) => encodeImage
+        ? encodeImage(canvas, { mimeType: type, quality: q })
+        : new Promise((resolve) => canvas.toBlob(resolve, type, q));
+      const blob = await encode(mimeType, quality);
       if (!blob?.size) throw new Error("PNG 编码失败");
-      return { ok: true, blob, width, height, scaled };
+      let downloadBlob;
+      if (extraFormat?.mimeType && extraFormat.mimeType !== mimeType) {
+        downloadBlob = await encode(extraFormat.mimeType, extraFormat.quality);
+        if (!downloadBlob?.size) throw new Error("图片编码失败");
+      }
+      return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled };
     } finally {
       this.abort();
     }
