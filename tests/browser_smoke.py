@@ -862,6 +862,8 @@ class BrowserSmoke(unittest.TestCase):
             wrap.id = "new-posts-pill";
             wrap.style.cssText = "position:sticky;top:0;width:180px;height:30px;z-index:5;background:rgb(29,155,240);pointer-events:none";
             const status = wrap.appendChild(document.createElement("div"));
+            // Keep the sampled pixel at x=5 clear of glyphs on every OS.
+            status.style.paddingLeft = "12px";
             if (!avatarsOnly) status.setAttribute("role", "status");
             const link = status.appendChild(document.createElement("a"));
             link.href = "/home";
