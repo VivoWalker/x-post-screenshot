@@ -176,7 +176,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       return true;
     }
     if (message?.type === "X_SHOT_NOTICE") {
-      showToast(message.text, message.kind);
+      if (message.deferredJobId && state.pendingClipboard?.jobId === message.deferredJobId) {
+        showPendingCopy(message.text);
+      } else {
+        showToast(message.text, message.kind);
+      }
       sendResponse({ ok: true });
     }
   });
@@ -745,6 +749,10 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       if (!result?.ok && !job.cancelled) throw new Error(result?.error || "后台没有返回结果");
     } catch (error) {
       if (!job.cancelled) {
+        if (state.pendingClipboard?.jobId === job.id) {
+          showPendingCopy(`下载失败：${error.message}`);
+          return;
+        }
         const canRetryOriginal = articles.length > 0 && articles.every((article) => article?.isConnected);
         showToast(
           `截图失败：${error?.message || String(error)}`,
@@ -792,27 +800,41 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     state.pendingClipboard = null;
   }
 
-  function offerDeferredClipboardCopy(blob) {
+  function offerDeferredClipboardCopy(blob, jobId) {
     clearPendingClipboard();
-    const timer = setTimeout(clearPendingClipboard, 120_000);
+    const timer = setTimeout(() => {
+      if (state.pendingClipboard?.jobId !== jobId) return;
+      clearPendingClipboard();
+      const toast = document.getElementById("x-shot-toast");
+      if (toast?.dataset.copyJob === jobId && toast.classList.contains("visible")) {
+        showToast("待复制的截图已过期，请重新截图", "info");
+      }
+    }, 120_000);
     timer?.unref?.();
-    state.pendingClipboard = { blob, timer };
-    showToast("截图已生成，当前标签页未聚焦，请点击复制到剪贴板", "info", {
+    state.pendingClipboard = { blob, timer, jobId };
+    showPendingCopy("截图已生成，请点击复制到剪贴板");
+  }
+
+  function showPendingCopy(text) {
+    const jobId = state.pendingClipboard.jobId;
+    showToast(text, "info", {
+      copyJob: jobId,
       persist: true,
       action: {
         label: "点此复制",
         onClick: async () => {
           const pending = state.pendingClipboard;
-          if (!pending?.blob) return;
+          if (pending?.jobId !== jobId) return;
           try {
             if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") {
               throw new Error("当前浏览器不支持写入 PNG 剪贴板");
             }
             await navigator.clipboard.write([new ClipboardItem({ "image/png": pending.blob })]);
+            if (state.pendingClipboard !== pending) return;
             clearPendingClipboard();
             showToast("已复制到剪贴板", "success");
           } catch (error) {
-            showToast(`复制失败：${error?.message || String(error)}`, "error");
+            if (state.pendingClipboard === pending) showPendingCopy(`复制失败：${error?.message || String(error)}`);
           }
         }
       }
@@ -853,7 +875,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       }
     }
 
-    offerDeferredClipboardCopy(blob);
+    offerDeferredClipboardCopy(blob, job.id);
     return { ok: true, deferredCopy: true, error: writeResult.error };
   }
 
@@ -1907,8 +1929,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     if (!animating) hidePopoverSafe(toast);
   }
 
-  function showToast(content, kind = "info", { action, persist = false } = {}) {
+  function showToast(content, kind = "info", { action, persist = false, copyJob = "" } = {}) {
     const toast = ensureToast();
+    toast.dataset.copyJob = copyJob;
     const changedKind = toast.dataset.kind !== kind;
     toast.dataset.kind = kind;
 

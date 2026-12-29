@@ -143,11 +143,8 @@ installCaptureController(async (job, selection, snapshot) => {
       });
     }
     if (deferredCopy && !wantsDownload) return;
-    if (deferredCopy && wantsDownload) {
-      await notify(job.tabId, "success", `已保存至下载目录/${savedPath}（标签页未聚焦，请切回点击复制）`);
-      return;
-    }
     await notifyPngReady(job.tabId, result, {
+      ...(deferredCopy ? { deferredJobId: job.id } : {}),
       wantsCopy,
       wantsDownload,
       filename: savedPath,

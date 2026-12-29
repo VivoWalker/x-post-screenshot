@@ -442,6 +442,7 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
   let focused = false;
   let clipboardCalls = 0;
   let failClipboard = true;
+  let expireCopy;
   const article = doc.createElement("article");
   article.isConnected = true;
   article.matches = (sel) => sel.includes("tweet");
@@ -505,7 +506,7 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
     },
     performance: { now: () => 0 },
     AbortController,
-    setTimeout: (fn) => { fn; return 1; },
+    setTimeout: (fn, ms) => { if (ms === 120_000) expireCopy = fn; return 1; },
     clearTimeout: () => {},
     setInterval: () => 1,
     clearInterval: () => {},
@@ -542,6 +543,7 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
   assert.equal(res.deferredCopy, true);
 
   const toast = doc.getElementById("x-shot-toast");
+  messageHandler({ type: "X_SHOT_NOTICE", kind: "info", deferredJobId: sentIds[0], text: "已保存至下载目录/x.png" }, {}, () => {});
   const copyBtn = toast.querySelector(".x-shot-toast-action");
   assert.ok(copyBtn);
   assert.equal(copyBtn.textContent, "点此复制");
@@ -552,6 +554,16 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
   await copyBtn.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(clipboardCalls, 2);
+  expireCopy();
   assert.equal(toast.dataset.kind, "success");
   assert.equal(toast.textContent, "已复制到剪贴板");
+
+  focused = false;
+  await new Promise(resolve => messageHandler({
+    type: "X_SHOT_BACKGROUND_PNG_PART", jobId: sentIds[1], data: "AQID", last: true
+  }, {}, resolve));
+  assert.ok(toast.querySelector(".x-shot-toast-action"));
+  expireCopy();
+  assert.match(toast.textContent, /已过期/);
+  assert.ok(!toast.querySelector(".x-shot-toast-action"));
 });

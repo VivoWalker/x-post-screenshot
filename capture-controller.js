@@ -434,8 +434,8 @@ async function enterSelectionMode(tab, selectionOptions) {
   return { started: true, tabId: activeTab.id };
 }
 
-function notify(tabId, kind, text) {
-  return bounded(extensionApi.tabs.sendMessage(tabId, { type: "X_SHOT_NOTICE", kind, text }), 1500).catch(() => {});
+function notify(tabId, kind, text, extra = {}) {
+  return bounded(extensionApi.tabs.sendMessage(tabId, { type: "X_SHOT_NOTICE", kind, text, ...extra }), 1500).catch(() => {});
 }
 
 function isSupportedUrl(url = "") {
@@ -504,7 +504,10 @@ function buildPngFilename(selection, snapshot, now) {
   return `X-Post-Screenshot/${prefix}x-${handle || "post"}-${id}.${ext}`;
 }
 
-function notifyPngReady(tabId, result, { wantsCopy = true, wantsDownload = false, filename = "", formatLabel = "PNG" } = {}) {
+function notifyPngReady(tabId, result, { wantsCopy = true, wantsDownload = false, filename = "", formatLabel = "PNG", deferredJobId } = {}) {
+  if (deferredJobId) {
+    return notify(tabId, "info", `${formatLabel} 已保存至下载目录/${filename}`, { deferredJobId });
+  }
   let text;
   if (wantsCopy && wantsDownload) {
     text = `已复制到剪贴板并保存至下载目录/${filename}`;
