@@ -676,7 +676,46 @@ class BrowserSmoke(unittest.TestCase):
         self.page.keyboard.press("Enter")
         self.assertEqual(self.page.evaluate("selection.selection.ids"), ["22"])
 
-    def test_conversation_gallery_and_restore(self):
+    def test_wrapped_grid_replaces_entire_block_and_restores_tiles(self):
+        self.page.add_style_tag(path=str(ROOT / "content.css"))
+        self.page.evaluate("""async () => {
+          const grid = document.getElementById('reply').appendChild(document.createElement('div'));
+          grid.id = 'grid';
+          grid.style = 'display:grid;grid-template-columns:repeat(3,1fr)';
+          for (let i=1;i<=5;i++) {
+            const a = grid.appendChild(document.createElement('div')).appendChild(document.createElement('a'));
+            a.href = '/b/status/2/photo/'+i;
+            const c = document.createElement('canvas');
+            c.width = 30+i;
+            const img = a.appendChild(new Image());
+            img.src = c.toDataURL();
+            await img.decode();
+          }
+        }""")
+        self.script("post-snapshot.js")
+        self.select()
+        result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.page.locator("#grid.x-shot-original-media-hidden + .x-shot-media-gallery img").count(), 5)
+        self.page.evaluate("request('X_SHOT_RESTORE')")
+        self.assertEqual(self.page.locator("#grid img:visible").count(), 5)
+        self.assertEqual(self.page.locator(".x-shot-media-gallery").count(), 0)
+
+    def test_incomplete_carousel_does_not_replace_media(self):
+        self.prepare_carousel()
+        self.page.evaluate("""() => {
+          window.xShotReadMountedCarousel = () => null;
+          window.xShotScanCarouselTrack = async (_, collect) => {
+            collect(1);
+            return {reachedEnd:false, passedLimit:false};
+          };
+        }""")
+        result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertFalse(result["ok"], result)
+        self.assertIn("横向图库未加载完整", result["error"])
+        self.assertEqual(self.page.locator(".x-shot-media-gallery, .x-shot-original-media-hidden").count(), 0)
+
+    def prepare_carousel(self):
         self.page.add_style_tag(path=str(ROOT / "content.css"))
         self.page.evaluate("""() => {
           let scroller = document.createElement('div');
@@ -708,6 +747,9 @@ class BrowserSmoke(unittest.TestCase):
         self.page.locator("#carousel").evaluate("carousel => Promise.all([...carousel.querySelectorAll('img')].map(img => img.decode()))")
         self.script("post-snapshot.js")
         self.select()
+
+    def test_conversation_gallery_and_restore(self):
+        self.prepare_carousel()
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.page.locator(".x-shot-media-gallery img").count(), 3)

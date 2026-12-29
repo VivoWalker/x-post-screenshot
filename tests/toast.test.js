@@ -463,7 +463,7 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
   };
   doc.removeEventListener = (type, fn) => { docListeners.get(type)?.delete(fn); };
 
-  const sentIds = [];
+  const sentIds = [], completions = [], cancellations = [];
   let uuidCount = 0;
   const ctx = vm.createContext({
     document: doc,
@@ -496,9 +496,10 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
       runtime: {
         onMessage: { addListener: (fn) => { messageHandler = fn; } },
         sendMessage: (msg) => {
+          if (msg.type === "X_SHOT_CANCEL") cancellations.push(msg.jobId);
           if (msg.type === "X_SHOT_SELECTION") {
             sentIds.push(msg.jobId);
-            return new Promise(() => {}); // Keep first job active while queuing second
+            return new Promise(resolve => completions.push(resolve));
           }
           return Promise.resolve({ ok: true });
         }
@@ -565,5 +566,12 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
   assert.ok(toast.querySelector(".x-shot-toast-action"));
   expireCopy();
   assert.match(toast.textContent, /已过期/);
+  for (const fn of [...docListeners.get("keydown")]) {
+    fn({ key: "Escape", preventDefault() {}, stopImmediatePropagation() {} });
+  }
+  assert.deepEqual(cancellations, sentIds);
+  for (const resolve of completions) resolve({ ok: true });
+  await new Promise(setImmediate);
+  assert.equal(docListeners.get("keydown").size, 0);
   assert.ok(!toast.querySelector(".x-shot-toast-action"));
 });

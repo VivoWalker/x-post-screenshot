@@ -683,7 +683,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const activeIds = Array.from(state.backgroundJobs.keys());
     for (const job of state.backgroundJobs.values()) {
       job.cancelled = true;
-      job.clipboard?.reject(new Error("已取消"));
+      job.clipboard?.reject?.(new Error("已取消"));
     }
     if (activeIds.length) {
       runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: activeIds[0], cancelQueued: true }).catch(() => {});
@@ -772,7 +772,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         );
       }
     } finally {
-      job.clipboard?.reject(new Error("后台截图已结束"));
+      job.clipboard?.reject?.(new Error("后台截图已结束"));
       state.backgroundJobs.delete(job.id);
       unbindBackgroundEscapeIfIdle();
     }
@@ -1518,10 +1518,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         const scroller = findHorizontalScroller(item, article);
         if (!scroller) {
           const link = xShotComposedClosest(item, 'a[href*="/photo/1"]');
-          if (layout !== "original" && link && !processedBlocks.has(link.parentElement) &&
-              typeof xShotLargePhotoGrid === "function") {
+          if (layout !== "original" && link && typeof xShotLargePhotoGrid === "function") {
+            const grid = xShotLargePhotoGridTarget(link);
+            if (!grid || processedBlocks.has(grid)) continue;
             const items = xShotLargePhotoGrid(link);
-            if (items) await insertGallery(link.parentElement, items);
+            if (items) await insertGallery(grid, items);
           }
           continue;
         }
@@ -1619,7 +1620,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       return visibleAsset;
     };
 
-    const { passedLimit } = await xShotScanCarouselTrack(scroller, collectVisible, {
+    const { reachedEnd, passedLimit } = await xShotScanCarouselTrack(scroller, collectVisible, {
       deadline: performance.now() + 8000,
       stepRatio: 0.85,
       maxPasses: 30,
@@ -1627,6 +1628,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       signal
     });
     if (passedLimit) throw new Error("横向图库过长，无法完整截取");
+    if (!reachedEnd) throw new Error("横向图库未加载完整，请稍后重试");
     return Array.from(collected.values()).sort((a, b) => a.position - b.position);
   }
 
