@@ -22,6 +22,10 @@ python tests/post-render-smoke.py
 
 运行 `python tests/png_bench.py --base e99dc81 --samples 5` 可对比后台 PNG 性能。脚本使用本地样例模拟图片请求，分别测量 DOM 读取和读取到 PNG 编码完成的中位耗时，并核对新旧输出尺寸与 RGBA 像素哈希。计时不包含扩展消息和剪贴板写入。
 
+### Chrome 发行目录集成测试
+
+执行 `python -m playwright install chromium` 后运行 `python tests/extension_smoke.py`。可设置 `EXT_CHROMIUM` 指向支持加载扩展的 Chromium 可执行文件。测试在临时配置中装入实际构建的 Chrome 扩展，由 Service Worker 启动选帖，在本地模拟的 X 详情页连续验证两次 PNG 下载、尺寸、回复区排除和原页状态。仅在隔离的 CI 中设置 `XSHOT_TEST_CLIPBOARD=1` 同时检查剪贴板，该选项会写入系统剪贴板。
+
 ## 桌面浏览器验收
 
 | 场景 | 执行步骤 | 验收结果 |
