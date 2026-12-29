@@ -19,6 +19,9 @@ class FirefoxExtensionSmoke(unittest.TestCase):
         host = str(uuid.uuid4())
         options = webdriver.FirefoxOptions()
         options.add_argument("-headless")
+        # Marionette requires explicit system access for moz-extension:// navigation.
+        # Use only the disposable profile created by geckodriver.
+        options.add_argument("-remote-allow-system-access")
         options.set_preference("extensions.webextensions.uuids", json.dumps({addon_id: host}))
         driver = webdriver.Firefox(options=options, service=Service(shutil.which("geckodriver")))
         self.addCleanup(driver.quit)
