@@ -2127,7 +2127,8 @@ test("offscreen stale heartbeat callback never closes or revokes a completed or 
       resolve();
     });
     // Trigger heartbeat while j1 is still active, then let j1 finish before X_SHOT_ALIVE replies.
-    if (heartbeatFn) heartbeatFn();
+    heartbeatFn();
+    heartbeatFn(); // A stalled response must not initiate another concurrent probe.
   });
   assert.equal(response.ok, true);
   assert.equal(aliveResolvers.length, 1);

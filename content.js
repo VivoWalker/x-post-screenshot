@@ -617,10 +617,14 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("pagehide", cancelPageJob);
     job.heartbeat = setInterval(async () => {
+      if (job.checking) return;
+      job.checking = true;
+      const deadline = setTimeout(() => restorePage(job), 10000);
       try {
         const result = await runtime.sendMessage({ type: "X_SHOT_ALIVE", jobId: job.id });
         if (!result?.alive) restorePage(job);
       } catch { restorePage(job); }
+      finally { clearTimeout(deadline); job.checking = false; }
     }, 5000);
     document.addEventListener("visibilitychange", onVisibilityChange);
     runtime.sendMessage({ type: "X_SHOT_SELECTION", jobId: job.id, selection: configuredSelection })
@@ -797,6 +801,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     if (state.pendingClipboard?.timer != null) {
       clearTimeout(state.pendingClipboard.timer);
     }
+    window.removeEventListener("pagehide", clearPendingClipboard);
     state.pendingClipboard = null;
   }
 
@@ -812,6 +817,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }, 120_000);
     timer?.unref?.();
     state.pendingClipboard = { blob, timer, jobId };
+    window.addEventListener("pagehide", clearPendingClipboard, { once: true });
     showPendingCopy("截图已生成，请点击复制到剪贴板");
   }
 
@@ -843,7 +849,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   async function receiveBackgroundPng(message) {
     const job = state.backgroundJobs.get(message.jobId);
-    if (!job || !job.clipboard) throw new Error("原标签页已刷新，请重新截图");
+    if (!job || job.cancelled || !job.clipboard) throw new Error("原标签页已刷新，请重新截图");
     const clipboard = job.clipboard;
     let bytes;
     if (typeof Uint8Array.fromBase64 === "function") {
@@ -875,6 +881,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       }
     }
 
+    if (job.cancelled || state.backgroundJobs.get(job.id) !== job) throw new Error("截图已取消");
     offerDeferredClipboardCopy(blob, job.id);
     return { ok: true, deferredCopy: true, error: writeResult.error };
   }
@@ -887,10 +894,22 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     link.href = url;
     link.download = filename.split("/").pop() || "x-post.png";
     link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    const release = () => {
+      clearTimeout(timer);
+      window.removeEventListener("pagehide", release);
+      URL.revokeObjectURL(url);
+    };
+    const timer = setTimeout(release, 30000);
+    window.addEventListener("pagehide", release, { once: true });
+    try {
+      document.body.appendChild(link);
+      link.click();
+    } catch (error) {
+      release();
+      throw error;
+    } finally {
+      link.remove();
+    }
     return { ok: true };
   }
 

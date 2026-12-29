@@ -4,6 +4,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const OUTPUT_SCALE = 2;
   const CARD_CONCURRENCY = 4;
   const MAX_IMAGE_CONCURRENCY = 4;
+  const MAX_IMAGE_CACHE_ENTRIES = 96;
   const IMAGE_TIMEOUT = 15_000;
   const FONT_TIMEOUT = 5_000;
   const RETRY_DELAYS = [300, 800, 1600];
@@ -1031,7 +1032,11 @@ globalThis.xShotRenderPostSnapshot = (() => {
       const images = new Map();
       const load = (src, allowSvg = false, needDimensions = true) => {
         const key = `${allowSvg ? "1" : "0"}:${src}`;
-        if (!images.has(key)) images.set(key, loadRaster(src, work.signal, allowSvg, needDimensions));
+        if (!images.has(key)) {
+          // Per-render deduplication must not retain an entire long thread.
+          if (images.size >= MAX_IMAGE_CACHE_ENTRIES) images.delete(images.keys().next().value);
+          images.set(key, loadRaster(src, work.signal, allowSvg, needDimensions));
+        }
         return images.get(key);
       };
 
@@ -1063,6 +1068,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
       );
       const width = Math.max(1, Math.floor(logical.width * scale));
       const height = Math.max(1, Math.floor(logical.height * scale));
+      images.clear();
       const image = await loadSheetImage(sheet, logical, width, height, work.signal);
 
       canvas = document.createElement("canvas");

@@ -1304,6 +1304,7 @@ test("Firefox native downloads permission saves to X-Post-Screenshot subfolder a
       height: 100
     }),
     hasOptionalPermission: async () => true,
+    startDownload: (_job, options) => ctx.browser.downloads.download(options),
     waitForDownload: async () => {},
     downloadDisplayPath: (fn, native) => native ? fn : fn.split("/").pop(),
     formatDownloadMeta: (f) => f === "webp" ? { format: "webp", mimeType: "image/webp", ext: "webp", label: "WebP", quality: 0.92 } : { format: "png", mimeType: "image/png", ext: "png", label: "PNG" },
@@ -1585,4 +1586,63 @@ test("only completed downloads claim success, including when clipboard access is
       assert.equal(notice.text.includes("已发起下载"), !downloadConfirmed);
     }
   }
+});
+
+test("closed or reloaded tabs release queued snapshots and allow another capture", async () => {
+  for (const event of ["removed", "loading", "discarded"]) {
+    const f = fixture();
+    const send = f.chrome.runtime.sendMessage;
+    f.chrome.runtime.sendMessage = message => message.type === "X_SHOT_RENDER_POSTS"
+      ? new Promise(() => {}) : send(message);
+    const submit = id => f.send("X_SHOT_SELECTION", id, {
+      selection: {}, snapshot: { posts: [{ id: "1", text: "post" }] }
+    });
+    const active = submit("first");
+    await new Promise(setImmediate);
+    const queued = submit("second");
+    if (event === "removed") f.chrome.tabs.onRemoved.fire(3);
+    else f.chrome.tabs.onUpdated.fire(3, event === "loading" ? { status: event } : { discarded: true });
+    for (const result of await Promise.all([active, queued])) assert.match(result.error, /关闭或刷新/);
+    assert.equal((await f.start("next")).ok, true);
+  }
+});
+
+test("cancellation and synchronous search failure release download listeners", async () => {
+  const f = fixture();
+  const changed = event();
+  const cancelled = [];
+  f.chrome.downloads = { onChanged: changed, search() { throw Error("gone"); }, cancel(id) { cancelled.push(id); } };
+  await assert.rejects(f.context.waitForDownload(6), /gone/);
+  assert.equal(changed.listeners.size, 0);
+  const controller = new AbortController();
+  const pending = f.context.waitForDownload(7, "MP4", controller.signal);
+  controller.abort(new Error("cancelled"));
+  await assert.rejects(pending, /cancelled/);
+  assert.deepEqual(cancelled, [7]);
+  assert.equal(changed.listeners.size, 0);
+});
+
+test("download ID arriving after a start timeout is cancelled", async () => {
+  const f = fixture();
+  const cancelled = [];
+  let resolve;
+  f.chrome.downloads = {
+    download: () => new Promise(r => { resolve = r; }),
+    cancel: id => cancelled.push(id)
+  };
+  const job = { step(fn) { fn(); throw Error("timeout"); } };
+  await assert.rejects(f.context.startDownload(job, {}), /timeout/);
+  resolve(42);
+  await new Promise(setImmediate);
+  assert.deepEqual(cancelled, [42]);
+});
+
+test("offscreen render recovers once from an unresponsive document", async () => {
+  const f = fixture();
+  let calls = 0;
+  f.chrome.runtime.sendMessage = async () => ++calls === 1 ? new Promise(() => {}) : { ok: true };
+  const job = { controller: new AbortController(), step: (fn, ms) => f.context.bounded(fn(), ms) };
+  const result = await f.context.startOffscreenRender(job, {}, 30);
+  assert.equal(result.ok, true);
+  assert.equal(calls, 2);
 });
