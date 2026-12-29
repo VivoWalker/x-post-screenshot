@@ -447,3 +447,37 @@ test("pack script creates clean Chrome ZIP/CRX3 and Firefox ZIP archives with ve
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const firefox of [false, true]) {
+  test(`${firefox ? "Firefox" : "Chrome"} recovers from a silent encoder and reuses its replacement`, async () => {
+    let created = 0, closed = 0, bitmaps = 0;
+    const timers = new Map();
+    class Encoder {
+      constructor() { this.id = ++created; }
+      terminate() { closed++; }
+      postMessage({ id }) {
+        if (this.id > 1) queueMicrotask(() => this.onmessage({ data: { id, blob: "worker" } }));
+      }
+    }
+    const ctx = context({
+      Worker: Encoder, installCaptureController() {},
+      createImageBitmap: async () => ({ close() { bitmaps++; } }),
+      setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
+      clearTimeout(ms) { timers.delete(ms); }
+    });
+    if (firefox) vm.runInContext(source("firefox-background.js"), ctx);
+    const encode = firefox ? ctx.encodeImageInFirefoxWorker : ctx.encodePngInWorker;
+    const run = () => encode({ toBlob: cb => cb("fallback") }, new AbortController().signal);
+    const first = run();
+    await new Promise(setImmediate);
+    timers.get(15000)();
+    assert.equal(await first, "fallback");
+    for (let i = 0; i < 40; i++) assert.equal(await run(), "worker");
+    assert.equal(created, 2);
+    assert.equal(bitmaps, 41);
+    if (firefox) timers.get(60000)();
+    else ctx.dispose();
+    assert.equal(closed, 2);
+    assert.equal(timers.size, 0);
+  });
+}

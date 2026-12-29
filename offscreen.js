@@ -207,6 +207,7 @@ async function encodePngInWorker(canvas, signal, { mimeType = "image/png", quali
   signal.throwIfAborted();
   let bitmap;
   let abort;
+  let watchdog;
   const id = nextEncodeId++;
   try {
     // Chrome can defer encoding on the offscreen document's main thread until its idle deadline.
@@ -221,6 +222,9 @@ async function encodePngInWorker(canvas, signal, { mimeType = "image/png", quali
       };
       pendingEncodes.set(id, { id, resolve, reject });
       signal.addEventListener("abort", abort, { once: true });
+      watchdog = setTimeout(() => {
+        if (worker === encodeWorker && pendingEncodes.has(id)) resetEncodeWorker(new Error("编码超时，切换到页面编码"));
+      }, 15000);
       worker.postMessage({ id, bitmap, mimeType, quality }, [bitmap]);
     });
   } catch {
@@ -228,6 +232,7 @@ async function encodePngInWorker(canvas, signal, { mimeType = "image/png", quali
     signal.throwIfAborted();
     return new Promise((resolve) => canvas.toBlob(resolve, mimeType, quality));
   } finally {
+    clearTimeout(watchdog);
     if (abort) signal.removeEventListener("abort", abort);
     bitmap?.close();
   }
@@ -316,8 +321,9 @@ async function beginRecording({ streamId, capture, layout }) {
     });
     recorder.ondataavailable = (event) => appendChunk(current, event.data);
     recorder.onerror = (event) => failRecording(current, event.error || new Error("MP4 编码失败，请重试"));
+    current.onTrackEnd = () => failRecording(current, new Error("标签页录屏或音轨中断"));
     for (const track of tabStream.getTracks()) {
-      track.addEventListener("ended", () => failRecording(current, new Error("标签页录屏或音轨中断")), { once: true });
+      track.addEventListener("ended", current.onTrackEnd, { once: true });
     }
     recording = current;
     return { ok: true, width: canvas.width, height: canvas.height, hasAudioTrack: tabStream.getAudioTracks().length > 0 };
@@ -677,7 +683,14 @@ async function finishRecording() {
   try {
     current.finishing = true;
     if (current.recorder.state !== "inactive") current.recorder.stop();
-    await current.stopPromise;
+    let stopTimer;
+    try {
+      await Promise.race([current.stopPromise, new Promise((_, reject) => {
+        stopTimer = setTimeout(() => reject(new Error("MP4 编码器未能正常停止")), 8000);
+      })]);
+    } finally {
+      clearTimeout(stopTimer);
+    }
     if (current.error) throw current.error;
     const blob = new Blob(current.chunks, { type: "video/mp4" });
     abortRecording();
@@ -703,9 +716,13 @@ function abortRecording() {
   current.recorder.ondataavailable = current.recorder.onerror = null;
   try {
     if (current.recorder.state !== "inactive") current.recorder.stop();
-  } finally {
+  } catch { /* The recorder may already have been disconnected. */ }
+  finally {
     current.drawingStream.getTracks().forEach((track) => track.stop());
-    current.tabStream.getTracks().forEach((track) => track.stop());
+    for (const track of current.tabStream.getTracks()) {
+      if (current.onTrackEnd) track.removeEventListener?.("ended", current.onTrackEnd);
+      track.stop();
+    }
     current.tabVideo.srcObject = null;
     current.chunks.length = 0;
     current.canvas.width = current.canvas.height = 0;

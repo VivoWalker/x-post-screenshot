@@ -1,8 +1,10 @@
 let firefoxEncodeWorker = null;
 let firefoxEncodeId = 1;
+let firefoxWorkerIdle;
 const firefoxPendingEncodes = new Map();
 
 function resetFirefoxEncodeWorker(error) {
+  clearTimeout(firefoxWorkerIdle);
   if (firefoxEncodeWorker) {
     firefoxEncodeWorker.onmessage = firefoxEncodeWorker.onerror = firefoxEncodeWorker.onmessageerror = null;
     firefoxEncodeWorker.terminate();
@@ -15,6 +17,7 @@ function resetFirefoxEncodeWorker(error) {
 }
 
 function getFirefoxEncodeWorker() {
+  clearTimeout(firefoxWorkerIdle);
   if (firefoxEncodeWorker) return firefoxEncodeWorker;
   const worker = new Worker("png-encode-worker.js");
   worker.onmessage = ({ data }) => {
@@ -39,6 +42,7 @@ async function encodeImageInFirefoxWorker(canvas, signal, { mimeType = "image/pn
   }
   let bitmap;
   let abort;
+  let watchdog;
   const id = firefoxEncodeId++;
   try {
     bitmap = await createImageBitmap(canvas);
@@ -52,6 +56,9 @@ async function encodeImageInFirefoxWorker(canvas, signal, { mimeType = "image/pn
       };
       firefoxPendingEncodes.set(id, { id, resolve, reject });
       signal?.addEventListener("abort", abort, { once: true });
+      watchdog = setTimeout(() => {
+        if (worker === firefoxEncodeWorker && firefoxPendingEncodes.has(id)) resetFirefoxEncodeWorker(new Error("编码超时，切换到页面编码"));
+      }, 15000);
       worker.postMessage({ id, bitmap, mimeType, quality }, [bitmap]);
     });
   } catch {
@@ -59,8 +66,16 @@ async function encodeImageInFirefoxWorker(canvas, signal, { mimeType = "image/pn
     signal?.throwIfAborted();
     return new Promise((resolve) => canvas.toBlob(resolve, mimeType, quality));
   } finally {
+    clearTimeout(watchdog);
     if (abort) signal?.removeEventListener("abort", abort);
     bitmap?.close?.();
+    if (!firefoxPendingEncodes.size && firefoxEncodeWorker) {
+      clearTimeout(firefoxWorkerIdle);
+      firefoxWorkerIdle = setTimeout(() => {
+        if (!firefoxPendingEncodes.size) resetFirefoxEncodeWorker();
+      }, 60000);
+      firefoxWorkerIdle?.unref?.();
+    }
   }
 }
 

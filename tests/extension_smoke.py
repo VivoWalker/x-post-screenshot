@@ -58,6 +58,9 @@ class ExtensionSmoke(unittest.TestCase):
             worker.evaluate("action => chrome.storage.local.set({outputAction:action, exportScale:'1'})", action)
             width = 400 + index  # detect stale clipboard contents
             page.locator("article").evaluate("(el,w) => el.style.width = w + 'px'", width)
+            if index == 6:
+                # Simulate loss of a warm offscreen document between captures.
+                worker.evaluate("() => chrome.offscreen.closeDocument()")
             result = worker.evaluate("() => enterSelectionMode(undefined, chromeSelectionOptions)")
             self.assertTrue(result["started"])
             expect(page.locator("#x-shot-toast")).to_contain_text("后台 PNG")
