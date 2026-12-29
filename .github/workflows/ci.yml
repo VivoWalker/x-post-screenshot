@@ -20,6 +20,33 @@ jobs:
       - name: Verify Chrome & Firefox release archives
         run: npm run pack:check
 
+  firefox-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      XSHOT_BROWSER: firefox
+      XSHOT_EXTENSION_ROOT: dist/firefox
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and temporarily install the Firefox extension
+        run: |
+          npm run build:firefox
+          python -m pip install selenium==4.32.0 playwright==1.66.1
+          firefox --version
+          geckodriver --version
+          python tests/firefox_extension_smoke.py
+      - name: Verify snapshot and rendered PNGs from the Firefox build
+        run: |
+          python -m playwright install --with-deps firefox
+          python tests/post-snapshot-smoke.py
+          python tests/post-render-smoke.py
+
   browser-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -34,15 +61,9 @@ jobs:
       - name: Install browser test dependencies
         run: |
           python -m pip install playwright==1.66.1
-          python -m playwright install --with-deps chromium firefox
+          python -m playwright install --with-deps chromium
           sudo apt-get install -y ffmpeg
           ffprobe -version
-      - name: Test Firefox snapshot and rendering
-        env:
-          XSHOT_BROWSER: firefox
-        run: |
-          python tests/post-snapshot-smoke.py
-          python tests/post-render-smoke.py
       - name: Test Chrome snapshot, rendering, clipboard and MP4
         run: |
           export CHROMIUM="$(command -v google-chrome)"
