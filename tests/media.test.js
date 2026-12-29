@@ -176,11 +176,14 @@ test("Firefox package is self-contained, includes worker & shared DOM scripts, a
     const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     assert.deepEqual(Object.keys(chrome.icons).sort((a, b) => Number(a) - Number(b)), iconSizes);
     assert.deepEqual(chrome.action.default_icon, chrome.icons);
+    assert.equal(chrome.action.default_popup, "options.html");
+    assert.equal(firefox.action.default_popup, "options.html");
     const dynamicContentFiles = ["dom-shared.js", "post-snapshot.js", "content.js", "content.css", "png-encode-worker.js"];
     for (const [where, config] of [[dir, firefox], [root, chrome]]) {
       const files = [
         ...(config.background.scripts || [config.background.service_worker]),
         config.options_ui.page,
+        config.action.default_popup,
         ...dynamicContentFiles
       ];
       for (const file of files) assert.equal(fs.readFileSync(path.join(where, file), "utf8"), source(file));

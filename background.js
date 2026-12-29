@@ -4,7 +4,8 @@ const OFFSCREEN_IDLE_MS = 45_000;
 const offscreenPool = {
   reusable: false,
   hasUserMedia: false,
-  idleTimer: null
+  idleTimer: null,
+  closing: null
 };
 
 chrome.runtime.onMessage.addListener((message, sender) => {
@@ -23,10 +24,9 @@ installCaptureController(async (job, selection, snapshot) => {
 
   if (snapshot) {
     const complete = await completePostSnapshot(job, selection, snapshot);
-    await ensureOffscreenDocument(job, ["BLOBS"]);
-    const result = await offscreen("X_SHOT_RENDER_POSTS", {
+    const result = await startOffscreenRender(job, {
       snapshot: complete, outputAction: action, downloadFormat
-    }, 60000);
+    }, 90000);
     const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
     if (!blob.size) throw new Error("后台截图未生成有效的图片");
     await deliverPngOutput(job, {
@@ -196,13 +196,15 @@ async function deliverPngOutput(job, {
     return ensureDataUrl();
   };
 
+  let deferredCopy = false;
   if (wantsCopy) {
     if (blobUrl || resolvedBlob) {
       const copyBlob = await ensureBlob();
       if (!(await tryWorkerClipboard(job, copyBlob))) {
         if (!job.independent) await ensureSelectedTab(job);
         if (job.copyInPage) {
-          await copyPngThroughPage(job, copyBlob);
+          const copyResult = await copyPngThroughPage(job, copyBlob);
+          deferredCopy = Boolean(copyResult?.deferredCopy);
         } else {
           await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
         }
@@ -233,6 +235,12 @@ async function deliverPngOutput(job, {
       await job.page("X_SHOT_DOWNLOAD", { dataUrl: await ensureDownloadDataUrl(), filename });
       savedPath = downloadDisplayPath(filename, false);
     }
+  }
+
+  if (deferredCopy && !wantsDownload) return;
+  if (deferredCopy && wantsDownload) {
+    await notify(job.tabId, "success", `已保存至下载目录/${savedPath}（标签页未聚焦，请切回点击复制）`);
+    return;
   }
 
   await notifyPngReady(job.tabId, result, {
@@ -283,8 +291,55 @@ async function closeOffscreenDocument() {
   clearOffscreenIdleTimer();
   offscreenPool.reusable = false;
   offscreenPool.hasUserMedia = false;
-  if (await bounded(hasOffscreenDocument(), 3000)) {
-    await bounded(chrome.offscreen.closeDocument(), 3000);
+  if (offscreenPool.closing) return offscreenPool.closing;
+  const task = (async () => {
+    if (await bounded(hasOffscreenDocument(), 3000)) {
+      await bounded(chrome.offscreen.closeDocument(), 3000);
+    }
+  })().finally(() => {
+    if (offscreenPool.closing === task) offscreenPool.closing = null;
+  });
+  offscreenPool.closing = task;
+  return task;
+}
+
+function isOffscreenDisconnectError(error) {
+  return /receiving end does not exist|could not establish connection|message (?:port|channel) closed/i.test(
+    error?.message || String(error || "")
+  );
+}
+
+async function startOffscreenRender(job, fields, ms) {
+  const sendRender = () => job.step(() =>
+    chrome.runtime.sendMessage({ target: "offscreen", type: "X_SHOT_RENDER_POSTS", jobId: job.id, ...fields }), ms
+  ).then(requireSuccess);
+  let { reused } = await ensureOffscreenDocument(job, ["BLOBS"]);
+  const coldRetryDelays = [80, 200];
+  let coldRetries = 0;
+  let recreatedFromReuse = false;
+  while (true) {
+    try {
+      return await sendRender();
+    } catch (error) {
+      job.controller.signal.throwIfAborted();
+      const disconnected = isOffscreenDisconnectError(error);
+      const message = error?.message || "";
+      if (reused && !recreatedFromReuse && (disconnected || /截图任务冲突/.test(message))) {
+        recreatedFromReuse = true;
+        await closeOffscreenDocument();
+        ({ reused } = await ensureOffscreenDocument(job, ["BLOBS"]));
+        continue;
+      }
+      if (!reused && disconnected && coldRetries < coldRetryDelays.length) {
+        const waitMs = coldRetryDelays[coldRetries++];
+        await job.step(() => delay(waitMs));
+        if (!(await job.step(() => hasOffscreenDocument()))) {
+          ({ reused } = await ensureOffscreenDocument(job, ["BLOBS"]));
+        }
+        continue;
+      }
+      throw error;
+    }
   }
 }
 
@@ -300,12 +355,15 @@ async function hasOffscreenDocument() {
 
 async function ensureOffscreenDocument(job, reasons = ["BLOBS", "USER_MEDIA"]) {
   clearOffscreenIdleTimer();
+  if (offscreenPool.closing) {
+    await job.step(() => offscreenPool.closing.catch(() => {}), 4000);
+  }
   const needsUserMedia = reasons.includes("USER_MEDIA");
   if (offscreenPool.reusable && (!needsUserMedia || offscreenPool.hasUserMedia)) {
     const stillOpen = await job.step(() => hasOffscreenDocument());
     if (stillOpen) {
       offscreenPool.reusable = false;
-      return;
+      return { reused: true };
     }
   }
   offscreenPool.reusable = false;
@@ -321,4 +379,5 @@ async function ensureOffscreenDocument(job, reasons = ["BLOBS", "USER_MEDIA"]) {
   });
   job.offscreenCreating = creating;
   await job.step(() => creating);
+  return { reused: false };
 }

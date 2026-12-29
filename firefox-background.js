@@ -118,11 +118,13 @@ installCaptureController(async (job, selection, snapshot) => {
     if (!result?.blob?.size) throw new Error("后台截图未生成有效的图片");
     let dataUrl = null;
     const getDataUrl = async () => dataUrl ||= await job.step(() => blobToDataUrl(result.blob));
+    let deferredCopy = false;
     if (wantsCopy) {
       const copied = await copyBlob(job, result.blob);
       if (!copied) {
         if (job.copyInPage) {
-          await copyPngThroughPage(job, result.blob);
+          const copyResult = await copyPngThroughPage(job, result.blob);
+          deferredCopy = Boolean(copyResult?.deferredCopy);
         } else {
           await ensureSelectedTab(job);
           await job.page("X_SHOT_COPY", { dataUrl: await getDataUrl() });
@@ -139,6 +141,11 @@ installCaptureController(async (job, selection, snapshot) => {
         filename,
         formatMeta
       });
+    }
+    if (deferredCopy && !wantsDownload) return;
+    if (deferredCopy && wantsDownload) {
+      await notify(job.tabId, "success", `已保存至下载目录/${savedPath}（标签页未聚焦，请切回点击复制）`);
+      return;
     }
     await notifyPngReady(job.tabId, result, {
       wantsCopy,

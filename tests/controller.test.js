@@ -1324,3 +1324,244 @@ test("Firefox native downloads permission saves to X-Post-Screenshot subfolder a
     wantsCopy: false, wantsDownload: true, filename: "X-Post-Screenshot/x-ff-88.webp", formatLabel: "WebP"
   }]);
 });
+
+test("X_SHOT_START_CAPTURE launches selection mode from extension popup only and rejects content scripts", async () => {
+  const f = fixture();
+  const popupSender = { url: "chrome-extension://test/options.html" };
+  const tabRes = await f.send("X_SHOT_START_CAPTURE", undefined, { tab: { id: 3, url: "https://x.com/home" } }, popupSender);
+  assert.deepEqual({ ...tabRes }, { ok: true, started: true, tabId: 3 });
+  assert.ok(f.trace.some((m) => m.type === "X_SHOT_ENTER"));
+
+  const unsupportedRes = await f.send("X_SHOT_START_CAPTURE", undefined, { tab: { id: 9, url: "https://example.com/" } }, popupSender);
+  assert.deepEqual({ ...unsupportedRes }, { ok: true, started: false, reason: "unsupported" });
+
+  const forgedRes = await f.send("X_SHOT_START_CAPTURE", undefined, { tab: { id: 3, url: "https://x.com/home" } }, { tab: { id: 3 } });
+  assert.equal(forgedRes.ok, false);
+  assert.match(forgedRes.error, /仅支持从扩展弹窗启动/);
+});
+
+test("permissions.onAdded applies unexpired pending permission settings and clears expired or unsatisfied intents", async () => {
+  const session = {};
+  const localData = {};
+  const f = fixture(localData, session);
+  const added = event();
+  const granted = new Set();
+  f.chrome.runtime.getManifest = () => ({ permissions: ["storage"], optional_permissions: ["tabCapture", "downloads"] });
+  f.chrome.permissions = {
+    onAdded: added,
+    contains: async ({ permissions }) => permissions.every((p) => granted.has(p))
+  };
+  f.chrome.storage.local.set = async (fields) => { Object.assign(localData, fields); };
+  f.chrome.storage.local.remove = async (key) => { delete localData[key]; };
+
+  // Re-run controller install with permissions.onAdded present (extensionApi is already loaded in fixture)
+  vm.runInContext("installCaptureController(async () => {})", f.context);
+
+  // Unsatisfied intent remains until all needed permissions are granted
+  session.xShotPendingPermissionSetting = {
+    key: "mp4Enabled",
+    value: true,
+    needed: ["tabCapture", "downloads"],
+    expiresAt: Date.now() + 60_000
+  };
+  granted.add("tabCapture");
+  added.fire({ permissions: ["tabCapture"] });
+  await new Promise(setImmediate);
+  assert.equal(localData.mp4Enabled, undefined);
+  assert.ok(session.xShotPendingPermissionSetting);
+
+  // Once both permissions are added, setting is persisted and intent cleared
+  granted.add("downloads");
+  added.fire({ permissions: ["downloads"] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(localData.mp4Enabled, true);
+  assert.equal(session.xShotPendingPermissionSetting, undefined);
+
+  // Expired intent is dropped without writing setting
+  localData.mp4Enabled = false;
+  session.xShotPendingPermissionSetting = {
+    key: "mp4Enabled",
+    value: true,
+    needed: ["tabCapture", "downloads"],
+    expiresAt: Date.now() - 1
+  };
+  added.fire({ permissions: ["downloads"] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(localData.mp4Enabled, false);
+  assert.equal(session.xShotPendingPermissionSetting, undefined);
+});
+
+test("readPostInWorkTab re-injects after /i/web/status redirect and avoids reinjecting while SPA mounts", async () => {
+  const f = fixture();
+  const injections = [];
+  let stage = 0;
+  let injectedAfterRedirect = false;
+  f.chrome.scripting = {
+    executeScript: async ({ target, files }) => {
+      injections.push({ tabId: target.tabId, stage, files: [...files] });
+      if (stage === 2) injectedAfterRedirect = true;
+    }
+  };
+  f.chrome.tabs.create = async () => ({ id: 29 });
+  f.chrome.tabs.remove = async () => {};
+  f.chrome.tabs.get = async () => ({
+    id: 29,
+    url: stage < 2 ? "https://x.com/i/web/status/777" : "https://x.com/author/status/777"
+  });
+  f.chrome.tabs.sendMessage = async (id, msg) => {
+    assert.equal(id, 29);
+    assert.equal(msg.type, "X_SHOT_READ_WORK_POST");
+    if (stage === 0) {
+      stage = 1;
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    }
+    if (stage === 1) {
+      // Simulate script alive on /i/web/status returning null before redirect happens.
+      stage = 2;
+      return null;
+    }
+    if (stage === 2 && !injectedAfterRedirect) {
+      // After redirect, receiver is gone until re-injected!
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    }
+    if (stage === 2) {
+      // After re-injection, SPA still mounting once -> must NOT reinject on null.
+      stage = 3;
+      return null;
+    }
+    return { ok: true, posts: [{ id: "777", text: "after redirect", needsLoad: false }] };
+  };
+
+  const workJob = { id: "w-redir", tabId: 3, windowId: 8, url: "https://x.com/home", step: (fn) => fn() };
+  const posts = await f.context.readPostInWorkTab(workJob, "777", false, {});
+  assert.equal(posts[0].text, "after redirect");
+  assert.equal(injections.length, 2);
+});
+
+test("deliverPngOutput preserves deferred copy prompt and keeps Offscreen warm when page lost focus", async () => {
+  const f = fixture();
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    assert.equal(id, 3);
+    f.trace.push(message);
+    if (message.type === "X_SHOT_BACKGROUND_PNG_PART") return { ok: true, deferredCopy: true };
+    return { ok: true };
+  };
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (message) => {
+    const res = await send(message);
+    if (message.type === "X_SHOT_RENDER_POSTS") return { ok: true, blobUrl: "blob://bg-def", width: 100, height: 100 };
+    return res;
+  };
+  Object.assign(f.context, {
+    btoa,
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }) })
+  });
+
+  const res = await f.send("X_SHOT_SELECTION", "def-1", {
+    selection: { ids: ["1"], outputAction: "copy" },
+    snapshot: { posts: [{ id: "1", text: "hi", needsLoad: false }] },
+    copyInPage: true
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+
+  assert.equal(res.ok, true);
+  assert.ok(!f.trace.some((m) => m.type === "X_SHOT_NOTICE" && m.kind === "success"));
+  assert.equal(f.chrome.offscreen.open, true);
+});
+
+test("startOffscreenRender recovers from cold-start disconnect, stale reused offscreen, and concurrent idle close", async () => {
+  const f = fixture();
+  let creates = 0;
+  let closes = 0;
+  let renderAttempts = 0;
+  let releaseClose;
+  let createWhileClosing = false;
+  let closingNow = false;
+  const origClose = f.chrome.offscreen.closeDocument;
+  const origCreate = f.chrome.offscreen.createDocument;
+  f.chrome.offscreen.closeDocument = async () => {
+    closes += 1;
+    closingNow = true;
+    if (releaseClose) {
+      await new Promise((resolve) => { releaseClose = resolve; });
+    }
+    closingNow = false;
+    return origClose();
+  };
+  f.chrome.offscreen.createDocument = async () => {
+    if (closingNow) createWhileClosing = true;
+    creates += 1;
+    return origCreate();
+  };
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (m) => {
+    if (m.type === "X_SHOT_RENDER_POSTS") {
+      renderAttempts += 1;
+      if (renderAttempts === 1) throw new Error("Could not establish connection. Receiving end does not exist.");
+      if (renderAttempts === 3) throw new Error("Receiving end does not exist.");
+      return { ok: true, blobUrl: `blob://rec-${renderAttempts}`, width: 100, height: 100 };
+    }
+    return send(m);
+  };
+  Object.assign(f.context, {
+    navigator: { clipboard: { write: async () => {} } },
+    ClipboardItem: class {},
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" }) })
+  });
+
+  const runBg = (jobId) => f.send("X_SHOT_SELECTION", jobId, {
+    selection: { ids: ["1"] },
+    snapshot: { posts: [{ id: "1", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+
+  // Case 1: cold start throws disconnect once, retries and succeeds without recreating.
+  assert.equal((await runBg("rec-1")).ok, true);
+  assert.equal(creates, 1);
+  assert.equal(renderAttempts, 2);
+
+  // Case 2: warm reused document throws disconnect, closes & recreates, and succeeds.
+  assert.equal((await runBg("rec-2")).ok, true);
+  assert.equal(creates, 2);
+  assert.equal(closes, 1);
+  assert.equal(renderAttempts, 4);
+
+  // Case 3: concurrent idle close must finish before ensureOffscreenDocument creates a new one.
+  releaseClose = true;
+  const closePromise = f.context.closeOffscreenDocument();
+  const startPromise = runBg("rec-3");
+  await new Promise(setImmediate);
+  assert.equal(createWhileClosing, false);
+  releaseClose();
+  await closePromise;
+  assert.equal((await startPromise).ok, true);
+  assert.equal(createWhileClosing, false);
+  assert.equal(creates, 3);
+});
+
+test("readPostInWorkTab retries early-skeleton needsLoad replies and returns after limit", async () => {
+  const f = fixture();
+  let reads = 0;
+  f.chrome.tabs.create = async () => ({ id: 41 });
+  f.chrome.tabs.remove = async () => {};
+  f.chrome.tabs.sendMessage = async (_id, msg) => {
+    if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
+    reads += 1;
+    if (reads < 3) return { ok: true, posts: [{ id: "888", needsLoad: true }] };
+    return { ok: true, posts: [{ id: "888", text: "hydrated", needsLoad: false }] };
+  };
+  const workJob = { id: "w-hyd", tabId: 3, windowId: 8, url: "https://x.com/home", step: (fn) => fn() };
+  const posts = await f.context.readPostInWorkTab(workJob, "888", false, {});
+  assert.equal(reads, 3);
+  assert.equal(posts[0].text, "hydrated");
+  assert.equal(posts[0].needsLoad, false);
+
+  // If every attempt stays incomplete, stop after MAX_INCOMPLETE_RETRIES (4 retries = 5 reads).
+  let stuckReads = 0;
+  f.chrome.tabs.sendMessage = async (_id, msg) => {
+    if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
+    stuckReads += 1;
+    return { ok: true, posts: [{ id: "889", text: "partial", needsLoad: true }] };
+  };
+  const stuck = await f.context.readPostInWorkTab({ ...workJob, id: "w-stuck" }, "889", false, {});
+  assert.equal(stuckReads, 5);
+  assert.equal(stuck[0].needsLoad, true);
+});

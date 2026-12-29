@@ -109,11 +109,75 @@
     return composer;
   }
 
+  function xShotComposedParent(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const parent = node.parentNode;
+    return (parent && (parent.host || parent._host)) || null;
+  }
+
+  function xShotComposedClosest(node, selector) {
+    for (let cur = node; cur; cur = xShotComposedParent(cur)) {
+      if (cur.nodeType === 1 && cur.matches?.(selector)) return cur;
+    }
+    return null;
+  }
+
+  function xShotComposedContains(ancestor, node) {
+    if (!ancestor || !node) return false;
+    if (ancestor.contains?.(node)) return true;
+    for (let cur = node; cur; cur = xShotComposedParent(cur)) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  }
+
+  function xShotDeepQueryAll(root, selector) {
+    if (!root) return [];
+    if (!root.childNodes && !root.shadowRoot && typeof root.querySelectorAll === "function") {
+      return Array.from(root.querySelectorAll(selector));
+    }
+    const results = [];
+    const visit = (node) => {
+      if (node.shadowRoot) visit(node.shadowRoot);
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === 1) {
+          if (child.matches?.(selector)) results.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(root);
+    return results;
+  }
+
+  function xShotDeepQuery(root, selector) {
+    if (!root) return null;
+    if (!root.childNodes && !root.shadowRoot && typeof root.querySelector === "function") {
+      return root.querySelector(selector);
+    }
+    const visit = (node) => {
+      if (node.shadowRoot) {
+        const hit = visit(node.shadowRoot);
+        if (hit) return hit;
+      }
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === 1) {
+          if (child.matches?.(selector)) return child;
+          const hit = visit(child);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    return visit(root);
+  }
+
   function xShotPostMediaElements(article, selector) {
-    const nodes = Array.from(article?.querySelectorAll?.(selector) || []);
+    const nodes = xShotDeepQueryAll(article, selector);
     if (!nodes.length) return nodes;
     const composer = xShotReplyComposer(article);
-    return composer ? nodes.filter((node) => !composer.contains(node)) : nodes;
+    return composer ? nodes.filter((node) => !xShotComposedContains(composer, node)) : nodes;
   }
 
   function xShotEngagementBars(article) {
@@ -204,7 +268,7 @@
   }
 
   function xShotHorizontalScroller(node, root) {
-    for (let parent = node?.parentElement; parent && parent !== root; parent = parent.parentElement) {
+    for (let parent = xShotComposedParent(node); parent && parent !== root; parent = xShotComposedParent(parent)) {
       if (parent.clientWidth > 0 && parent.scrollWidth > parent.clientWidth + 4 &&
           ["auto", "scroll", "hidden"].includes(getComputedStyle(parent).overflowX)) return parent;
     }
@@ -297,8 +361,9 @@
         const maximum = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
         const actual = direction * scroller.scrollLeft;
         const visibleAsset = collectStep(direction);
-        if (Math.abs(actual - position) > 2 || !scroller.clientWidth) break;
-        if (actual >= maximum - 1) {
+        const clampedTarget = Math.min(position, maximum);
+        if (Math.abs(actual - clampedTarget) > 4 || !scroller.clientWidth) break;
+        if (actual >= maximum - 2) {
           reachedEnd = visibleAsset;
           break;
         }
@@ -316,6 +381,11 @@
   Object.assign(globalThis, {
     xShotStatusId,
     xShotNormalizeMediaKey,
+    xShotComposedParent,
+    xShotComposedClosest,
+    xShotComposedContains,
+    xShotDeepQueryAll,
+    xShotDeepQuery,
     xShotFindPostWrapper,
     xShotPostLink,
     xShotPostBox,

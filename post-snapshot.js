@@ -15,6 +15,7 @@
   const PHOTO = '[data-testid="tweetPhoto"], [data-slot="post-media-item"]';
   const VIDEO = '[data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"]';
   const LINK_PREVIEW = '[data-testid="card.wrapper"]';
+  const RICH_CARD = `${LINK_PREVIEW}, [data-testid="cardPoll"], [role="radiogroup"], [data-testid="twitterArticleReadView"], [data-testid="article-cover-image"], [data-testid="spaces-card"]`;
   const MEDIA_LINK = 'a[href*="/photo/"], a[href*="/video/"]';
   const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const HIDDEN = '[hidden], [aria-hidden="true"], .sr-only, .visually-hidden';
@@ -201,6 +202,75 @@
     return postLink || article;
   }
 
+  function composedParent(node) {
+    if (typeof xShotComposedParent === "function") return xShotComposedParent(node);
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const parent = node.parentNode;
+    return (parent && (parent.host || parent._host)) || null;
+  }
+
+  function composedClosest(node, selector) {
+    if (typeof xShotComposedClosest === "function") return xShotComposedClosest(node, selector);
+    for (let cur = node; cur; cur = composedParent(cur)) {
+      if (cur.nodeType === 1 && cur.matches?.(selector)) return cur;
+    }
+    return null;
+  }
+
+  function composedContains(ancestor, node) {
+    if (typeof xShotComposedContains === "function") return xShotComposedContains(ancestor, node);
+    if (!ancestor || !node) return false;
+    if (ancestor.contains?.(node)) return true;
+    for (let cur = node; cur; cur = composedParent(cur)) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  }
+
+  function deepQueryAll(root, selector) {
+    if (typeof xShotDeepQueryAll === "function") return xShotDeepQueryAll(root, selector);
+    if (!root) return [];
+    if (!root.childNodes && !root.shadowRoot && typeof root.querySelectorAll === "function") {
+      return Array.from(root.querySelectorAll(selector));
+    }
+    const results = [];
+    const visit = (node) => {
+      if (node.shadowRoot) visit(node.shadowRoot);
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === 1) {
+          if (child.matches?.(selector)) results.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(root);
+    return results;
+  }
+
+  function deepQuery(root, selector) {
+    if (typeof xShotDeepQuery === "function") return xShotDeepQuery(root, selector);
+    if (!root) return null;
+    if (!root.childNodes && !root.shadowRoot && typeof root.querySelector === "function") {
+      return root.querySelector(selector);
+    }
+    const visit = (node) => {
+      if (node.shadowRoot) {
+        const hit = visit(node.shadowRoot);
+        if (hit) return hit;
+      }
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === 1) {
+          if (child.matches?.(selector)) return child;
+          const hit = visit(child);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    return visit(root);
+  }
+
   function isAllowedAssetHost(hostname) {
     const host = (hostname || "").toLowerCase();
     return host === "x.com" || host === "www.x.com" ||
@@ -313,8 +383,9 @@
 
   function readAuthor(own, body, permalink) {
     const author = own(AUTHOR)[0];
-    const avatar = own(`${AVATAR}, ${PROFILE_IMAGE}`)[0];
-    const avatarImage = avatar?.matches("img") ? avatar : avatar?.querySelector("img");
+    const avatarImage = own(`${AVATAR}, ${PROFILE_IMAGE}`)
+      .map((el) => (el.matches("img") ? el : el.querySelector("img")))
+      .find((img) => Boolean(imageUrl(img)));
     const statusHandle = profileHandle(permalink, true);
     const profileLinks = own("a[href]").filter((link) => {
       const handle = profileHandle(link.getAttribute("href"));
@@ -364,11 +435,49 @@
 
   function horizontalScroller(node, root) {
     if (typeof xShotHorizontalScroller === "function") return xShotHorizontalScroller(node, root);
-    for (let parent = node.parentElement; parent && parent !== root; parent = parent.parentElement) {
+    for (let parent = composedParent(node); parent && parent !== root; parent = composedParent(parent)) {
       if (parent.clientWidth && parent.scrollWidth > parent.clientWidth + 4 &&
           ["auto", "scroll", "hidden"].includes(getComputedStyle(parent).overflowX)) return parent;
     }
     return null;
+  }
+
+  function hasRenderableMedia(element) {
+    if (!element) return false;
+    const hasMediaEl = deepQueryAll(element, "img, video").some((m) =>
+      m.localName === "video" || (!m.matches(PROFILE_IMAGE) && !composedClosest(m, AVATAR)));
+    return hasMediaEl || Boolean(backgroundImage(element));
+  }
+
+  function mediaContainerForLink(link, root) {
+    if (!link || hasRenderableMedia(link)) return link;
+    let cur = link.parentElement;
+    for (let depth = 0; depth < 3 && cur && cur !== root && composedContains(root, cur); depth++, cur = cur.parentElement) {
+      if (cur.matches?.(GALLERY_BOUNDARY) || cur.querySelector?.(GALLERY_BOUNDARY)) break;
+      if (cur.querySelectorAll?.(MEDIA_LINK).length !== 1) break;
+      if (hasRenderableMedia(cur)) return cur;
+    }
+    return link;
+  }
+
+  function mediaElementIn(container) {
+    if (!container) return { image: null, video: null };
+    const video = container.matches?.("video") ? container : deepQuery(container, "video");
+    const image = container.matches?.("img")
+      ? container
+      : (deepQueryAll(container, "img").find((img) => !img.matches(PROFILE_IMAGE) && !composedClosest(img, AVATAR)) || null);
+    return { image, video };
+  }
+
+  function carouselSlideFor(container, scroller) {
+    let slide = container;
+    while (slide?.parentElement && slide.parentElement !== scroller &&
+           slide.parentElement.querySelectorAll?.(MEDIA_LINK).length === 1 &&
+           !slide.parentElement.matches?.(GALLERY_BOUNDARY) &&
+           !slide.parentElement.querySelector?.(GALLERY_BOUNDARY)) {
+      slide = slide.parentElement;
+    }
+    return slide;
   }
 
   function backgroundImage(node) {
@@ -380,26 +489,50 @@
     return "";
   }
 
-  function readMedia(own, root, id) {
+  function readMedia(own, root, id, ownDeep = own) {
     const seen = new Set();
     const entries = [];
-    for (const candidate of own(`${MEDIA_LINK}, ${PHOTO}, ${VIDEO}, img, video`)) {
-      const link = candidate.closest(MEDIA_LINK);
+    const linkMap = new Map();
+    for (const link of ownDeep(MEDIA_LINK)) {
       const permalink = mediaPermalink(link);
-      if (permalink && id && permalink.id !== id) continue;
-      const kind = candidate.closest(`${PHOTO}, ${VIDEO}`);
-      const node = (permalink && root.contains(link) && link) || (kind && root.contains(kind) && kind) || candidate;
-      if (seen.has(node) || node.closest(HIDDEN)) continue;
-      const image = node.matches("img") ? node : node.querySelector("img");
+      if (!permalink || (id && permalink.id !== id)) continue;
+      if (composedClosest(link, HIDDEN) || composedClosest(link, BODY)) continue;
+      const container = mediaContainerForLink(link, root);
+      if (!linkMap.has(container)) linkMap.set(container, { link, permalink });
+    }
+    const findMappedContainer = (el) => {
+      for (let cur = el; cur && cur !== root; cur = composedParent(cur)) {
+        if (linkMap.has(cur)) return cur;
+      }
+      return linkMap.has(el) ? el : null;
+    };
+    for (const candidate of ownDeep(`${MEDIA_LINK}, ${PHOTO}, ${VIDEO}, img, video`)) {
+      const mapped = findMappedContainer(candidate);
+      let node;
+      let permalink;
+      let kind = null;
+      if (mapped) {
+        node = mapped;
+        permalink = linkMap.get(mapped).permalink;
+      } else {
+        const link = composedClosest(candidate, MEDIA_LINK);
+        permalink = mediaPermalink(link);
+        if (permalink && id && permalink.id !== id) continue;
+        kind = composedClosest(candidate, `${PHOTO}, ${VIDEO}`);
+        node = (permalink && composedContains(root, link) && link) ||
+          (kind && composedContains(root, kind) && kind) || candidate;
+      }
+      if (seen.has(node) || composedClosest(node, HIDDEN)) continue;
+      const { image, video } = mediaElementIn(node);
       const imageSrc = imageUrl(image);
-      const video = node.matches("video") ? node : node.querySelector("video");
-      const videoMedia = Boolean(video || permalink?.video || node.matches(VIDEO) || node.querySelector(VIDEO));
+      const videoMedia = Boolean(video || permalink?.video || node.matches(VIDEO) || deepQuery(node, VIDEO));
       if (!permalink && !kind && !videoMedia && !MEDIA_PATH.test(imageSrc)) continue;
-      if (node.closest(BODY)) continue;
+      if (composedClosest(node, BODY)) continue;
       seen.add(node);
       const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || imageSrc || backgroundImage(node);
+      const hasVisualFrame = Boolean(video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0);
       const alt = image?.alt?.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
-      entries.push({ node, src, alt, width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root) });
+      entries.push({ node, src, alt, width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root), hasVisualFrame });
     }
     return entries;
   }
@@ -1226,7 +1359,7 @@
       for (const link of article.querySelectorAll('a[href*="/photo/1"]')) {
         if (composer?.contains(link) || link.closest(HIDDEN) || horizontalScroller(link, article)) continue;
         const items = xShotLargePhotoGrid(link);
-        if (items) (galleries ??= new Map()).set(link.parentElement, items);
+        if (items) (galleries ??= new Map()).set(largePhotoGridTarget(link), items);
       }
     }
     const reflowTargets = galleries ? [...galleries.keys()] : [];
@@ -1383,7 +1516,8 @@
           if (alt) attrs.alt = alt;
           if (node.naturalWidth > 0) attrs.width = String(node.naturalWidth);
           if (node.naturalHeight > 0) attrs.height = String(node.naturalHeight);
-          if (isOpaque && src && (node.closest(PHOTO) || MEDIA_PATH.test(src)) && !node.closest(AVATAR)) out.m = 1;
+          const hasVisibleBox = typeof node.getClientRects !== "function" || node.getClientRects().length > 0;
+          if (isOpaque && hasVisibleBox && src && (composedClosest(node, PHOTO) || MEDIA_PATH.test(src)) && !composedClosest(node, AVATAR)) out.m = 1;
         } else {
           for (const attrName of ["alt", "dir", "lang", "title", "type"]) {
             const attrVal = node.getAttribute(attrName);
@@ -1478,6 +1612,8 @@
     const composer = frame ? null : findReplyComposer(article);
     const own = (selector) => Array.from(root.querySelectorAll(selector)).filter((node) =>
       node.closest("article") === article && !embedded?.contains(node) && !composer?.contains(node));
+    const ownDeep = (selector) => deepQueryAll(root, selector).filter((node) =>
+      composedClosest(node, "article") === article && !composedContains(embedded, node) && !composedContains(composer, node));
     const bodies = own(BODY).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     const body = bodies.find((node) => !node.closest(TRANSLATION));
     const translation = own(TRANSLATION).find((node) => !node.closest(HIDDEN) && node.getClientRects().length);
@@ -1491,10 +1627,10 @@
     const time = compactText(timestamp) || timestamp?.getAttribute("datetime") || compactText(statusLinks.find((link) => !link.closest(HIDDEN)));
     const more = moreControl(own, body);
     const text = readText(body, more);
-    const entries = readMedia(own, root, id);
+    const entries = readMedia(own, root, id, ownDeep);
     const images = mediaImages(entries);
     const quote = embedded && readCard(embedded.matches("article") ? embedded : embedded.querySelector("article") || embedded, embedded, false);
-    const hasLinkPreview = !text && !images.length && !quote && own(LINK_PREVIEW).some((node) =>
+    const hasLinkPreview = !text && !images.length && !quote && own(RICH_CARD).some((node) =>
       node.getClientRects().length && !node.closest(`${HIDDEN}, [aria-busy="true"]`) &&
       (compactText(node) || backgroundImage(node) || Array.from(node.querySelectorAll("img")).some(imageUrl)));
     const reply = Boolean(own(REPLY_CONTEXT)[0]) || Boolean(body && own("div[dir]").some((node) =>
@@ -1507,9 +1643,11 @@
       reply
     };
     post.needsLoad = Boolean(
-      more || !hasPostContent(post, hasLinkPreview) || entries.some((entry) => !entry.src || entry.scroller)
+      more ||
+      (!hasPostContent(post, hasLinkPreview) && !entries.some((entry) => entry.hasVisualFrame)) ||
+      entries.some((entry) => (!entry.src && !entry.hasVisualFrame) || entry.scroller)
     );
-    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id) };
+    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id, ownDeep) };
     if (!frame && withRender) {
       post.render = captureCardRender(article || root, embedded, composer, options, mountedGalleryReplacements(card));
     }
@@ -1600,7 +1738,7 @@
   function xShotWaitForCardImages(article, signal, timeout = 1500) {
     signal?.throwIfAborted();
     if (!article) return Promise.resolve();
-    const pending = Array.from(article.querySelectorAll("img"))
+    const pending = deepQueryAll(article, "img")
       .filter((img) => img.getClientRects().length && !img.complete);
     if (!pending.length) return Promise.resolve();
     if (typeof xShotWaitForImageElements === "function") {
@@ -1686,8 +1824,9 @@
           const maximum = scroller.scrollWidth - scroller.clientWidth;
           const actual = direction * scroller.scrollLeft;
           const visibleAsset = collect(direction, card.readEntries());
-          if (Math.abs(actual - position) > 2 || !scroller.clientWidth) break;
-          if (actual >= maximum - 1) {
+          const clampedTarget = Math.min(position, Math.max(0, maximum));
+          if (Math.abs(actual - clampedTarget) > 4 || !scroller.clientWidth) break;
+          if (actual >= maximum - 2) {
             reachedEnd = visibleAsset;
             break;
           }
@@ -1717,41 +1856,60 @@
   }
 
   function xShotReadMountedCarousel(scroller, postId) {
-    if (!postId || !scroller.clientWidth || scroller.querySelector(`video, ${VIDEO}`)) return null;
-    const links = scroller.querySelectorAll(MEDIA_LINK);
+    if (!postId || !scroller.clientWidth || deepQuery(scroller, `video, ${VIDEO}`)) return null;
+    const links = deepQueryAll(scroller, MEDIA_LINK);
     if (links.length < 2) return null;
 
     const bounds = scroller.getBoundingClientRect();
     if (Math.abs(bounds.width - scroller.offsetWidth) > 1) return null;
     const style = getComputedStyle(scroller);
     const rtl = style.direction === "rtl";
-    const gap = Math.min(16, parseFloat(style.columnGap) || 0) + 2;
+    const gap = Math.min(16, parseFloat(style.getPropertyValue?.("column-gap") || style.columnGap) || 0) + 2;
+    const padStart = parseFloat(rtl
+      ? (style.getPropertyValue?.("padding-right") || style.paddingRight)
+      : (style.getPropertyValue?.("padding-left") || style.paddingLeft)) || 0;
+    const padEnd = parseFloat(rtl
+      ? (style.getPropertyValue?.("padding-left") || style.paddingLeft)
+      : (style.getPropertyValue?.("padding-right") || style.paddingRight)) || 0;
     const viewportLeft = bounds.left + scroller.clientLeft;
     const viewportRight = viewportLeft + scroller.clientWidth;
     const scrollLeft = Math.abs(scroller.scrollLeft);
     const items = [];
     const seen = new Set();
-    let end = 0;
+    let end = padStart;
 
     // Any hole in the track may be a slide X will mount only after scrolling.
     for (const [index, link] of links.entries()) {
       const permalink = mediaPermalink(link);
-      const image = link.querySelector("img");
+      const container = mediaContainerForLink(link, scroller);
+      const { image } = mediaElementIn(container);
       const src = imageUrl(image);
       const loadedSrc = assetUrl(image?.currentSrc || image?.getAttribute("src"));
-      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src || src !== loadedSrc ||
-          !image.complete || !image.naturalWidth || !image.naturalHeight) return null;
+      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src || src !== loadedSrc) return null;
       const key = assetKey(src);
       if (seen.has(key)) return null;
       seen.add(key);
-      const rect = link.getBoundingClientRect();
+      const slide = carouselSlideFor(container, scroller);
+      const rect = slide.getBoundingClientRect();
       const start = scrollLeft + (rtl ? viewportRight - rect.right : rect.left - viewportLeft);
       if (Math.abs(start - end) > gap || rect.width <= 0) return null;
+      let width;
+      let height;
+      if (image.complete && image.naturalWidth && image.naturalHeight) {
+        width = image.naturalWidth;
+        height = image.naturalHeight;
+      } else if (MEDIA_PATH.test(src) && rect.height > 0) {
+        width = rect.width;
+        height = rect.height;
+      } else {
+        return null;
+      }
       end = start + rect.width;
-      items.push({ node: link, src, alt: image.alt?.trim() || "帖子图片",
-        width: image.naturalWidth, height: image.naturalHeight });
+      items.push({ node: slide, src, alt: image.alt?.trim() || "帖子图片", width, height });
     }
-    return Math.abs(end - scroller.scrollWidth) <= gap ? items : null;
+    const endMatches = Math.abs(end + padEnd - scroller.scrollWidth) <= gap ||
+      (padEnd > 0 && Math.abs(end - scroller.scrollWidth) <= gap);
+    return endMatches ? items : null;
   }
 
   const PHOTO_BADGE_LABEL = /^(?:alt|gif|4k|hd|live|\d+:\d+)$/i;
@@ -1763,28 +1921,49 @@
     return tokens.length <= 2 && tokens.every((token) => PHOTO_BADGE_LABEL.test(token));
   }
 
+  function largePhotoGridTarget(link) {
+    let cur = link?.parentElement;
+    for (let depth = 0; depth < 4 && cur; depth++, cur = cur.parentElement) {
+      if (getComputedStyle(cur).display === "grid") return cur;
+      if (cur.matches?.(GALLERY_BOUNDARY) || cur.querySelector?.(GALLERY_BOUNDARY)) break;
+      if (cur.querySelectorAll?.(MEDIA_LINK).length !== 1) break;
+    }
+    return link?.parentElement || null;
+  }
+
   // Only replace a complete, photo-only grid. Never absorb an author, quote or controls.
   // Tolerate harmless photo overlay badges such as ALT pills inside each photo link.
   function xShotLargePhotoGrid(link) {
-    const grid = link.parentElement;
+    const grid = largePhotoGridTarget(link);
     if (!grid || grid.children.length < 5 || getComputedStyle(grid).display !== "grid" ||
-        grid.scrollWidth > grid.clientWidth + 4 || grid.querySelector("video, time, article")) return null;
+        grid.scrollWidth > grid.clientWidth + 4 || deepQuery(grid, "video") || grid.querySelector("time, article")) return null;
     const id = mediaPermalink(link)?.id;
     if (!id) return null;
     const items = [];
     for (const child of grid.children) {
-      if (!child.matches(MEDIA_LINK)) return null;
+      const childLink = child.matches(MEDIA_LINK) ? child : child.querySelector(MEDIA_LINK);
+      if (!childLink || (!child.matches(MEDIA_LINK) && child.querySelectorAll(MEDIA_LINK).length !== 1)) return null;
       if (!isHarmlessPhotoOverlayText(child)) return null;
       for (const btn of child.querySelectorAll("button")) {
         const label = (btn.textContent || "").trim();
         if (label && !PHOTO_BADGE_LABEL.test(label)) return null;
       }
-      const ref = mediaPermalink(child);
-      const image = child.querySelector("img");
+      const ref = mediaPermalink(childLink);
+      const { image } = mediaElementIn(child);
       const src = imageUrl(image);
-      if (ref?.id !== id || ref.slot !== "photo/" + (items.length + 1) ||
-          !src || !image.complete || !image.naturalWidth || !image.naturalHeight) return null;
-      items.push({ src, alt: image.alt, width: image.naturalWidth, height: image.naturalHeight });
+      if (ref?.id !== id || ref.slot !== "photo/" + (items.length + 1) || !src) return null;
+      let width = image.naturalWidth;
+      let height = image.naturalHeight;
+      if (!image.complete || !width || !height) {
+        const rect = child.getBoundingClientRect();
+        if (MEDIA_PATH.test(src) && rect.width > 0 && rect.height > 0) {
+          width = rect.width;
+          height = rect.height;
+        } else {
+          return null;
+        }
+      }
+      items.push({ src, alt: image.alt, width, height });
     }
     return items;
   }

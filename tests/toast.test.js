@@ -434,3 +434,124 @@ test("startBackgroundCapture starts clipboard write before snapshotPosts and off
   const originalReq = sentMessages.find((m) => m.type === "X_SHOT_SELECTION" && !m.snapshot);
   assert.ok(originalReq);
 });
+
+test("deferred clipboard fallback surfaces persistent click-to-copy button on focus loss and avoids concurrent writes for queued jobs", async () => {
+  const baseEnv = createToastEnv();
+  const doc = baseEnv.doc;
+  let messageHandler = null;
+  let focused = false;
+  let clipboardCalls = 0;
+  let failClipboard = true;
+  const article = doc.createElement("article");
+  article.isConnected = true;
+  article.matches = (sel) => sel.includes("tweet");
+  article.closest = (sel) => sel === "article" ? article : null;
+  article.querySelector = () => null;
+  article.querySelectorAll = () => [];
+  article.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 200, right: 400, bottom: 200 });
+  const column = { contains: (el) => el === article, querySelectorAll: () => [article] };
+  doc.body = { nodeType: 1 };
+  doc.querySelector = () => column;
+  doc.querySelectorAll = () => [article];
+  doc.elementFromPoint = () => article;
+  doc.hasFocus = () => focused;
+  const docListeners = new Map();
+  doc.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, new Set());
+    docListeners.get(type).add(fn);
+  };
+  doc.removeEventListener = (type, fn) => { docListeners.get(type)?.delete(fn); };
+
+  const sentIds = [];
+  let uuidCount = 0;
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {}, devicePixelRatio: 2 },
+    location: { href: "https://x.com/home", pathname: "/home" },
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    getComputedStyle: () => ({ visibility: "visible" }),
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    Blob,
+    Uint8Array,
+    navigator: {
+      clipboard: {
+        write: async (items) => {
+          clipboardCalls += 1;
+          const item = items[0];
+          const val = item.d["image/png"];
+          if (val && typeof val.then === "function") await val;
+          if (failClipboard) throw new Error("Document is not focused.");
+        }
+      }
+    },
+    ClipboardItem: class { constructor(d) { this.d = d; } },
+    xShotReadPostTheme: () => "dark",
+    xShotReadPostBackground: () => "rgb(0, 0, 0)",
+    xShotReadPost: () => ({ id: "1" }),
+    xShotReadPosts: () => [{ id: "1", images: [], render: { root: {} } }],
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { messageHandler = fn; } },
+        sendMessage: (msg) => {
+          if (msg.type === "X_SHOT_SELECTION") {
+            sentIds.push(msg.jobId);
+            return new Promise(() => {}); // Keep first job active while queuing second
+          }
+          return Promise.resolve({ ok: true });
+        }
+      }
+    },
+    performance: { now: () => 0 },
+    AbortController,
+    setTimeout: (fn) => { fn; return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    crypto: { randomUUID: () => `bg-q-${++uuidCount}` },
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("content.js"), ctx);
+
+  const clickEvt = { clientX: 50, clientY: 50, altKey: false, target: article, preventDefault() {}, stopImmediatePropagation() {} };
+  // First selection click starts job 1 and pre-arms clipboard once
+  messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
+  for (const fn of [...(docListeners.get("click") || [])]) fn(clickEvt);
+  await Promise.resolve();
+  assert.equal(clipboardCalls, 1, `toast=${doc.getElementById("x-shot-toast")?.textContent} sentIds=${JSON.stringify(sentIds)}`);
+  assert.equal(sentIds.length, 1, `toast=${doc.getElementById("x-shot-toast")?.textContent}`);
+
+  // Queue job 2 while job 1 is still active -> must NOT fire a second concurrent clipboard.write!
+  messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
+  for (const fn of [...(docListeners.get("click") || [])]) fn(clickEvt);
+  assert.equal(sentIds.length, 2, `sentIds=${JSON.stringify(sentIds)} toast=${doc.getElementById("x-shot-toast")?.textContent}`);
+  assert.equal(clipboardCalls, 1);
+
+  // Deliver PNG part for job 1 while unfocused -> returns deferredCopy: true and shows persistent copy button
+  const res = await new Promise((resolve) => {
+    messageHandler({
+      type: "X_SHOT_BACKGROUND_PNG_PART",
+      jobId: sentIds[0],
+      data: Buffer.from([1, 2, 3, 4]).toString("base64"),
+      last: true
+    }, {}, resolve);
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.deferredCopy, true);
+
+  const toast = doc.getElementById("x-shot-toast");
+  const copyBtn = toast.querySelector(".x-shot-toast-action");
+  assert.ok(copyBtn);
+  assert.equal(copyBtn.textContent, "点此复制");
+
+  // User returns and clicks "点此复制" -> writes cached blob and succeeds
+  focused = true;
+  failClipboard = false;
+  await copyBtn.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(clipboardCalls, 2);
+  assert.equal(toast.dataset.kind, "success");
+  assert.equal(toast.textContent, "已复制到剪贴板");
+});

@@ -1,6 +1,7 @@
 // Shared background logic. Only the browser-specific controller owns the output.
 const extensionApi = globalThis.browser ?? chrome;
 const WORK_TAB_PREFIX = "backgroundWorkTab:";
+const PENDING_PERMISSION_KEY = "xShotPendingPermissionSetting";
 const X_SHOT_CONTENT_FILES = {
   js: ["dom-shared.js", "post-snapshot.js", "content.js"],
   css: ["content.css"]
@@ -135,7 +136,22 @@ function installCaptureController(run, cleanup, selectionOptions) {
   }
   extensionApi.action.onClicked.addListener(activate);
   extensionApi.commands.onCommand.addListener((command) => { if (command === "start-capture") activate(); });
+  extensionApi.permissions?.onAdded?.addListener(() => {
+    void applyPendingPermissionSetting().catch(() => {});
+  });
   extensionApi.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type === "X_SHOT_START_CAPTURE") {
+      const extensionOrigin = extensionApi.runtime?.getURL?.("");
+      if (sender?.tab != null || (extensionOrigin && sender?.url && !sender.url.startsWith(extensionOrigin))) {
+        respond({ ok: false, error: "仅支持从扩展弹窗启动截图" });
+        return;
+      }
+      enterSelectionMode(message.tab, selectionOptions).then(
+        (result) => respond({ ok: true, ...result }),
+        (error) => respond({ ok: false, error: readableError(error) })
+      );
+      return true;
+    }
     const job = activeCapture;
     if (message?.type === "X_SHOT_ALIVE") {
       const queued = pendingBackgroundJobs.some((entry) => entry.message.jobId === message.jobId);
@@ -378,12 +394,35 @@ async function ensureContentInjected(tabId, { css = true } = {}) {
   }
 }
 
+async function applyPendingPermissionSetting() {
+  const stores = [extensionApi.storage?.session, extensionApi.storage?.local].filter(
+    (store) => typeof store?.get === "function" && typeof store?.remove === "function"
+  );
+  for (const store of stores) {
+    const record = await store.get(PENDING_PERMISSION_KEY);
+    const intent = record?.[PENDING_PERMISSION_KEY];
+    if (intent === undefined) continue;
+    if (!intent || typeof intent !== "object" || typeof intent.key !== "string" ||
+        !Number.isFinite(intent.expiresAt) || Date.now() > intent.expiresAt) {
+      await store.remove(PENDING_PERMISSION_KEY);
+      continue;
+    }
+    const needed = Array.isArray(intent.needed) ? intent.needed : [];
+    const checks = await Promise.all(needed.map((name) => hasOptionalPermission(name)));
+    if (!checks.every(Boolean)) continue;
+    await extensionApi.storage?.local?.set?.({ [intent.key]: intent.value });
+    await store.remove(PENDING_PERMISSION_KEY);
+  }
+}
+
 async function enterSelectionMode(tab, selectionOptions) {
   const [activeTab] = tab?.id
     ? [tab]
     : await extensionApi.tabs.query({ active: true, currentWindow: true });
 
-  if (!activeTab?.id || !isSupportedUrl(activeTab.url)) return;
+  if (!activeTab?.id || !isSupportedUrl(activeTab.url)) {
+    return { started: false, reason: "unsupported" };
+  }
   const message = { type: "X_SHOT_ENTER", ...(await selectionOptions?.()) };
 
   try {
@@ -392,6 +431,7 @@ async function enterSelectionMode(tab, selectionOptions) {
     await ensureContentInjected(activeTab.id, { css: true });
     await extensionApi.tabs.sendMessage(activeTab.id, message);
   }
+  return { started: true, tabId: activeTab.id };
 }
 
 function notify(tabId, kind, text) {
@@ -432,11 +472,12 @@ async function copyPngThroughPage(job, blob) {
   if (!job.copyInPage) throw new Error("浏览器无法复制后台 PNG，请刷新 X 页面后重试");
   // Bound each extension message even when the encoded PNG is very large.
   const partSize = 256 * 1024;
+  let lastResult = { ok: true };
   for (let start = 0; start < blob.size; start += partSize) {
     const end = Math.min(start + partSize, blob.size);
     const part = await job.step(() => blob.slice(start, end).arrayBuffer());
     try {
-      await job.page("X_SHOT_BACKGROUND_PNG_PART", { data: bytesToBase64(new Uint8Array(part)), last: end === blob.size });
+      lastResult = await job.page("X_SHOT_BACKGROUND_PNG_PART", { data: bytesToBase64(new Uint8Array(part)), last: end === blob.size });
     } catch (error) {
       if (/receiving end does not exist|message (?:port|channel) closed/i.test(error?.message)) {
         throw new Error("原标签页已关闭或刷新，请保持它打开后重新截图");
@@ -444,6 +485,7 @@ async function copyPngThroughPage(job, blob) {
       throw error;
     }
   }
+  return lastResult;
 }
 
 function formatLocalTimestamp(date = new Date()) {
@@ -552,31 +594,53 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
     if (extensionApi.storage?.session?.set) {
       await job.step(() => extensionApi.storage.session.set({ [WORK_TAB_PREFIX + id]: postId }));
     }
-    const deadline = performance.now() + 16000;
-    let injected = false;
-    do {
-      let result = await job.step(() => extensionApi.tabs.sendMessage(id, {
-        type: "X_SHOT_READ_WORK_POST", postId, includeParents, galleryLayout, hideMetrics: Boolean(hideMetrics)
-      }).catch(() => null), 45000);
-      if (!result && !injected && typeof extensionApi.scripting?.executeScript === "function") {
-        // On-demand injection for background work tabs (CSS is unnecessary offscreen).
-        const ok = await job.step(
-          () => ensureContentInjected(id, { css: false }).then(() => true, () => false),
-          5000
-        );
-        if (ok) {
-          injected = true;
-          result = await job.step(() => extensionApi.tabs.sendMessage(id, {
+    const sendRead = async () => {
+      try {
+        return {
+          disconnected: false,
+          result: await job.step(() => extensionApi.tabs.sendMessage(id, {
             type: "X_SHOT_READ_WORK_POST", postId, includeParents, galleryLayout, hideMetrics: Boolean(hideMetrics)
-          }).catch(() => null), 45000);
+          }), 45000)
+        };
+      } catch (error) {
+        job.controller?.signal?.throwIfAborted?.();
+        return { disconnected: true, result: null, error };
+      }
+    };
+    const MAX_INCOMPLETE_RETRIES = 4;
+    let lastIncompletePosts = null;
+    let incompleteRetries = 0;
+    const deadline = performance.now() + 20000;
+    do {
+      let { disconnected, result } = await sendRead();
+      if (disconnected && typeof extensionApi.scripting?.executeScript === "function") {
+        // Re-inject whenever the tab has no receiver (including after /i/web/status/<id> redirects).
+        const tab = typeof extensionApi.tabs?.get === "function"
+          ? await job.step(() => extensionApi.tabs.get(id).catch(() => null), 3000)
+          : null;
+        const canInject = !tab?.url || isSupportedUrl(tab.url);
+        if (canInject) {
+          const ok = await job.step(
+            () => ensureContentInjected(id, { css: false }).then(() => true, () => false),
+            5000
+          );
+          if (ok) {
+            ({ disconnected, result } = await sendRead());
+          }
         }
       }
       if (result) {
         requireSuccess(result);
-        if (result.posts?.length && result.posts.at(-1).id === postId) return result.posts;
+        if (result.posts?.length && result.posts.at(-1).id === postId) {
+          if (includeParents || !result.posts.at(-1).needsLoad) return result.posts;
+          lastIncompletePosts = result.posts;
+          incompleteRetries += 1;
+          if (incompleteRetries > MAX_INCOMPLETE_RETRIES) return lastIncompletePosts;
+        }
       }
       await job.step(() => delay(350));
     } while (performance.now() < deadline);
+    if (lastIncompletePosts) return lastIncompletePosts;
     throw new Error("X 未能在后台加载所选帖子，请打开帖子详情后重试");
   } finally {
     await bounded(opening.then(async ({ id }) => {

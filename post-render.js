@@ -3,8 +3,12 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const MAX_PIXELS = 100_000_000;
   const OUTPUT_SCALE = 2;
   const CARD_CONCURRENCY = 4;
-  const IMAGE_TIMEOUT = 12_000;
+  const MAX_IMAGE_CONCURRENCY = 4;
+  const IMAGE_TIMEOUT = 15_000;
   const FONT_TIMEOUT = 5_000;
+  const RETRY_DELAYS = [300, 800, 1600];
+  let activeImageRequests = 0;
+  const imageRequestQueue = [];
   const FONT_CACHE_NAME = "x-shot-fonts-v1";
   const MAX_FONT_CACHE_ENTRIES = 48;
   const fontRuleCache = new Map();
@@ -240,56 +244,244 @@ globalThis.xShotRenderPostSnapshot = (() => {
     return { dataUrl, width: natW, height: natH };
   }
 
+  function runWithImageConcurrency(fn, signal) {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const start = () => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          reject(signal.reason);
+          drain();
+          return;
+        }
+        activeImageRequests += 1;
+        Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+          activeImageRequests -= 1;
+          drain();
+        });
+      };
+      const drain = () => {
+        while (activeImageRequests < MAX_IMAGE_CONCURRENCY && imageRequestQueue.length) {
+          const next = imageRequestQueue.shift();
+          next();
+        }
+      };
+      const onAbort = () => {
+        const idx = imageRequestQueue.indexOf(start);
+        if (idx >= 0) imageRequestQueue.splice(idx, 1);
+        reject(signal.reason);
+      };
+      if (activeImageRequests < MAX_IMAGE_CONCURRENCY) {
+        start();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        imageRequestQueue.push(start);
+      }
+    });
+  }
+
+  function sleepWithSignal(ms, signal) {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  function formatMediaError(error) {
+    const raw = String(error?.message || error || "").trim();
+    if (!raw) return "无法加载帖子配图，请重试";
+    if (raw.startsWith("无法加载帖子配图")) return raw;
+    return `无法加载帖子配图（${raw}），请重试`;
+  }
+
+  function downgradeTwimgSize(url, step = 1) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname !== "pbs.twimg.com") return "";
+      const name = parsed.searchParams.get("name");
+      if (!name) return "";
+      if (["orig", "4096x4096", "large"].includes(name)) {
+        parsed.searchParams.set("name", "medium");
+        return parsed.href;
+      }
+      if (step >= 2 && name === "medium") {
+        parsed.searchParams.set("name", "small");
+        return parsed.href;
+      }
+      return "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function fetchRasterBlob(url, allowSvg, signal, { forceFresh = false } = {}) {
+    const parsed = new URL(url);
+    const isAllowed = isAllowedHost(parsed.hostname);
+    let currentUrl = forceFresh ? (downgradeTwimgSize(url, 1) || url) : url;
+    let credentials = "omit";
+    let triedCredentials = false;
+    let transientRetries = 0;
+
+    const advanceRetry = async () => {
+      const waitMs = RETRY_DELAYS[transientRetries++];
+      if (transientRetries === 2) {
+        const smaller = downgradeTwimgSize(currentUrl, 1);
+        if (smaller) currentUrl = smaller;
+      } else if (transientRetries === RETRY_DELAYS.length) {
+        const smaller = downgradeTwimgSize(currentUrl, 2);
+        if (smaller) currentUrl = smaller;
+      }
+      await sleepWithSignal(waitMs, signal);
+    };
+
+    while (true) {
+      signal.throwIfAborted();
+      try {
+        const result = await runWithImageConcurrency(async () => {
+          const request = new AbortController();
+          const abort = () => request.abort(signal.reason);
+          signal.addEventListener("abort", abort, { once: true });
+          const timer = setTimeout(() => request.abort(new DOMException("请求超时", "TimeoutError")), IMAGE_TIMEOUT);
+          try {
+            const fetchInit = {
+              credentials,
+              referrerPolicy: "no-referrer",
+              redirect: "manual",
+              signal: request.signal,
+              ...((forceFresh || transientRetries > 0) ? { cache: "no-store" } : {})
+            };
+            const response = await fetch(currentUrl, fetchInit);
+            if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+              return { kind: "redirect" };
+            }
+            if (response.ok) {
+              const blob = await response.blob();
+              if (!blob.size) return { kind: "empty" };
+              const svgAllowed = allowSvg && isTwimgHost(parsed.hostname);
+              const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
+              const mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
+              return { kind: "ok", typedBlob: blob.slice(0, blob.size, mime), mime };
+            }
+            return { kind: "http", status: response.status };
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error?.name === "TimeoutError" || request.signal.aborted) {
+              throw new DOMException("请求超时", "TimeoutError");
+            }
+            throw error;
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", abort);
+          }
+        }, signal);
+
+        if (result.kind === "ok") {
+          return { typedBlob: result.typedBlob, mime: result.mime };
+        }
+        if (result.kind === "redirect") {
+          throw new Error("已拒绝重定向");
+        }
+        if (result.kind === "empty") {
+          if (transientRetries < RETRY_DELAYS.length) {
+            await advanceRetry();
+            continue;
+          }
+          throw new Error("空响应");
+        }
+        if ((result.status === 401 || result.status === 403) && isAllowed && !triedCredentials && credentials === "omit") {
+          triedCredentials = true;
+          credentials = "include";
+          continue;
+        }
+        const retryableStatus = result.status === 408 || result.status === 429 || result.status >= 500;
+        if (retryableStatus && transientRetries < RETRY_DELAYS.length) {
+          await advanceRetry();
+          continue;
+        }
+        throw new Error(`HTTP ${result.status}`);
+      } catch (error) {
+        signal.throwIfAborted();
+        const isTimeout = error?.name === "TimeoutError";
+        const isNetwork = error?.name === "TypeError";
+        if ((isTimeout || isNetwork) && transientRetries < RETRY_DELAYS.length) {
+          await advanceRetry();
+          continue;
+        }
+        if (isTimeout) throw new Error("请求超时");
+        if (isNetwork) throw new Error("网络中断");
+        throw error;
+      }
+    }
+  }
+
+  async function decodeRasterBlob(typedBlob, mime, signal, needDimensions) {
+    // In faithful mode we do not need intrinsic dimensions: validate decodability
+    // off-main-thread via createImageBitmap concurrently with Base64 encoding, and
+    // fall back to loadImage(dataUrl) if createImageBitmap rejects a valid format (.ico etc.).
+    if (!needDimensions && mime !== "image/svg+xml" && typeof createImageBitmap === "function") {
+      const [dataUrl, bitmapDim] = await Promise.all([
+        blobDataUrl(typedBlob, signal),
+        createImageBitmap(typedBlob).then(
+          (bitmap) => {
+            const dim = { width: bitmap.width, height: bitmap.height };
+            bitmap.close();
+            return dim;
+          },
+          () => null
+        )
+      ]);
+      signal.throwIfAborted();
+      if (bitmapDim) {
+        return { dataUrl, width: bitmapDim.width, height: bitmapDim.height };
+      }
+      const fallbackImage = await loadImage(dataUrl, signal);
+      return { dataUrl, width: fallbackImage.naturalWidth, height: fallbackImage.naturalHeight };
+    }
+    const dataUrl = await blobDataUrl(typedBlob, signal);
+    const image = await loadImage(dataUrl, signal);
+    if (mime === "image/svg+xml") return rasterizeSvgImage(image);
+    return { dataUrl, width: image.naturalWidth, height: image.naturalHeight };
+  }
+
   async function loadRaster(source, signal, allowSvg = false, needDimensions = true) {
     signal.throwIfAborted();
-    const request = new AbortController();
-    const abort = () => request.abort(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => request.abort(new DOMException("配图加载超时", "TimeoutError")), IMAGE_TIMEOUT);
-    try {
-      // Already encoded screenshots and video stills need no fetch/blob/base64 round trip.
-      // Only reuse canonical raster data with a matching signature. Image still validates the full file.
-      const inline = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]{16})[A-Za-z0-9+/]*={0,2}$/.exec(source);
-      if (inline && rasterMime(atob(inline[2])) === inline[1]) {
-        const image = await loadImage(source, request.signal);
-        return { dataUrl: source, width: image.naturalWidth, height: image.naturalHeight };
-      }
-      const url = rasterUrl(source);
-      const isRemote = url.startsWith("https://");
-      // Keep cookies, referrers, and redirects out of extension-origin image requests.
-      const response = await fetch(url, {
-        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
-      });
-      if (!response.ok) throw new Error("配图请求失败");
-      const blob = await response.blob();
-      const svgAllowed = allowSvg && isRemote && isTwimgHost(new URL(url).hostname);
-      const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
-      const mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
-      const typedBlob = blob.slice(0, blob.size, mime);
-      // In faithful mode we do not need intrinsic dimensions: validate decodability
-      // off-main-thread via createImageBitmap concurrently with Base64 encoding.
-      if (!needDimensions && mime !== "image/svg+xml" && typeof createImageBitmap === "function") {
-        const [dataUrl, bitmap] = await Promise.all([
-          blobDataUrl(typedBlob, request.signal),
-          createImageBitmap(typedBlob).catch(() => {
-            request.signal.throwIfAborted();
-            throw new Error("无法读取图片");
-          })
-        ]);
-        const width = bitmap.width;
-        const height = bitmap.height;
-        bitmap.close();
-        request.signal.throwIfAborted();
-        return { dataUrl, width, height };
-      }
-      const dataUrl = await blobDataUrl(typedBlob, request.signal);
-      const image = await loadImage(dataUrl, request.signal);
-      if (mime === "image/svg+xml") return rasterizeSvgImage(image);
-      return { dataUrl, width: image.naturalWidth, height: image.naturalHeight };
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
+    // Already encoded screenshots and video stills need no fetch/blob/base64 round trip.
+    // Only reuse canonical raster data with a matching signature. Image still validates the full file.
+    const inline = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]{16})[A-Za-z0-9+/]*={0,2}$/.exec(source);
+    if (inline && rasterMime(atob(inline[2])) === inline[1]) {
+      const image = await loadImage(source, signal);
+      return { dataUrl: source, width: image.naturalWidth, height: image.naturalHeight };
     }
+    const url = rasterUrl(source);
+    if (url.startsWith("https://")) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { typedBlob, mime } = await fetchRasterBlob(url, allowSvg, signal, { forceFresh: attempt > 0 });
+        try {
+          return await decodeRasterBlob(typedBlob, mime, signal, needDimensions);
+        } catch {
+          signal.throwIfAborted();
+          if (attempt === 0) continue;
+          throw new Error("图片数据损坏");
+        }
+      }
+    }
+    const response = await fetch(url, {
+      credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
+    const mime = rasterMime(String.fromCharCode(...bytes), false);
+    const typedBlob = blob.slice(0, blob.size, mime);
+    return decodeRasterBlob(typedBlob, mime, signal, needDimensions);
   }
 
   function sanitizeCssToken(value) {
@@ -388,9 +580,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
     const photos = Promise.all((post.images || []).map(async ({ src, alt }) => {
       try {
         return rasterNode(await load(src), "x-shot-share-photo", alt);
-      } catch {
+      } catch (error) {
         signal.throwIfAborted();
-        throw new Error("无法加载帖子配图，请重试");
+        throw new Error(formatMediaError(error));
       }
     }));
     const quote = post.quote && buildPost(post.quote, load, signal, true, options);
@@ -472,9 +664,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
       try {
         const raster = await load(raw, true, false);
         return `url("${raster.dataUrl}")`;
-      } catch {
+      } catch (error) {
         signal.throwIfAborted();
-        if (MEDIA_PATH.test(raw)) throw new Error("无法加载帖子配图，请重试");
+        if (MEDIA_PATH.test(raw)) throw new Error(formatMediaError(error));
         return "none";
       }
     }));
@@ -549,9 +741,9 @@ globalThis.xShotRenderPostSnapshot = (() => {
         try {
           const raster = await context.load(attrs.src, true, false);
           el.setAttribute("src", raster.dataUrl);
-        } catch {
+        } catch (error) {
           context.signal.throwIfAborted();
-          if (spec.m === 1) throw new Error("无法加载帖子配图，请重试");
+          if (spec.m === 1) throw new Error(formatMediaError(error));
           if (typeof attrs.alt === "string" && attrs.alt && attrs.alt.length <= 8) {
             return document.createTextNode(attrs.alt);
           }
@@ -766,7 +958,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     }
   }
 
-  function svgImageUrl(sheet, logical, width, height) {
+  function serializeSheetSvg(sheet, logical, width, height) {
     const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("width", width);
     svg.setAttribute("height", height);
@@ -779,14 +971,34 @@ globalThis.xShotRenderPostSnapshot = (() => {
     object.append(sheet);
     svg.append(object);
     // XML escapes markup, while these characters must be replaced for XML to parse.
-    const xml = new XMLSerializer().serializeToString(svg)
+    return new XMLSerializer().serializeToString(svg)
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff\uD800-\uDFFF]/gu, "\ufffd");
-    // Minimal percent-encoding avoids 3x expansion of inline Base64 data URLs and CSS syntax.
+  }
+
+  function encodeSvgDataUrl(xml, fullEncode = false) {
     // A blob URL containing foreignObject taints the canvas in Chrome.
-    const encoded = xml.replace(/[%#\r\n\t<>"{}|\\^`]/g, (ch) =>
-      "%" + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")
+    if (fullEncode) return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(xml);
+    // Escape non-ASCII, control, whitespace, and URL-significant chars while keeping Base64 compact.
+    // encodeURIComponent leaves "'" unescaped per RFC 3986, so encode it explicitly.
+    const encoded = xml.replace(/[^\x20-\x7e]|[%#?<>"{}|\\^'\s]/g, (ch) =>
+      ch === "'" ? "%27" : encodeURIComponent(ch)
     );
     return "data:image/svg+xml;charset=utf-8," + encoded;
+  }
+
+  async function loadSheetImage(sheet, logical, width, height, signal) {
+    const xml = serializeSheetSvg(sheet, logical, width, height);
+    try {
+      return await loadImage(encodeSvgDataUrl(xml, false), signal);
+    } catch {
+      signal.throwIfAborted();
+      try {
+        return await loadImage(encodeSvgDataUrl(xml, true), signal);
+      } catch {
+        signal.throwIfAborted();
+        throw new Error("无法渲染帖子画面（SVG 解码失败），请重试");
+      }
+    }
   }
 
   return async function xShotRenderPostSnapshot(snapshot, signal, encodeImage, formatOptions = {}) {
@@ -832,7 +1044,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
       );
       const width = Math.max(1, Math.floor(logical.width * scale));
       const height = Math.max(1, Math.floor(logical.height * scale));
-      const image = await loadImage(svgImageUrl(sheet, logical, width, height), work.signal);
+      const image = await loadSheetImage(sheet, logical, width, height, work.signal);
 
       canvas = document.createElement("canvas");
       canvas.width = width;

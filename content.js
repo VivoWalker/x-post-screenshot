@@ -98,6 +98,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     captureOptions: null,
     backgroundJobs: new Map(),
     bgEscapeBound: false,
+    pendingClipboard: null,
     pointer: null,
     hoverBox: null,
     selectionObserver: null,
@@ -711,9 +712,15 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     bindBackgroundEscape();
     try {
       if (typeof xShotReadPosts !== "function") throw new Error("后台截图组件未加载，请刷新 X 页面后重试");
-      // Start clipboard write synchronously within the click/Enter activation window
-      // and surface progress immediately before DOM style sampling.
-      job.clipboard = selection.outputAction === "download" ? null : prepareBackgroundClipboard();
+      // Only pre-arm clipboard write when this is the sole active background job
+      // so queued captures never race concurrent navigator.clipboard.write calls.
+      if (selection.outputAction === "download") {
+        job.clipboard = null;
+      } else if (state.backgroundJobs.size === 1) {
+        job.clipboard = prepareBackgroundClipboard();
+      } else {
+        job.clipboard = { parts: [], deferredOnly: true };
+      }
       showToast(
         state.backgroundJobs.size > 1
           ? `已加入后台队列（前方还有 ${state.backgroundJobs.size - 1} 条）…`
@@ -778,6 +785,40 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     return { parts: [], resolve, reject, written };
   }
 
+  function clearPendingClipboard() {
+    if (state.pendingClipboard?.timer != null) {
+      clearTimeout(state.pendingClipboard.timer);
+    }
+    state.pendingClipboard = null;
+  }
+
+  function offerDeferredClipboardCopy(blob) {
+    clearPendingClipboard();
+    const timer = setTimeout(clearPendingClipboard, 120_000);
+    timer?.unref?.();
+    state.pendingClipboard = { blob, timer };
+    showToast("截图已生成，当前标签页未聚焦，请点击复制到剪贴板", "info", {
+      persist: true,
+      action: {
+        label: "点此复制",
+        onClick: async () => {
+          const pending = state.pendingClipboard;
+          if (!pending?.blob) return;
+          try {
+            if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") {
+              throw new Error("当前浏览器不支持写入 PNG 剪贴板");
+            }
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": pending.blob })]);
+            clearPendingClipboard();
+            showToast("已复制到剪贴板", "success");
+          } catch (error) {
+            showToast(`复制失败：${error?.message || String(error)}`, "error");
+          }
+        }
+      }
+    });
+  }
+
   async function receiveBackgroundPng(message) {
     const job = state.backgroundJobs.get(message.jobId);
     if (!job || !job.clipboard) throw new Error("原标签页已刷新，请重新截图");
@@ -792,9 +833,28 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
     clipboard.parts.push(bytes);
     if (!message.last) return { ok: true };
-    clipboard.resolve(new Blob(clipboard.parts, { type: "image/png" }));
+    const blob = new Blob(clipboard.parts, { type: "image/png" });
     clipboard.parts.length = 0;
-    return clipboard.written;
+
+    let writeResult = { ok: false };
+    if (typeof clipboard.resolve === "function") {
+      clipboard.resolve(blob);
+      writeResult = (await clipboard.written) || { ok: false };
+      if (writeResult.ok) return { ok: true };
+    }
+
+    const hasFocus = typeof document.hasFocus !== "function" || document.hasFocus();
+    if (hasFocus && typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function") {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        return { ok: true };
+      } catch (error) {
+        writeResult = { ok: false, error: error?.message || String(error) };
+      }
+    }
+
+    offerDeferredClipboardCopy(blob);
+    return { ok: true, deferredCopy: true, error: writeResult.error };
   }
 
   async function triggerPageDownload({ dataUrl, filename = "x-post.png" }) {
@@ -1431,11 +1491,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const processedScrollers = new Set();
     const processedBlocks = new Set();
     for (const article of articles) {
-      const mediaItems = xShotPostMediaElements(article, 'a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"], video');
+      const mediaItems = xShotPostMediaElements(article, 'a[href*="/photo/"], a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"], video');
       for (const item of mediaItems) {
         const scroller = findHorizontalScroller(item, article);
         if (!scroller) {
-          const link = item.closest('a[href*="/photo/1"]');
+          const link = xShotComposedClosest(item, 'a[href*="/photo/1"]');
           if (layout !== "original" && link && !processedBlocks.has(link.parentElement) &&
               typeof xShotLargePhotoGrid === "function") {
             const items = xShotLargePhotoGrid(link);
@@ -1448,14 +1508,18 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
         const originalScrollLeft = scroller.scrollLeft;
         state.originalMediaScrolls.push({ element: scroller, left: originalScrollLeft });
-        const mounted = xShotReadMountedCarousel(scroller, getStatusId(article));
+        const mediaRoot = xShotComposedClosest(scroller, "article") || article;
+        const mediaPostId = getStatusId(mediaRoot) ||
+          xShotStatusId(xShotComposedClosest(mediaRoot, "[data-href]")?.getAttribute("data-href")) ||
+          getStatusId(article);
+        const mounted = xShotReadMountedCarousel(scroller, mediaPostId);
         const items = mounted || await collectCarouselImages(scroller, signal);
         signal.throwIfAborted();
         if (!mounted) scroller.scrollLeft = originalScrollLeft;
         if (items.length < 2 && !scroller.querySelector("video")) continue;
         if (!items.length) continue;
 
-        const mediaBlock = xShotCarouselMediaBlock(scroller, article);
+        const mediaBlock = xShotCarouselMediaBlock(scroller, mediaRoot);
         if (!mediaBlock || processedBlocks.has(mediaBlock)) continue;
         await insertGallery(mediaBlock, items);
       }
@@ -1496,9 +1560,19 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       const bounds = scroller.getBoundingClientRect();
       let bestOverlap = 0;
       let visibleAsset = false;
-      for (const image of scroller.querySelectorAll("img")) {
-        const src = image.currentSrc || image.src;
-        const photoLink = image.closest('a[href*="/photo/"]');
+      for (const image of xShotDeepQueryAll(scroller, "img")) {
+        const src = image.currentSrc || image.getAttribute("src") || image.src;
+        let photoLink = xShotComposedClosest(image, 'a[href*="/photo/"]');
+        if (!photoLink) {
+          for (let parent = xShotComposedParent(image); parent && parent !== scroller; parent = xShotComposedParent(parent)) {
+            const links = parent.querySelectorAll?.('a[href*="/photo/"]') || [];
+            if (links.length === 1) {
+              photoLink = links[0];
+              break;
+            }
+            if (links.length > 1) break;
+          }
+        }
         if (!src || (!photoLink && !/pbs\.twimg\.com\/media\//i.test(src))) continue;
         const key = xShotNormalizeMediaKey(src);
         const node = photoLink || image;
@@ -1569,7 +1643,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     // Wait for offscreen lazy images when their segment enters the viewport.
     // Eager images also settle layout during preparation; hidden gallery
     // originals never contribute to either the layout or the current frame.
-    const images = state.selectedArticles.flatMap((article) => Array.from(article.querySelectorAll("img")))
+    const images = state.selectedArticles.flatMap((article) => xShotDeepQueryAll(article, "img"))
       .filter((image) => {
         const rect = image.getBoundingClientRect();
         if (!image.getClientRects().length) return false;
@@ -1833,7 +1907,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     if (!animating) hidePopoverSafe(toast);
   }
 
-  function showToast(content, kind = "info", { action } = {}) {
+  function showToast(content, kind = "info", { action, persist = false } = {}) {
     const toast = ensureToast();
     const changedKind = toast.dataset.kind !== kind;
     toast.dataset.kind = kind;
@@ -1889,7 +1963,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
     clearTimeout(state.toastTimer);
     state.toastTimer = null;
-    state.toastRemaining = isDismissibleToast(kind) ? (kind === "error" ? 12000 : 4000) : 0;
+    state.toastRemaining = (!persist && isDismissibleToast(kind)) ? (kind === "error" ? 12000 : 4000) : 0;
     resumeToastTimer(toast);
   }
 })();

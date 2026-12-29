@@ -94,12 +94,16 @@ async function handleMessage(message) {
     idleTimer = null;
     revokeOutputUrls();
     jobId = message.jobId;
+    const currentJobId = message.jobId;
     jobController = new AbortController();
     heartbeat = setInterval(async () => {
       try {
-        const status = await chrome.runtime.sendMessage({ type: "X_SHOT_ALIVE", jobId });
-        if (status?.alive) return;
-      } catch { /* The worker or extension context has gone away. */ }
+        const status = await chrome.runtime.sendMessage({ type: "X_SHOT_ALIVE", jobId: currentJobId });
+        if (jobId !== currentJobId || status?.alive) return;
+      } catch {
+        if (jobId !== currentJobId) return;
+      }
+      if (jobId !== currentJobId) return;
       dispose();
       window.close();
     }, 5000);
