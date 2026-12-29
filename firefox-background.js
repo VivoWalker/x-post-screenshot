@@ -90,9 +90,9 @@ async function deliverFirefoxDownload(job, { blob, dataUrl, filename, formatMeta
         ? (objectUrl = URL.createObjectURL(blob))
         : dataUrl;
       job.downloading = true;
-      const downloadId = await job.step(() => downloads.download({
+      const downloadId = await startDownload(job, {
         url, filename, saveAs: false, conflictAction: "uniquify"
-      }));
+      });
       await waitForDownload(downloadId, formatMeta.label, job.controller.signal);
       return { filename, downloadConfirmed: true };
     } finally {

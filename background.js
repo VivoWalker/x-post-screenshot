@@ -106,9 +106,9 @@ installCaptureController(async (job, selection, snapshot) => {
     await job.page("X_SHOT_RESTORE");
     const filename = `X-Post-Video/x-post-${Date.now()}.mp4`;
     job.downloading = true;
-    const downloadId = await job.step(() => chrome.downloads.download({
+    const downloadId = await startDownload(job, {
       url: recording.dataUrl, filename, saveAs: false, conflictAction: "uniquify"
-    }));
+    });
     recording.dataUrl = null;
     await waitForDownload(downloadId, "MP4", job.controller.signal);
     let shown = true;
@@ -224,9 +224,9 @@ async function deliverPngOutput(job, {
       const downloadUrl = downloadBlobUrl || downloadDataUrl || blobUrl || await ensureDataUrl();
       job.downloading = true;
       try {
-        const downloadId = await job.step(() => chrome.downloads.download({
+        const downloadId = await startDownload(job, {
           url: downloadUrl, filename, saveAs: false, conflictAction: "uniquify"
-        }));
+        });
         await waitForDownload(downloadId, formatMeta.label, job.controller.signal);
         downloadConfirmed = true;
         savedPath = downloadDisplayPath(filename, true);

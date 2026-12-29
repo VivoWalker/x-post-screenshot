@@ -96,12 +96,22 @@ async function handleMessage(message) {
     jobId = message.jobId;
     const currentJobId = message.jobId;
     jobController = new AbortController();
+    let checking = false;
     heartbeat = setInterval(async () => {
+      if (checking || jobId !== currentJobId) return;
+      checking = true;
+      let deadline;
       try {
-        const status = await chrome.runtime.sendMessage({ type: "X_SHOT_ALIVE", jobId: currentJobId });
+        const status = await Promise.race([
+          chrome.runtime.sendMessage({ type: "X_SHOT_ALIVE", jobId: currentJobId }),
+          new Promise(resolve => { deadline = setTimeout(() => resolve(null), 10000); })
+        ]);
         if (jobId !== currentJobId || status?.alive) return;
       } catch {
         if (jobId !== currentJobId) return;
+      } finally {
+        checking = false;
+        clearTimeout(deadline);
       }
       if (jobId !== currentJobId) return;
       dispose();

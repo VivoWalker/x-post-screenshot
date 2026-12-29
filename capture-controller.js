@@ -83,6 +83,18 @@ function downloadDisplayPath(filename, nativeDownload) {
   return String(filename || "").split("/").pop() || filename;
 }
 
+async function startDownload(job, options) {
+  const downloads = extensionApi.downloads;
+  let opening;
+  try {
+    return await job.step(() => (opening = downloads.download(options)));
+  } catch (error) {
+    // The browser may assign an ID after cancellation or the start timeout.
+    opening?.then(id => downloads.cancel?.(id)).catch(() => {});
+    throw error;
+  }
+}
+
 function waitForDownload(id, label = "PNG", signal) {
   const downloads = extensionApi.downloads;
   return new Promise((resolve, reject) => {
