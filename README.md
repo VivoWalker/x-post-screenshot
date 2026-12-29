@@ -2,6 +2,8 @@
 
 一个适用于 Chrome 和 Firefox 桌面版的 Manifest V3 扩展。按快捷键选择 X/Twitter 帖子后，默认在后台生成完整 PNG 并写入剪贴板（支持下载 PNG / WebP / JPEG 至下载目录 `X-Post-Screenshot`）；Chrome 可按需在扩展选项中开启视频帖 MP4 录制，成片保存在下载目录的 `X-Post-Video` 子文件夹。平时浏览 X 不预注入脚本，仅在触发截图时按需注入。其他 Firefox 内核浏览器可尝试 Firefox 版，但尚未逐一验证。
 
+[更新记录](CHANGELOG.md) · [隐私与权限](PRIVACY.md) · [测试说明](tests/README.md)
+
 ## Chrome 安装
 
 需要 Chrome 116 或更新版本，MP4 还需要浏览器支持带音轨的 MP4 编码。[Chrome 116 开始支持跨后台组件传递标签页录制流](https://developer.chrome.com/docs/extensions/reference/api/tabCapture#stream-ids)。

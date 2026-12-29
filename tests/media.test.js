@@ -157,6 +157,7 @@ test("Firefox package is self-contained, includes worker & shared DOM scripts, a
     } = firefox;
     assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
     assert.deepEqual(chrome.optional_permissions, ["downloads", "tabCapture"]);
+    assert.equal(chrome.version, JSON.parse(source("package.json")).version);
     assert.equal(chrome.minimum_chrome_version, "116");
     assert.ok(!("content_scripts" in chrome));
     assert.ok(!("content_scripts" in firefox));
