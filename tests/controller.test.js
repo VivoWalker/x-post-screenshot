@@ -1283,6 +1283,7 @@ test("Firefox native downloads permission saves to X-Post-Screenshot subfolder a
   const notices = [];
   const downloads = [];
   const changed = event();
+  const revoked = [];
   const ctx = vm.createContext({
     browser: {
       storage: { local: { get: async () => ({ outputAction: "download", downloadFormat: "webp" }) } },
@@ -1293,7 +1294,7 @@ test("Firefox native downloads permission saves to X-Post-Screenshot subfolder a
         download: async (opts) => { downloads.push(opts); return 55; }
       }
     },
-    URL: { createObjectURL: () => "blob://ff-dl", revokeObjectURL() {} },
+    URL: { createObjectURL: () => "blob://ff-dl", revokeObjectURL(url) { revoked.push(url); } },
     Blob, setTimeout, clearTimeout,
     completePostSnapshot: async (_job, _sel, snap) => snap,
     xShotRenderPostSnapshot: async () => ({
@@ -1320,6 +1321,7 @@ test("Firefox native downloads permission saves to X-Post-Screenshot subfolder a
 
   assert.equal(downloads.length, 1);
   assert.equal(downloads[0].filename, "X-Post-Screenshot/x-ff-88.webp");
+  assert.deepEqual(revoked, ["blob://ff-dl"]);
   assert.deepEqual(notices.map((m) => ({ ...m })), [{
     wantsCopy: false, wantsDownload: true, filename: "X-Post-Screenshot/x-ff-88.webp", downloadConfirmed: true, formatLabel: "WebP"
   }]);

@@ -78,16 +78,12 @@ async function deliverFirefoxDownload(job, { blob, dataUrl, filename, formatMeta
       const downloadId = await job.step(() => downloads.download({
         url, filename, saveAs: false, conflictAction: "uniquify"
       }));
-      if (typeof waitForDownload === "function") {
-        await waitForDownload(downloadId, formatMeta.label);
-      }
+      await waitForDownload(downloadId, formatMeta.label);
       return { filename, downloadConfirmed: true };
     } finally {
       job.downloading = false;
-      if (objectUrl) {
-        const revokeTimer = setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
-        revokeTimer?.unref?.();
-      }
+      // The download has settled. Don't pin large PNGs across subsequent jobs.
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     }
   }
   const resolvedDataUrl = dataUrl || await job.step(() => blobToDataUrl(blob));

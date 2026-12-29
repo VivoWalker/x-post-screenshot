@@ -204,7 +204,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
     signal.throwIfAborted();
     // Chrome offscreen documents can deliver load while decode() remains pending.
     return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        image.removeAttribute("src");
+        reject(new Error("图片解码超时"));
+      }, IMAGE_TIMEOUT);
       const cleanup = () => {
+        clearTimeout(timer);
         image.onload = image.onerror = null;
         signal.removeEventListener("abort", abort);
       };
@@ -532,19 +538,26 @@ globalThis.xShotRenderPostSnapshot = (() => {
           cache = null;
         }
       }
-      if (!blob) {
+      // Validate before persisting. A transient HTML error page must not
+      // poison the font cache for every subsequent capture.
+      let mime = blob && fontMime(new Uint8Array(await blob.slice(0, 16).arrayBuffer()));
+      if (!mime) {
         const response = await fetch(parsed.href, {
           credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
         });
         if (!response.ok) return "";
-        if (cache && typeof response.clone === "function") {
-          try { await cache.put(parsed.href, response.clone()); } catch { /* ignore cache storage limits */ }
-        }
         blob = await response.blob();
+        mime = fontMime(new Uint8Array(await blob.slice(0, 16).arrayBuffer()));
+        if (!mime) return "";
+        if (cache) {
+          try {
+            await cache.put(parsed.href, new Response(blob, { headers: { "Content-Type": mime } }));
+            const keys = await cache.keys();
+            const excess = keys.length - MAX_FONT_CACHE_ENTRIES;
+            if (excess > 0) await Promise.all(keys.slice(0, excess).map(key => cache.delete(key)));
+          } catch { /* Font rendering works even if persistent storage is unavailable. */ }
+        }
       }
-      const header = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-      const mime = fontMime(header);
-      if (!mime) return "";
       const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
       const formatHint = mime === "font/woff2" ? ' format("woff2")'
         : mime === "font/woff" ? ' format("woff")'

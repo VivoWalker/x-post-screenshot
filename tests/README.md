@@ -24,7 +24,7 @@ python tests/post-render-smoke.py
 
 ### Chrome 发行目录集成测试
 
-执行 `python -m playwright install chromium` 后运行 `python tests/extension_smoke.py`。可设置 `EXT_CHROMIUM` 指向支持加载扩展的 Chromium 可执行文件。测试在临时配置中装入实际构建的 Chrome 扩展，由 Service Worker 启动选帖，在本地模拟的 X 详情页连续验证两次 PNG 下载、尺寸、回复区排除和原页状态。仅在隔离的 CI 中设置 `XSHOT_TEST_CLIPBOARD=1` 同时检查剪贴板，该选项会写入系统剪贴板。
+执行 `python -m playwright install chromium` 后运行 `python tests/extension_smoke.py`。可设置 `EXT_CHROMIUM` 指向支持加载扩展的 Chromium 可执行文件。测试在临时配置中装入实际构建的 Chrome 扩展，由 Service Worker 启动选帖，在本地模拟的 X 详情页连续验证 12 次 PNG 下载、尺寸、回复区排除、原页状态、队列清空及离屏文档数量。仅在隔离的 CI 中设置 `XSHOT_TEST_CLIPBOARD=1` 同时检查剪贴板，该选项会写入系统剪贴板。
 
 ## 桌面浏览器验收
 

@@ -51,7 +51,7 @@ class ExtensionSmoke(unittest.TestCase):
             context.grant_permissions(["clipboard-read", "clipboard-write"], origin="https://x.com")
         worker.evaluate("action => chrome.storage.local.set({outputAction:action, exportScale:'1'})",
                         "both" if clipboard else "download")
-        for _ in range(2):
+        for _ in range(12):
             result = worker.evaluate("() => enterSelectionMode(undefined, chromeSelectionOptions)")
             self.assertTrue(result["started"])
             expect(page.locator("#x-shot-toast")).to_contain_text("后台 PNG")
@@ -71,7 +71,19 @@ class ExtensionSmoke(unittest.TestCase):
                     const png = await createImageBitmap(await item.getType('image/png'));
                     return [png.width, png.height];
                 }""")
-                self.assertEqual(dimensions, [400, int.from_bytes(image[20:24], "big")])
+                self.assertEqual(dimensions, [400, height])
+            # Wait for the controller's release handshake, not just the notification.
+            idle = worker.evaluate("""async () => {
+              for (let i = 0; i < 100; i++) {
+                if (!activeCapture && !pendingBackgroundJobs.length) return true;
+                await new Promise(resolve => setTimeout(resolve, 25));
+              }
+              return false;
+            }""")
+            self.assertTrue(idle, "capture did not release its job")
+            self.assertEqual(worker.evaluate("""async () => (await chrome.runtime.getContexts({
+                contextTypes: ['OFFSCREEN_DOCUMENT']
+            })).length"""), 1)
 
 
 if __name__ == "__main__":

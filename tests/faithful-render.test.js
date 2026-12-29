@@ -739,6 +739,13 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
   const requests = [];
   const canvasOps = [];
   let lastSvgDataUrl = "";
+  const fontEntries = new Map(Array.from({ length: 48 }, (_, i) => [String(i), null]));
+  const fontCache = {
+    match: async () => new Response("stale HTML response"),
+    put: async (key, response) => fontEntries.set(key, response),
+    keys: async () => [...fontEntries.keys()],
+    delete: async key => fontEntries.delete(key)
+  };
   const woff2Bytes = Buffer.concat([Buffer.from("wOF2"), Buffer.from([0, 1, 2, 3])]);
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 
@@ -816,6 +823,7 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
     XMLSerializer: class { serializeToString(node) { return serializeFakeXml(node); } },
     FileReader: FakeFileReader,
     fetch: fakeFetch,
+    caches: { open: async () => fontCache }, Response,
     AbortController,
     DOMException,
     URL,
@@ -903,6 +911,9 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
   assert.equal(result.ok, true);
   assert.deepEqual([result.width, result.height], [598, 320]);
   assert.ok(!requests.some((u) => u.includes("evil.test")));
+  assert.equal(fontEntries.size, 48);
+  assert.equal(fontEntries.has("0"), false);
+  assert.ok(fontEntries.get("https://abs-0.twimg.com/fonts/chirp.woff2") instanceof Response);
   assert.ok(requests.includes("https://abs-0.twimg.com/fonts/chirp.woff2"));
   assert.ok(requests.includes("https://abs-0.twimg.com/emoji/v2/svg/1f44b.svg"));
   assert.ok(requests.includes("https://pbs.twimg.com/media/photo.png"));
