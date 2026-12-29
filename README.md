@@ -2,7 +2,19 @@
 
 一个适用于 Chrome 和 Firefox 桌面版的 Manifest V3 扩展。按快捷键选择 X/Twitter 帖子后，默认在后台生成完整 PNG 并写入剪贴板（支持下载 PNG / WebP / JPEG 至下载目录 `X-Post-Screenshot`）；Chrome 可按需在扩展选项中开启视频帖 MP4 录制，成片保存在下载目录的 `X-Post-Video` 子文件夹。平时浏览 X 不预注入脚本，仅在触发截图时按需注入。其他 Firefox 内核浏览器可尝试 Firefox 版，但尚未逐一验证。
 
-[更新记录](CHANGELOG.md) · [隐私与权限](PRIVACY.md) · [测试说明](tests/README.md)
+[更新记录](CHANGELOG.md) · [隐私与权限](PRIVACY.md) · [测试说明](tests/README.md) · [正式发布清单](RELEASE_CHECKLIST.md)
+
+## 1.0.0-rc.1 候选版
+
+本版供审阅和测试，尚未正式发布。Chrome 116+ 和 Firefox 126+ 的内部版本均为 `0.9.8`，Chrome 另有 `version_name` 标明 RC。设置页显示 `v0.9.8` 属正常现象。
+
+已有候选 ZIP 时直接解压，无需 Node.js。自行构建时请在本分支的仓库根目录用 Node.js 22.13+ 执行 `npm run pack`。Chrome 和 Firefox 分别使用 `dist/chrome` 和 `dist/firefox`。**不要分享整个 dist 目录**，其中可能有 CRX 签名私钥。
+
+| 文件 | 用途 |
+| --- | --- |
+| `x-post-screenshot-chrome-v1.0.0-rc.1.zip` | 解压后加载到 Chrome |
+| `x-post-screenshot-chrome-v1.0.0-rc.1.crx` | 本地签名的 CRX3，不能保证在普通 Windows Chrome 上直接安装 |
+| `x-post-screenshot-firefox-v1.0.0-rc.1.zip` | 解压后临时加载到 Firefox，未经 Mozilla 签名 |
 
 ## Chrome 安装
 
@@ -13,13 +25,19 @@
 1. 打开 `chrome://extensions`。
 2. 开启右上角的“开发者模式”。
 3. 点击“加载已解压的扩展程序”，选择包含 Chrome 版 `manifest.json` 的解压目录。
-4. 打开 X，按 `Alt+Shift+S`（macOS 为 `Command+Shift+S`）。
+4. 保留这个目录。更新时替换原目录内容，点击扩展卡片的刷新按钮，再刷新 X 标签页。
+5. 打开 X，按 `Alt+Shift+S`（macOS 为 `Command+Shift+S`）。
 
 也可以点击浏览器工具栏中的扩展图标展开弹出菜单，直接点击“选择帖子截图”或调整全部设置。快捷键可在 `chrome://extensions/shortcuts` 修改。
 
 ## Firefox 安装与使用
 
-Firefox 126 起可用 `activeTab` 执行[原样截图](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/captureVisibleTab)，因此最低版本为 126。Firefox 版目前提供可临时加载的开发包。电脑需要安装 Node.js；在解压后的仓库目录执行 `node build-firefox.js`，生成 `dist/firefox` 文件夹。然后在 Firefox 地址栏打开 `about:debugging`，选择“此 Firefox”→“临时载入附加组件”，选择 `dist/firefox/manifest.json`。临时附加组件在浏览器重启后会失效；若要在正式版 Firefox 中长期安装，需要将扩展提交 Mozilla 签名，目前仓库不提供已签名的 XPI。
+最低 Firefox 126，参见 [captureVisibleTab 的 activeTab 支持](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/captureVisibleTab)。
+
+1. 解压 Firefox ZIP，或在源码目录运行 `npm run build:firefox` 生成 `dist/firefox`。
+2. 打开 `about:debugging#/runtime/this-firefox`，点击「临时载入附加组件」，选取 Firefox 目录中的 `manifest.json`。
+3. 打开 X，点击扩展图标启动选帖。重启浏览器后需要重新临时加载。
+4. 正式版 Firefox 长期安装需要 [Mozilla 签名](https://extensionworkshop.com/documentation/publish/signing-and-distribution-overview/)。本候选包不含已签名 XPI，改文件后缀不能完成签名。
 
 Firefox 版的快捷键、选帖操作、**后台生成 PNG**、Worker 异步编码与外貌/输出选项均与 Chrome 相同（同样支持单帖、多帖、长图、引用和下游/上游回复）。视频帖会截取静态画面，不会生成 MP4。Firefox 会优先使用扩展的 PNG 剪贴板 API 与可选 `downloads` 权限（写入 `X-Post-Screenshot` 子目录），未授权时回退到页面直接下载至默认下载目录。
 
@@ -81,6 +99,17 @@ PNG 默认使用「智能布局」。横向轮播和可识别的五张以上纯�
 
 主帖只截取帖子本身。详情页的截图会略过回复输入区。选择回复时，会截取当前 X 对话页中从主帖到所选回复的连续对话区域。为了让回复关系识别最可靠，建议先打开该回复自己的详情页，再启动截图。
 
+## 常见问题
+
+| 现象 | 排查步骤 |
+| --- | --- |
+| Windows 提示 CRX 无法安装 | 使用 Chrome ZIP 解压加载。若组织策略禁用开发者模式，请联系管理员 |
+| 找不到 manifest.json | 选择直接包含清单的浏览器专用目录，避免选择 ZIP、dist 或上一级文件夹 |
+| 快捷键无响应 | 先在已登录的 X 帖子页点击扩展图标。若能启动，请检查浏览器快捷键冲突和站点访问权限 |
+| 复制失败或长帖缺图 | 切回原标签页，在两分钟内点「点此复制」。若内容未加载，打开帖子详情，等图片加载后重试或按 `B` 切换原样截图 |
+| 下载不在预期子目录 | 检查下载权限和浏览器下载记录。页面回退下载可能使用默认目录 |
+| Firefox 重启后扩展消失 | 未签名的临时加载只在本次浏览器会话有效，请重新加载 |
+
 ## 当前边界
 
 - MP4 文件无法由纯 Chrome 扩展直接作为 Windows 原生文件写入剪贴板；因此需要在文件管理器中手动按 `Ctrl+C`。缓存文件位于 Chrome 默认下载目录，不会自动清理。
@@ -91,5 +120,17 @@ PNG 默认使用「智能布局」。横向轮播和可识别的五张以上纯�
 
 ## 许可
 
-本项目使用 [MIT 许可证](LICENSE)。开发验证与桌面浏览器验收步骤见[测试说明](tests/README.md)。
+本项目使用 [MIT 许可证](LICENSE)。开发验证与桌面浏览器验收步骤见[测试说明](tests/README.md) · [正式发布清单](RELEASE_CHECKLIST.md)
+
+## 1.0.0-rc.1 候选版
+
+本版供审阅和测试，尚未正式发布。Chrome 116+ 和 Firefox 126+ 的内部版本均为 `0.9.8`，Chrome 另有 `version_name` 标明 RC。设置页显示 `v0.9.8` 属正常现象。
+
+已有候选 ZIP 时直接解压，无需 Node.js。自行构建时请在本分支的仓库根目录用 Node.js 22.13+ 执行 `npm run pack`。Chrome 和 Firefox 分别使用 `dist/chrome` 和 `dist/firefox`。**不要分享整个 dist 目录**，其中可能有 CRX 签名私钥。
+
+| 文件 | 用途 |
+| --- | --- |
+| `x-post-screenshot-chrome-v1.0.0-rc.1.zip` | 解压后加载到 Chrome |
+| `x-post-screenshot-chrome-v1.0.0-rc.1.crx` | 本地签名的 CRX3，不能保证在普通 Windows Chrome 上直接安装 |
+| `x-post-screenshot-firefox-v1.0.0-rc.1.zip` | 解压后临时加载到 Firefox，未经 Mozilla 签名 |。
 
