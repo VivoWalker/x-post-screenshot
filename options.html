@@ -9,115 +9,161 @@
   </head>
   <body>
     <main class="settings-card">
-      <div class="brand-row">
-        <img class="brand-icon" src="icons/icon-128.png" alt="" width="54" height="54">
-        <div>
-          <h1>X 帖子截图</h1>
-          <p class="subtitle">截图设置</p>
-        </div>
+      <div class="popup-header">
+        <header class="brand-row">
+          <img class="brand-icon" src="icons/icon-128.png" alt="" width="32" height="32">
+          <div class="brand-text">
+            <h1>X 帖子截图</h1>
+            <p class="subtitle">截图设置</p>
+          </div>
+          <span id="ext-version" class="version-badge"></span>
+        </header>
+
+        <section id="popup-capture-section" class="popup-capture" aria-label="快捷截图">
+          <button id="start-capture-btn" class="primary-action" type="button" disabled>
+            <span class="primary-action-label">选择帖子截图</span>
+            <kbd id="popup-shortcut" class="inline-kbd" hidden></kbd>
+          </button>
+          <p id="capture-status" class="status" aria-live="polite"></p>
+        </section>
       </div>
 
-      <section class="setting-panel" aria-labelledby="shortcut-title">
-        <div>
-          <h2 id="shortcut-title">开始截图</h2>
-          <p>在 X 页面按下快捷键，进入帖子选择模式。</p>
-        </div>
-        <kbd id="current-shortcut" aria-live="polite">读取中…</kbd>
-      </section>
+      <div class="settings-groups">
+        <h2 class="section-heading">截图与输出</h2>
 
-      <p id="shortcut-status" class="status" aria-live="polite"></p>
-
-      <button id="open-shortcuts" type="button">更改快捷键</button>
-      <p id="shortcut-hint" class="hint"></p>
-
-      <section id="output-action-settings" class="capture-setting" aria-labelledby="output-action-title" hidden>
-        <div class="setting-panel">
-          <div>
-            <h2 id="output-action-title"><label for="output-action">截图输出方式</label></h2>
-            <p id="output-action-hint">选帖时也可按 D 切换，或按住 Alt 点击帖子附带下载 PNG。</p>
+        <section id="background-png-settings" class="capture-setting" aria-labelledby="background-png-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="background-png-title"><label for="background-png-enabled">后台生成 PNG</label></h3>
+              <p id="background-png-hint">保留原帖样式在后台渲染并自动复制，关闭时使用滚动页面的原样截图。</p>
+            </div>
+            <input id="background-png-enabled" type="checkbox" aria-describedby="background-png-hint" disabled>
           </div>
-          <select id="output-action" aria-describedby="output-action-hint" disabled>
-            <option value="copy">仅复制到剪贴板</option>
-            <option value="both">复制并下载 PNG</option>
-            <option value="download">仅下载 PNG</option>
-          </select>
-        </div>
-        <p id="output-action-status" class="status" aria-live="polite"></p>
-      </section>
+          <p id="background-png-status" class="status" aria-live="polite"></p>
+        </section>
 
-      <section id="background-png-settings" class="capture-setting" aria-labelledby="background-png-title" hidden>
-        <div class="setting-panel">
-          <div>
-            <h2 id="background-png-title"><label for="background-png-enabled">后台生成 PNG</label></h2>
-            <p id="background-png-hint">保留原帖样式在后台渲染并自动复制，点选后可继续浏览。关闭时使用滚动页面的原样截图。</p>
+        <section id="output-action-settings" class="capture-setting" aria-labelledby="output-action-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="output-action-title"><label for="output-action">截图输出方式</label></h3>
+              <p id="output-action-hint">选帖时也可按 D 切换，或按住 Alt 点击附带下载。</p>
+            </div>
+            <select id="output-action" aria-describedby="output-action-hint" disabled>
+              <option value="copy">仅复制到剪贴板</option>
+              <option value="both">复制并下载图片</option>
+              <option value="download">仅下载图片</option>
+            </select>
           </div>
-          <input id="background-png-enabled" type="checkbox" aria-describedby="background-png-hint" disabled>
-        </div>
-        <p id="background-png-status" class="status" aria-live="polite"></p>
-      </section>
+          <p id="output-action-status" class="status" aria-live="polite"></p>
+        </section>
 
-      <section id="hide-metrics-settings" class="capture-setting" aria-labelledby="hide-metrics-title" hidden>
-        <div class="setting-panel">
-          <div>
-            <h2 id="hide-metrics-title"><label for="hide-metrics-enabled">隐藏底部互动栏</label></h2>
-            <p id="hide-metrics-hint">截取时自动隐藏评论、转发、点赞、浏览量和书签等互动计数。</p>
+        <section id="download-format-settings" class="capture-setting" aria-labelledby="download-format-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="download-format-title"><label for="download-format">下载图片格式</label></h3>
+              <p id="download-format-hint">仅影响下载文件；剪贴板复制始终使用 PNG。</p>
+            </div>
+            <select id="download-format" aria-describedby="download-format-hint" disabled>
+              <option value="png">PNG 无损</option>
+              <option value="webp">WebP 轻量</option>
+              <option value="jpeg">JPEG 轻量</option>
+            </select>
           </div>
-          <input id="hide-metrics-enabled" type="checkbox" aria-describedby="hide-metrics-hint" disabled>
-        </div>
-        <p id="hide-metrics-status" class="status" aria-live="polite"></p>
-      </section>
+          <p id="download-format-status" class="status" aria-live="polite"></p>
+        </section>
 
-      <section id="card-padding-settings" class="capture-setting" aria-labelledby="card-padding-title" hidden>
-        <div class="setting-panel">
-          <div>
-            <h2 id="card-padding-title"><label for="card-padding-enabled">卡片留白与圆角</label></h2>
-            <p id="card-padding-hint">为输出的 PNG 添加外边距底色与圆角边框，适合分享发布。</p>
+        <section id="filename-timestamp-settings" class="capture-setting" aria-labelledby="filename-timestamp-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="filename-timestamp-title"><label for="filename-timestamp-enabled">下载文件名带时间戳</label></h3>
+              <p id="filename-timestamp-hint">前缀添加 YYYYMMDD-HHMMSS，便于按时间排序。</p>
+            </div>
+            <input id="filename-timestamp-enabled" type="checkbox" aria-describedby="filename-timestamp-hint" disabled>
           </div>
-          <input id="card-padding-enabled" type="checkbox" aria-describedby="card-padding-hint" disabled>
-        </div>
-        <p id="card-padding-status" class="status" aria-live="polite"></p>
-      </section>
+          <p id="filename-timestamp-status" class="status" aria-live="polite"></p>
+        </section>
 
-      <section id="gallery-layout-settings" class="capture-setting" aria-labelledby="gallery-layout-title" hidden>
-        <div class="setting-panel">
-          <div>
-            <h2 id="gallery-layout-title"><label for="gallery-layout">多图布局</label></h2>
-            <p id="gallery-layout-hint">智能布局按图片比例自动分行，等高排满每行，保留完整画面。原始布局沿用旧版双列排版。</p>
-          </div>
-          <select id="gallery-layout" aria-describedby="gallery-layout-hint" disabled>
-            <option value="smart">智能布局</option>
-            <option value="original">原始布局</option>
-          </select>
-        </div>
-        <p id="gallery-layout-status" class="status" aria-live="polite"></p>
-      </section>
+        <h2 class="section-heading">排版与画质</h2>
 
-      <section id="export-scale-settings" class="capture-setting" aria-labelledby="export-scale-title" hidden>
-        <div class="setting-panel">
-          <div>
-            <h2 id="export-scale-title"><label for="export-scale">后台 PNG 清晰度</label></h2>
-            <p id="export-scale-hint">“自动”按屏幕倍率输出 2×–3×；长帖需要更小体积时可手动调整。</p>
+        <section id="hide-metrics-settings" class="capture-setting" aria-labelledby="hide-metrics-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="hide-metrics-title"><label for="hide-metrics-enabled">隐藏底部互动栏</label></h3>
+              <p id="hide-metrics-hint">隐藏回复、转发、点赞、浏览量等计数；选帖时可按 M 切换。</p>
+            </div>
+            <input id="hide-metrics-enabled" type="checkbox" aria-describedby="hide-metrics-hint" disabled>
           </div>
-          <select id="export-scale" aria-describedby="export-scale-hint" disabled>
-            <option value="auto">自动 (2×–3×)</option>
-            <option value="1">1× 标准</option>
-            <option value="2">2× 高清</option>
-            <option value="3">3× 超清</option>
-          </select>
-        </div>
-        <p id="export-scale-status" class="status" aria-live="polite"></p>
-      </section>
+          <p id="hide-metrics-status" class="status" aria-live="polite"></p>
+        </section>
 
-      <section id="mp4-settings" class="capture-setting" aria-labelledby="mp4-title" hidden>
-        <div class="setting-panel">
-          <div>
-            <h2 id="mp4-title"><label for="mp4-enabled">录制视频帖为 MP4</label></h2>
-            <p id="mp4-hint">开启后，单选视频帖会在当前标签页滚动和录制。关闭时输出静态 PNG。</p>
+        <section id="card-padding-settings" class="capture-setting" aria-labelledby="card-padding-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="card-padding-title"><label for="card-padding-enabled">卡片留白与圆角</label></h3>
+              <p id="card-padding-hint">添加外边距底色与圆角边框；选帖时可按 P 切换。</p>
+            </div>
+            <input id="card-padding-enabled" type="checkbox" aria-describedby="card-padding-hint" disabled>
           </div>
-          <input id="mp4-enabled" type="checkbox" aria-describedby="mp4-hint" disabled>
-        </div>
-        <p id="mp4-status" class="status" aria-live="polite"></p>
-      </section>
+          <p id="card-padding-status" class="status" aria-live="polite"></p>
+        </section>
+
+        <section id="gallery-layout-settings" class="capture-setting" aria-labelledby="gallery-layout-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="gallery-layout-title"><label for="gallery-layout">多图布局</label></h3>
+              <p id="gallery-layout-hint">智能布局按原比例分行等高；原始布局沿用双列。</p>
+            </div>
+            <select id="gallery-layout" aria-describedby="gallery-layout-hint" disabled>
+              <option value="smart">智能布局</option>
+              <option value="original">原始布局</option>
+            </select>
+          </div>
+          <p id="gallery-layout-status" class="status" aria-live="polite"></p>
+        </section>
+
+        <section id="export-scale-settings" class="capture-setting" aria-labelledby="export-scale-title" hidden>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="export-scale-title"><label for="export-scale">后台 PNG 清晰度</label></h3>
+              <p id="export-scale-hint">“自动”按屏幕倍率输出 2×–3×。</p>
+            </div>
+            <select id="export-scale" aria-describedby="export-scale-hint" disabled>
+              <option value="auto">自动 (2×–3×)</option>
+              <option value="1">1× 标准</option>
+              <option value="2">2× 高清</option>
+              <option value="3">3× 超清</option>
+            </select>
+          </div>
+          <p id="export-scale-status" class="status" aria-live="polite"></p>
+        </section>
+
+        <section id="mp4-settings" class="capture-setting" aria-labelledby="mp4-title" hidden>
+          <h2 class="section-heading">视频录制</h2>
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="mp4-title"><label for="mp4-enabled">录制视频帖为 MP4</label></h3>
+              <p id="mp4-hint">开启后，单选视频帖会在当前标签页滚动并录制；关闭时输出静态 PNG。</p>
+            </div>
+            <input id="mp4-enabled" type="checkbox" aria-describedby="mp4-hint" disabled>
+          </div>
+          <p id="mp4-status" class="status" aria-live="polite"></p>
+        </section>
+
+        <h2 class="section-heading">快捷键</h2>
+
+        <section class="shortcut-section" aria-labelledby="shortcut-title">
+          <div class="setting-panel">
+            <div class="setting-copy">
+              <h3 id="shortcut-title">开始截图</h3>
+              <p>在 X 页面按下快捷键，直接进入选帖模式。</p>
+            </div>
+            <kbd id="current-shortcut" aria-live="polite">读取中…</kbd>
+          </div>
+          <p id="shortcut-status" class="status" aria-live="polite"></p>
+          <button id="open-shortcuts" class="secondary-action" type="button">更改快捷键</button>
+          <p id="shortcut-hint" class="hint"></p>
+        </section>
+      </div>
     </main>
     <script src="options.js"></script>
   </body>

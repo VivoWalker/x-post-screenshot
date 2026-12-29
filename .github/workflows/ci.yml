@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+jobs:
+  test-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run unit tests
+        run: npm test
+      - name: Build Firefox package
+        run: npm run build:firefox
+      - name: Verify Chrome & Firefox release archives
+        run: npm run pack:check
+
+  browser-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install browser test dependencies
+        run: |
+          python -m pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium firefox
+          sudo apt-get install -y ffmpeg
+          ffprobe -version
+      - name: Test Firefox snapshot and rendering
+        env:
+          XSHOT_BROWSER: firefox
+        run: |
+          python tests/post-snapshot-smoke.py
+          python tests/post-render-smoke.py
+      - name: Test Chrome snapshot, rendering, clipboard and MP4
+        run: |
+          export CHROMIUM="$(command -v google-chrome)"
+          test -x "$CHROMIUM"
+          python tests/post-snapshot-smoke.py
+          python tests/post-render-smoke.py
+          python tests/browser_smoke.py
+      - name: Load the packaged extension and verify downloaded and copied PNGs
+        env:
+          XSHOT_TEST_CLIPBOARD: "1"
+        run: python tests/extension_smoke.py

@@ -1,11 +1,78 @@
 let jobId = null;
 let heartbeat = null;
+let idleTimer = null;
 let jobController = null;
 let videoBase = null;
 let renderedPostUrl = null;
+let downloadPostUrl = null;
+let encodeWorker = null;
+let nextEncodeId = 1;
+const pendingEncodes = new Map();
+const OFFSCREEN_SELF_IDLE_MS = 60_000;
 const pngStitcher = new XShotPngStitcher();
 let recording = null;
 const VIDEO_LIMITS = { width: 1440, height: 2560, fps: 24, videoBitsPerSecond: 8_000_000, audioBitsPerSecond: 96_000, maxBytes: 40_000_000 };
+
+function downloadFormatSpec(format) {
+  if (format === "webp") return { mimeType: "image/webp", quality: 0.92 };
+  if (format === "jpeg") return { mimeType: "image/jpeg", quality: 0.92 };
+  return { mimeType: "image/png" };
+}
+
+function revokeOutputUrls() {
+  if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
+  renderedPostUrl = null;
+  if (downloadPostUrl) URL.revokeObjectURL(downloadPostUrl);
+  downloadPostUrl = null;
+}
+
+function resetEncodeWorker(error) {
+  if (encodeWorker) {
+    encodeWorker.onmessage = encodeWorker.onerror = encodeWorker.onmessageerror = null;
+    encodeWorker.terminate();
+    encodeWorker = null;
+  }
+  for (const [, pending] of pendingEncodes) {
+    pending.reject(error || new Error("PNG 编码线程已重置"));
+  }
+  pendingEncodes.clear();
+}
+
+function getEncodeWorker() {
+  if (encodeWorker) return encodeWorker;
+  const worker = new Worker("png-encode-worker.js");
+  worker.onmessage = ({ data }) => {
+    const entry = data && typeof data === "object" && "id" in data
+      ? pendingEncodes.get(data.id)
+      : pendingEncodes.values().next().value;
+    if (!entry) return;
+    pendingEncodes.delete(entry.id);
+    if (data.error) entry.reject(new Error(data.error));
+    else entry.resolve(data.blob);
+  };
+  worker.onerror = (error) => resetEncodeWorker(new Error(error.message || "无法启动 PNG 编码线程"));
+  worker.onmessageerror = () => resetEncodeWorker(new Error("无法读取 PNG 编码结果"));
+  encodeWorker = worker;
+  return worker;
+}
+
+function scheduleIdleClose() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    if (jobId || recording) return;
+    dispose();
+    window.close?.();
+  }, OFFSCREEN_SELF_IDLE_MS);
+  idleTimer?.unref?.();
+}
+
+function finishJobLifecycle() {
+  clearInterval(heartbeat);
+  heartbeat = null;
+  jobId = null;
+  jobController = null;
+  scheduleIdleClose();
+}
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target !== "offscreen") return;
@@ -16,28 +83,60 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 async function handleMessage(message) {
+  if (message.type === "X_SHOT_RELEASE") {
+    revokeOutputUrls();
+    if (!jobId && !recording) scheduleIdleClose();
+    return { ok: true };
+  }
   if (message.type === "X_SHOT_BEGIN" || message.type === "X_SHOT_RENDER_POSTS") {
     if (jobId || !message.jobId) throw new Error("截图任务冲突");
+    clearTimeout(idleTimer);
+    idleTimer = null;
+    revokeOutputUrls();
     jobId = message.jobId;
+    const currentJobId = message.jobId;
     jobController = new AbortController();
     heartbeat = setInterval(async () => {
       try {
-        const status = await chrome.runtime.sendMessage({ type: "X_SHOT_ALIVE", jobId });
-        if (status?.alive) return;
-      } catch { /* The worker or extension context has gone away. */ }
+        const status = await chrome.runtime.sendMessage({ type: "X_SHOT_ALIVE", jobId: currentJobId });
+        if (jobId !== currentJobId || status?.alive) return;
+      } catch {
+        if (jobId !== currentJobId) return;
+      }
+      if (jobId !== currentJobId) return;
       dispose();
       window.close();
     }, 5000);
     if (message.type === "X_SHOT_BEGIN") return pngStitcher.begin(message.capture);
     const signal = jobController.signal;
-    const { blob, ...result } = await xShotRenderPostSnapshot(message.snapshot, signal, encodePngInWorker);
-    signal.throwIfAborted();
-    renderedPostUrl = URL.createObjectURL(blob);
-    return { ...result, blobUrl: renderedPostUrl };
+    const outputAction = message.outputAction || "copy";
+    const dlSpec = downloadFormatSpec(message.downloadFormat);
+    const primarySpec = outputAction === "download" ? dlSpec : { mimeType: "image/png" };
+    const extraSpec = outputAction === "both" && dlSpec.mimeType !== "image/png" ? dlSpec : null;
+    try {
+      const { blob, downloadBlob, ...result } = await xShotRenderPostSnapshot(
+        message.snapshot,
+        signal,
+        (canvas, sig, opts) => encodePngInWorker(canvas, sig, opts),
+        { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
+      );
+      signal.throwIfAborted();
+      renderedPostUrl = URL.createObjectURL(blob);
+      if (downloadBlob) downloadPostUrl = URL.createObjectURL(downloadBlob);
+      finishJobLifecycle();
+      return {
+        ...result,
+        blobUrl: renderedPostUrl,
+        ...(downloadPostUrl ? { downloadBlobUrl: downloadPostUrl } : {})
+      };
+    } catch (error) {
+      finishJobLifecycle();
+      throw error;
+    }
   }
   if (!jobId || jobId !== message.jobId) throw new Error("截图任务已结束");
   if (message.type === "X_SHOT_FRAME") return pngStitcher.addFrame(message.dataUrl, message.frame);
-  if (message.type === "X_SHOT_FINISH") return finish(Boolean(message.forVideo), Boolean(message.asBlob));
+  if (message.type === "X_SHOT_FINISH") return finish(Boolean(message.forVideo), Boolean(message.asBlob), message.outputAction, message.downloadFormat);
   if (message.type === "X_SHOT_RECORD_BEGIN") return beginRecording(message);
   if (message.type === "X_SHOT_RECORD_CALIBRATE") return calibrateRecording(message.markers);
   if (message.type === "X_SHOT_RECORD_START") return startRecording(message.videoRect);
@@ -47,29 +146,46 @@ async function handleMessage(message) {
 
 function dispose() {
   clearInterval(heartbeat);
+  heartbeat = null;
+  clearTimeout(idleTimer);
+  idleTimer = null;
   jobId = null;
   jobController?.abort();
   jobController = null;
+  resetEncodeWorker(new Error("截图任务已结束"));
   abortRecording();
   pngStitcher.abort();
   if (videoBase) videoBase.width = videoBase.height = 0;
   videoBase = null;
-  if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
-  renderedPostUrl = null;
+  revokeOutputUrls();
 }
 window.addEventListener("pagehide", dispose);
 
-async function finish(forVideo, asBlob = false) {
+async function finish(forVideo, asBlob = false, outputAction = "copy", downloadFormat = "png") {
   try {
     if (!forVideo) {
+      const dlSpec = downloadFormatSpec(downloadFormat);
+      const primarySpec = outputAction === "download" ? dlSpec : { mimeType: "image/png" };
+      const extraSpec = outputAction === "both" && dlSpec.mimeType !== "image/png" ? dlSpec : null;
       if (asBlob && typeof pngStitcher.finishBlob === "function" && typeof URL?.createObjectURL === "function") {
         const { signal } = jobController;
-        const { blob, ...result } = await pngStitcher.finishBlob((canvas) => encodePngInWorker(canvas, signal));
-        if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
+        const { blob, downloadBlob, ...result } = await pngStitcher.finishBlob(
+          (canvas, opts) => encodePngInWorker(canvas, signal, opts),
+          { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
+        );
+        revokeOutputUrls();
         renderedPostUrl = URL.createObjectURL(blob);
-        return { ...result, blobUrl: renderedPostUrl };
+        if (downloadBlob) downloadPostUrl = URL.createObjectURL(downloadBlob);
+        finishJobLifecycle();
+        return {
+          ...result,
+          blobUrl: renderedPostUrl,
+          ...(downloadPostUrl ? { downloadBlobUrl: downloadPostUrl } : {})
+        };
       }
-      return pngStitcher.finish();
+      const res = pngStitcher.finish(primarySpec.mimeType, primarySpec.quality, extraSpec);
+      finishJobLifecycle();
+      return res;
     }
     const source = pngStitcher.job?.canvas;
     if (!source) throw new Error("没有可录制的截图内容");
@@ -79,38 +195,40 @@ async function finish(forVideo, asBlob = false) {
     videoBase.height = Math.max(2, Math.floor(source.height * ratio / 2) * 2);
     videoBase.getContext("2d").drawImage(source, 0, 0, videoBase.width, videoBase.height);
     return { ok: true };
+  } catch (error) {
+    if (!forVideo) finishJobLifecycle();
+    throw error;
   } finally {
     pngStitcher.abort();
   }
 }
 
-async function encodePngInWorker(canvas, signal) {
+async function encodePngInWorker(canvas, signal, { mimeType = "image/png", quality } = {}) {
   signal.throwIfAborted();
   let bitmap;
-  let worker;
   let abort;
+  const id = nextEncodeId++;
   try {
     // Chrome can defer encoding on the offscreen document's main thread until its idle deadline.
     bitmap = await createImageBitmap(canvas);
     signal.throwIfAborted();
-    worker = new Worker("png-encode-worker.js");
+    const worker = getEncodeWorker();
     return await new Promise((resolve, reject) => {
-      abort = () => reject(signal.reason);
-      signal.addEventListener("abort", abort, { once: true });
-      worker.onmessage = ({ data }) => {
-        if (data.error) reject(new Error(data.error));
-        else resolve(data.blob);
+      abort = () => {
+        pendingEncodes.delete(id);
+        resetEncodeWorker(signal.reason);
+        reject(signal.reason);
       };
-      worker.onerror = (error) => reject(new Error(error.message || "无法启动 PNG 编码线程"));
-      worker.onmessageerror = () => reject(new Error("无法读取 PNG 编码结果"));
-      worker.postMessage(bitmap, [bitmap]);
+      pendingEncodes.set(id, { id, resolve, reject });
+      signal.addEventListener("abort", abort, { once: true });
+      worker.postMessage({ id, bitmap, mimeType, quality }, [bitmap]);
     });
   } catch {
+    pendingEncodes.delete(id);
     signal.throwIfAborted();
-    return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    return new Promise((resolve) => canvas.toBlob(resolve, mimeType, quality));
   } finally {
     if (abort) signal.removeEventListener("abort", abort);
-    worker?.terminate();
     bitmap?.close();
   }
 }

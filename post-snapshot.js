@@ -1,4 +1,6 @@
 (() => {
+  if (globalThis.__xShotSnapshotLoaded) return;
+  globalThis.__xShotSnapshotLoaded = true;
   const QUOTE_FRAME = '[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]';
   const AUTHOR = '[data-testid="User-Name"], [data-slot="post-author"], [data-slot="user-name"]';
   const AVATAR = '[data-post-avatar], [data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-slot="post-avatar"]';
@@ -13,6 +15,7 @@
   const PHOTO = '[data-testid="tweetPhoto"], [data-slot="post-media-item"]';
   const VIDEO = '[data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"]';
   const LINK_PREVIEW = '[data-testid="card.wrapper"]';
+  const RICH_CARD = `${LINK_PREVIEW}, [data-testid="cardPoll"], [role="radiogroup"], [data-testid="twitterArticleReadView"], [data-testid="article-cover-image"], [data-testid="spaces-card"]`;
   const MEDIA_LINK = 'a[href*="/photo/"], a[href*="/video/"]';
   const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const HIDDEN = '[hidden], [aria-hidden="true"], .sr-only, .visually-hidden';
@@ -127,8 +130,25 @@
   const BORDER_EDGE_PROPS = new Set(BORDER_EDGES.flatMap((edge) =>
     ["width", "style", "color"].map((part) => `border-${edge}-${part}`)));
   const TEXT_PAINT_PROPS = new Set(["color", "-webkit-text-fill-color"]);
+  const GUARD_PROPS = [
+    "position", "display", "transform", "perspective", "offset-path",
+    "text-decoration-line", "background-image", "-webkit-text-stroke-width",
+    "column-rule-style", "text-emphasis-style", "-webkit-line-clamp",
+    "-webkit-box-orient", "overflow-y"
+  ];
+  const POS_PROPS = new Set(["top", "right", "bottom", "left"]);
+  const TEXT_DEC_PROPS = new Set([
+    "text-decoration-color", "text-decoration-style",
+    "text-decoration-thickness", "text-underline-offset"
+  ]);
+  const BG_SUB_PROPS = new Set([
+    "background-position", "background-position-x", "background-position-y",
+    "background-size", "background-repeat", "background-origin", "background-attachment"
+  ]);
+  const OFFSET_SUB_PROPS = new Set(["offset-anchor", "offset-position"]);
 
   let cachedVisualProps = null;
+  let cachedHtmlProps = null;
 
   function statusIdFromHref(href) {
     if (typeof xShotStatusId === "function") return xShotStatusId(href);
@@ -182,6 +202,75 @@
     return postLink || article;
   }
 
+  function composedParent(node) {
+    if (typeof xShotComposedParent === "function") return xShotComposedParent(node);
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const parent = node.parentNode;
+    return (parent && (parent.host || parent._host)) || null;
+  }
+
+  function composedClosest(node, selector) {
+    if (typeof xShotComposedClosest === "function") return xShotComposedClosest(node, selector);
+    for (let cur = node; cur; cur = composedParent(cur)) {
+      if (cur.nodeType === 1 && cur.matches?.(selector)) return cur;
+    }
+    return null;
+  }
+
+  function composedContains(ancestor, node) {
+    if (typeof xShotComposedContains === "function") return xShotComposedContains(ancestor, node);
+    if (!ancestor || !node) return false;
+    if (ancestor.contains?.(node)) return true;
+    for (let cur = node; cur; cur = composedParent(cur)) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  }
+
+  function deepQueryAll(root, selector) {
+    if (typeof xShotDeepQueryAll === "function") return xShotDeepQueryAll(root, selector);
+    if (!root) return [];
+    if (!root.childNodes && !root.shadowRoot && typeof root.querySelectorAll === "function") {
+      return Array.from(root.querySelectorAll(selector));
+    }
+    const results = [];
+    const visit = (node) => {
+      if (node.shadowRoot) visit(node.shadowRoot);
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === 1) {
+          if (child.matches?.(selector)) results.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(root);
+    return results;
+  }
+
+  function deepQuery(root, selector) {
+    if (typeof xShotDeepQuery === "function") return xShotDeepQuery(root, selector);
+    if (!root) return null;
+    if (!root.childNodes && !root.shadowRoot && typeof root.querySelector === "function") {
+      return root.querySelector(selector);
+    }
+    const visit = (node) => {
+      if (node.shadowRoot) {
+        const hit = visit(node.shadowRoot);
+        if (hit) return hit;
+      }
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === 1) {
+          if (child.matches?.(selector)) return child;
+          const hit = visit(child);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    return visit(root);
+  }
+
   function isAllowedAssetHost(hostname) {
     const host = (hostname || "").toLowerCase();
     return host === "x.com" || host === "www.x.com" ||
@@ -228,13 +317,35 @@
     }
   }
 
+  function bestSrcsetUrl(srcset) {
+    if (!srcset) return "";
+    let bestUrl = "";
+    let bestScore = -1;
+    // Split on comma followed by whitespace so commas inside URL paths stay intact.
+    for (const part of srcset.trim().split(/,\s+/)) {
+      const tokens = part.trim().split(/\s+/);
+      const rawUrl = tokens[0]?.replace(/,$/, "");
+      const candidate = assetUrl(rawUrl);
+      if (!candidate) continue;
+      const descriptor = tokens[1] || "";
+      const match = descriptor.match(/^(\d+(?:\.\d+)?)([wx])$/i);
+      const score = match
+        ? (match[2].toLowerCase() === "w" ? Number(match[1]) : Number(match[1]) * 1000)
+        : 0;
+      if (score >= bestScore) {
+        bestScore = score;
+        bestUrl = candidate;
+      }
+    }
+    return bestUrl;
+  }
+
   function imageUrl(image) {
     if (!image) return "";
     const src = assetUrl(image.getAttribute("data-src")) || assetUrl(image.currentSrc) || assetUrl(image.getAttribute("src"));
     if (src) return src;
     const srcset = image.getAttribute("srcset") || image.closest("picture")?.querySelector("source[srcset]")?.getAttribute("srcset");
-    const srcsetUrl = srcset?.trim().split(/\s+/)[0].replace(/,$/, "");
-    return assetUrl(srcsetUrl);
+    return bestSrcsetUrl(srcset);
   }
 
   function quoteFrame(root) {
@@ -272,8 +383,9 @@
 
   function readAuthor(own, body, permalink) {
     const author = own(AUTHOR)[0];
-    const avatar = own(`${AVATAR}, ${PROFILE_IMAGE}`)[0];
-    const avatarImage = avatar?.matches("img") ? avatar : avatar?.querySelector("img");
+    const avatarImage = own(`${AVATAR}, ${PROFILE_IMAGE}`)
+      .map((el) => (el.matches("img") ? el : el.querySelector("img")))
+      .find((img) => Boolean(imageUrl(img)));
     const statusHandle = profileHandle(permalink, true);
     const profileLinks = own("a[href]").filter((link) => {
       const handle = profileHandle(link.getAttribute("href"));
@@ -322,11 +434,50 @@
   }
 
   function horizontalScroller(node, root) {
-    for (let parent = node.parentElement; parent && parent !== root; parent = parent.parentElement) {
+    if (typeof xShotHorizontalScroller === "function") return xShotHorizontalScroller(node, root);
+    for (let parent = composedParent(node); parent && parent !== root; parent = composedParent(parent)) {
       if (parent.clientWidth && parent.scrollWidth > parent.clientWidth + 4 &&
           ["auto", "scroll", "hidden"].includes(getComputedStyle(parent).overflowX)) return parent;
     }
     return null;
+  }
+
+  function hasRenderableMedia(element) {
+    if (!element) return false;
+    const hasMediaEl = deepQueryAll(element, "img, video").some((m) =>
+      m.localName === "video" || (!m.matches(PROFILE_IMAGE) && !composedClosest(m, AVATAR)));
+    return hasMediaEl || Boolean(backgroundImage(element));
+  }
+
+  function mediaContainerForLink(link, root) {
+    if (!link || hasRenderableMedia(link)) return link;
+    let cur = link.parentElement;
+    for (let depth = 0; depth < 3 && cur && cur !== root && composedContains(root, cur); depth++, cur = cur.parentElement) {
+      if (cur.matches?.(GALLERY_BOUNDARY) || cur.querySelector?.(GALLERY_BOUNDARY)) break;
+      if (cur.querySelectorAll?.(MEDIA_LINK).length !== 1) break;
+      if (hasRenderableMedia(cur)) return cur;
+    }
+    return link;
+  }
+
+  function mediaElementIn(container) {
+    if (!container) return { image: null, video: null };
+    const video = container.matches?.("video") ? container : deepQuery(container, "video");
+    const image = container.matches?.("img")
+      ? container
+      : (deepQueryAll(container, "img").find((img) => !img.matches(PROFILE_IMAGE) && !composedClosest(img, AVATAR)) || null);
+    return { image, video };
+  }
+
+  function carouselSlideFor(container, scroller) {
+    let slide = container;
+    while (slide?.parentElement && slide.parentElement !== scroller &&
+           slide.parentElement.querySelectorAll?.(MEDIA_LINK).length === 1 &&
+           !slide.parentElement.matches?.(GALLERY_BOUNDARY) &&
+           !slide.parentElement.querySelector?.(GALLERY_BOUNDARY)) {
+      slide = slide.parentElement;
+    }
+    return slide;
   }
 
   function backgroundImage(node) {
@@ -338,31 +489,56 @@
     return "";
   }
 
-  function readMedia(own, root, id) {
+  function readMedia(own, root, id, ownDeep = own) {
     const seen = new Set();
     const entries = [];
-    for (const candidate of own(`${MEDIA_LINK}, ${PHOTO}, ${VIDEO}, img, video`)) {
-      const link = candidate.closest(MEDIA_LINK);
+    const linkMap = new Map();
+    for (const link of ownDeep(MEDIA_LINK)) {
       const permalink = mediaPermalink(link);
-      if (permalink && id && permalink.id !== id) continue;
-      const kind = candidate.closest(`${PHOTO}, ${VIDEO}`);
-      const node = (permalink && root.contains(link) && link) || (kind && root.contains(kind) && kind) || candidate;
-      if (seen.has(node) || node.closest(HIDDEN)) continue;
-      const image = node.matches("img") ? node : node.querySelector("img");
+      if (!permalink || (id && permalink.id !== id)) continue;
+      if (composedClosest(link, HIDDEN) || composedClosest(link, BODY)) continue;
+      const container = mediaContainerForLink(link, root);
+      if (!linkMap.has(container)) linkMap.set(container, { link, permalink });
+    }
+    const findMappedContainer = (el) => {
+      for (let cur = el; cur && cur !== root; cur = composedParent(cur)) {
+        if (linkMap.has(cur)) return cur;
+      }
+      return linkMap.has(el) ? el : null;
+    };
+    for (const candidate of ownDeep(`${MEDIA_LINK}, ${PHOTO}, ${VIDEO}, img, video`)) {
+      const mapped = findMappedContainer(candidate);
+      let node;
+      let permalink;
+      let kind = null;
+      if (mapped) {
+        node = mapped;
+        permalink = linkMap.get(mapped).permalink;
+      } else {
+        const link = composedClosest(candidate, MEDIA_LINK);
+        permalink = mediaPermalink(link);
+        if (permalink && id && permalink.id !== id) continue;
+        kind = composedClosest(candidate, `${PHOTO}, ${VIDEO}`);
+        node = (permalink && composedContains(root, link) && link) ||
+          (kind && composedContains(root, kind) && kind) || candidate;
+      }
+      if (seen.has(node) || composedClosest(node, HIDDEN)) continue;
+      const { image, video } = mediaElementIn(node);
       const imageSrc = imageUrl(image);
-      const video = node.matches("video") ? node : node.querySelector("video");
-      const videoMedia = Boolean(video || permalink?.video || node.matches(VIDEO) || node.querySelector(VIDEO));
+      const videoMedia = Boolean(video || permalink?.video || node.matches(VIDEO) || deepQuery(node, VIDEO));
       if (!permalink && !kind && !videoMedia && !MEDIA_PATH.test(imageSrc)) continue;
-      if (node.closest(BODY)) continue;
+      if (composedClosest(node, BODY)) continue;
       seen.add(node);
       const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || imageSrc || backgroundImage(node);
+      const hasVisualFrame = Boolean(video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0);
       const alt = image?.alt?.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
-      entries.push({ node, src, alt, width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root) });
+      entries.push({ node, src, alt, width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root), hasVisualFrame });
     }
     return entries;
   }
 
   function assetKey(src) {
+    if (typeof xShotNormalizeMediaKey === "function") return xShotNormalizeMediaKey(src);
     if (src.startsWith("data:")) return src;
     const url = new URL(src);
     url.searchParams.delete("name");
@@ -470,7 +646,12 @@
       }
       props.push(prop);
     }
+    // Firefox exposes these aliases via getPropertyValue but not style enumeration.
+    for (const prop of ["-webkit-line-clamp", "-webkit-box-orient"]) {
+      if (!props.includes(prop) && sampleStyle.getPropertyValue(prop)) props.push(prop);
+    }
     cachedVisualProps = props;
+    cachedHtmlProps = props.filter((prop) => !SVG_ONLY_PROPS.has(prop));
     return props;
   }
 
@@ -562,14 +743,54 @@
 
     return {
       visualProps,
+      htmlProps: cachedHtmlProps || visualProps,
       getDefault,
       dispose() { host.remove(); }
     };
   }
 
-  function snapshotStyleValues(computed, props) {
+  function snapshotStyleValues(computed, props, isSvg = false) {
     const out = Object.create(null);
-    for (const prop of props) out[prop] = computed.getPropertyValue(prop);
+    for (const guard of GUARD_PROPS) {
+      out[guard] = computed.getPropertyValue(guard);
+    }
+    const skipPos = out["position"] === "static";
+    const skipTransformOrigin = out["transform"] === "none";
+    const skipPerspectiveOrigin = out["perspective"] === "none";
+    const skipOffsetSub = out["offset-path"] === "none";
+    const skipTextDec = out["text-decoration-line"] === "none";
+    const skipBgSub = out["background-image"] === "none";
+    const skipStrokeColor = out["-webkit-text-stroke-width"] === "0px";
+    const skipColRule = out["column-rule-style"] === "none";
+    const skipTextEmp = out["text-emphasis-style"] === "none";
+
+    // Read border widths first so style/color are skipped when width is 0px.
+    const zeroBorderEdges = new Set();
+    for (const edge of BORDER_EDGES) {
+      const wProp = `border-${edge}-width`;
+      const wVal = computed.getPropertyValue(wProp);
+      out[wProp] = wVal;
+      if (wVal === "0px") zeroBorderEdges.add(edge);
+    }
+
+    for (const prop of props) {
+      if (prop in out) continue;
+      if (!isSvg && SVG_ONLY_PROPS.has(prop)) continue;
+      if (BORDER_EDGE_PROPS.has(prop)) {
+        const edge = prop.slice(7, prop.indexOf("-", 7));
+        if (zeroBorderEdges.has(edge)) continue;
+      }
+      if (skipPos && POS_PROPS.has(prop)) continue;
+      if (skipTransformOrigin && prop === "transform-origin") continue;
+      if (skipPerspectiveOrigin && prop === "perspective-origin") continue;
+      if (skipOffsetSub && OFFSET_SUB_PROPS.has(prop)) continue;
+      if (skipTextDec && TEXT_DEC_PROPS.has(prop)) continue;
+      if (skipBgSub && BG_SUB_PROPS.has(prop)) continue;
+      if (skipStrokeColor && prop === "-webkit-text-stroke-color") continue;
+      if (skipColRule && prop === "column-rule-color") continue;
+      if (skipTextEmp && prop === "text-emphasis-color") continue;
+      out[prop] = computed.getPropertyValue(prop);
+    }
     return out;
   }
 
@@ -660,10 +881,13 @@
     for (const edge of BORDER_EDGES) {
       const prop = `border-${edge}`;
       const width = values[`${prop}-width`];
+      // A zero-width solid border would become medium-width if only its style were copied.
+      if (width === "0px") {
+        if (defaults[`${prop}-width`] !== "0px") decls.push(`${prop}:0px none`);
+        continue;
+      }
       const style = values[`${prop}-style`];
       const color = values[`${prop}-color`];
-      // A zero-width solid border would become medium-width if only its style were copied.
-      if (width === "0px" && defaults[`${prop}-width`] === width) continue;
       if (width && style && color) decls.push(`${prop}:${width} ${style} ${color}`);
     }
   }
@@ -701,8 +925,11 @@
   }) {
     const tag = isSvg ? el.localName : el.tagName.toLowerCase();
     const def = defaultReader.getDefault(tag, isSvg);
-    const values = snapshotStyleValues(computed, defaultReader.visualProps);
+    const activeProps = isSvg ? defaultReader.visualProps : defaultReader.htmlProps;
+    const values = snapshotStyleValues(computed, activeProps, isSvg);
     const decls = [];
+    let measuredRect = null;
+    const getRect = () => (measuredRect ??= el.getBoundingClientRect());
 
     const pos = values["position"];
     const display = values["display"];
@@ -722,8 +949,7 @@
       (values["overflow-y"] === "hidden" || values["overflow-y"] === "clip")
     );
 
-    for (const prop of defaultReader.visualProps) {
-      if (!isSvg && SVG_ONLY_PROPS.has(prop)) continue;
+    for (const prop of activeProps) {
       if (BORDER_EDGE_PROPS.has(prop)) continue;
 
       if (isRoot) {
@@ -807,7 +1033,7 @@
         const overflowY = values["overflow-y"];
         const w = computed.getPropertyValue("width");
         const h = reflowHeight ? "auto" : computed.getPropertyValue("height");
-        const rect = el.getBoundingClientRect();
+        const rect = getRect();
         const isAbs = pos === "absolute" || pos === "fixed";
 
         let emitWidth = false;
@@ -865,7 +1091,7 @@
 
     if (headerMinHeight) decls.push(`min-height:${headerMinHeight}px`);
 
-    const parentContentWidth = Math.max(0, el.getBoundingClientRect().width -
+    const parentContentWidth = Math.max(0, getRect().width -
       parseFloat(values["padding-left"] || 0) - parseFloat(values["padding-right"] || 0) -
       parseFloat(values["border-left-width"] || 0) - parseFloat(values["border-right-width"] || 0));
     const isFlex = display === "flex" || display === "inline-flex";
@@ -887,15 +1113,15 @@
     if (display === "none") return "";
 
     const def = defaultReader.getDefault("span", false);
-    const values = snapshotStyleValues(pseudoStyle, defaultReader.visualProps);
+    const values = snapshotStyleValues(pseudoStyle, defaultReader.htmlProps, false);
     const decls = [`content:${content}`];
-    const pos = pseudoStyle.getPropertyValue("position");
-    const transform = pseudoStyle.getPropertyValue("transform");
-    const bgImage = pseudoStyle.getPropertyValue("background-image");
-    const textDecLine = pseudoStyle.getPropertyValue("text-decoration-line");
+    const pos = values["position"];
+    const transform = values["transform"];
+    const bgImage = values["background-image"];
+    const textDecLine = values["text-decoration-line"];
 
-    for (const prop of defaultReader.visualProps) {
-      if (SVG_ONLY_PROPS.has(prop) || BORDER_EDGE_PROPS.has(prop)) continue;
+    for (const prop of defaultReader.htmlProps) {
+      if (BORDER_EDGE_PROPS.has(prop)) continue;
       if (prop === "transform-origin" && transform === "none") continue;
       if ((prop === "top" || prop === "right" || prop === "bottom" || prop === "left") && pos === "static") continue;
       if ((prop === "text-decoration-color" || prop === "text-decoration-style" ||
@@ -1137,7 +1363,7 @@
       for (const link of article.querySelectorAll('a[href*="/photo/1"]')) {
         if (composer?.contains(link) || link.closest(HIDDEN) || horizontalScroller(link, article)) continue;
         const items = xShotLargePhotoGrid(link);
-        if (items) (galleries ??= new Map()).set(link.parentElement, items);
+        if (items) (galleries ??= new Map()).set(largePhotoGridTarget(link), items);
       }
     }
     const reflowTargets = galleries ? [...galleries.keys()] : [];
@@ -1146,6 +1372,13 @@
     if (engagementBars) {
       for (const bar of engagementBars) {
         if (bar.getClientRects().length) reflowTargets.push(bar);
+      }
+    }
+    const reflowAncestors = new Set();
+    for (const target of reflowTargets) {
+      for (let cur = target; cur; cur = cur.parentElement) {
+        reflowAncestors.add(cur);
+        if (cur === cardBox) break;
       }
     }
 
@@ -1200,7 +1433,7 @@
           isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
           usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node),
           // Drop the source height of excluded ancestors so the copy can shrink.
-          reflowHeight: reflowTargets.some((target) => node.contains(target))
+          reflowHeight: reflowAncestors.has(node)
         });
         const sIdx = internStyle(cssText);
 
@@ -1287,7 +1520,8 @@
           if (alt) attrs.alt = alt;
           if (node.naturalWidth > 0) attrs.width = String(node.naturalWidth);
           if (node.naturalHeight > 0) attrs.height = String(node.naturalHeight);
-          if (isOpaque && src && (node.closest(PHOTO) || MEDIA_PATH.test(src)) && !node.closest(AVATAR)) out.m = 1;
+          const hasVisibleBox = typeof node.getClientRects !== "function" || node.getClientRects().length > 0;
+          if (isOpaque && hasVisibleBox && src && (composedClosest(node, PHOTO) || MEDIA_PATH.test(src)) && !composedClosest(node, AVATAR)) out.m = 1;
         } else {
           for (const attrName of ["alt", "dir", "lang", "title", "type"]) {
             const attrVal = node.getAttribute(attrName);
@@ -1382,6 +1616,8 @@
     const composer = frame ? null : findReplyComposer(article);
     const own = (selector) => Array.from(root.querySelectorAll(selector)).filter((node) =>
       node.closest("article") === article && !embedded?.contains(node) && !composer?.contains(node));
+    const ownDeep = (selector) => deepQueryAll(root, selector).filter((node) =>
+      composedClosest(node, "article") === article && !composedContains(embedded, node) && !composedContains(composer, node));
     const bodies = own(BODY).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     const body = bodies.find((node) => !node.closest(TRANSLATION));
     const translation = own(TRANSLATION).find((node) => !node.closest(HIDDEN) && node.getClientRects().length);
@@ -1395,10 +1631,10 @@
     const time = compactText(timestamp) || timestamp?.getAttribute("datetime") || compactText(statusLinks.find((link) => !link.closest(HIDDEN)));
     const more = moreControl(own, body);
     const text = readText(body, more);
-    const entries = readMedia(own, root, id);
+    const entries = readMedia(own, root, id, ownDeep);
     const images = mediaImages(entries);
     const quote = embedded && readCard(embedded.matches("article") ? embedded : embedded.querySelector("article") || embedded, embedded, false);
-    const hasLinkPreview = !text && !images.length && !quote && own(LINK_PREVIEW).some((node) =>
+    const hasLinkPreview = !text && !images.length && !quote && own(RICH_CARD).some((node) =>
       node.getClientRects().length && !node.closest(`${HIDDEN}, [aria-busy="true"]`) &&
       (compactText(node) || backgroundImage(node) || Array.from(node.querySelectorAll("img")).some(imageUrl)));
     const reply = Boolean(own(REPLY_CONTEXT)[0]) || Boolean(body && own("div[dir]").some((node) =>
@@ -1411,9 +1647,11 @@
       reply
     };
     post.needsLoad = Boolean(
-      more || !hasPostContent(post, hasLinkPreview) || entries.some((entry) => !entry.src || entry.scroller)
+      more ||
+      (!hasPostContent(post, hasLinkPreview) && !entries.some((entry) => entry.hasVisualFrame)) ||
+      entries.some((entry) => (!entry.src && !entry.hasVisualFrame) || entry.scroller)
     );
-    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id) };
+    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id, ownDeep) };
     if (!frame && withRender) {
       post.render = captureCardRender(article || root, embedded, composer, options, mountedGalleryReplacements(card));
     }
@@ -1424,23 +1662,31 @@
     return readCard(article, undefined, true, options).post;
   }
 
-  // Share UA style probes and stylesheet scans only within one synchronous selection.
-  function xShotReadPosts(articles, options = {}) {
-    if (articles.length < 2) return articles.map((article) => xShotReadPost(article, options));
+  function xShotCreateSnapshotBatch() {
     const byFamily = new Map();
-    const batch = {
-      reader: createDefaultStyleReader(),
+    const reader = createDefaultStyleReader();
+    return {
+      reader,
       fonts(families) {
         const key = JSON.stringify([...families].sort());
         if (!byFamily.has(key)) byFamily.set(key, collectUsedFonts(families));
         return byFamily.get(key);
+      },
+      dispose() {
+        reader.dispose();
       }
     };
+  }
+
+  // Share UA style probes and stylesheet scans only within one synchronous selection.
+  function xShotReadPosts(articles, options = {}) {
+    if (articles.length < 2) return articles.map((article) => xShotReadPost(article, options));
+    const batch = xShotCreateSnapshotBatch();
     try {
       const shared = { ...options, batch };
       return articles.map((article) => xShotReadPost(article, shared));
     } finally {
-      batch.reader.dispose();
+      batch.dispose();
     }
   }
 
@@ -1471,6 +1717,9 @@
   }
 
   function waitForMediaChange(root, ready, timeout, signal) {
+    if (typeof xShotWaitForMediaChange === "function") {
+      return xShotWaitForMediaChange(root, ready, timeout, signal);
+    }
     signal.throwIfAborted();
     if (ready()) return Promise.resolve();
     return new Promise((resolve, reject) => {
@@ -1493,9 +1742,12 @@
   function xShotWaitForCardImages(article, signal, timeout = 1500) {
     signal?.throwIfAborted();
     if (!article) return Promise.resolve();
-    const pending = Array.from(article.querySelectorAll("img"))
+    const pending = deepQueryAll(article, "img")
       .filter((img) => img.getClientRects().length && !img.complete);
     if (!pending.length) return Promise.resolve();
+    if (typeof xShotWaitForImageElements === "function") {
+      return xShotWaitForImageElements(pending, timeout, signal, { requireLoaded: false });
+    }
     return new Promise((resolve, reject) => {
       const remaining = new Set(pending);
       let timer;
@@ -1524,10 +1776,8 @@
   }
 
   async function scanCarousel(card, scroller, deadline, signal) {
-    scroller.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
     const slots = new Map();
-    const direction = getComputedStyle(scroller).direction === "rtl" ? -1 : 1;
-    function collect(entries) {
+    function collect(direction, entries) {
       const bounds = scroller.getBoundingClientRect();
       let bestOverlap = 0;
       let visibleAsset = false;
@@ -1546,35 +1796,51 @@
       }
       return visibleAsset;
     }
-    collect(card.entries);
 
     let reachedEnd = false;
-    const previousLeft = scroller.scrollLeft;
-    const previousSnap = scroller.style.getPropertyValue("scroll-snap-type");
-    const previousPriority = scroller.style.getPropertyPriority("scroll-snap-type");
-    scroller.style.setProperty("scroll-snap-type", "none", "important");
-    try {
-      let position = 0;
-      for (let pass = 0; pass < 30 && scroller.isConnected && performance.now() < deadline; pass++) {
-        signal.throwIfAborted();
-        scroller.scrollTo({ left: direction * position, behavior: "instant" });
-        await waitForMediaChange(scroller, () => collect(card.readEntries()),
-          Math.min(900, Math.max(0, deadline - performance.now())), signal);
-        if (!scroller.isConnected) break;
-        const maximum = scroller.scrollWidth - scroller.clientWidth;
-        const actual = direction * scroller.scrollLeft;
-        const visibleAsset = collect(card.readEntries());
-        if (Math.abs(actual - position) > 2 || !scroller.clientWidth) break;
-        if (actual >= maximum - 1) {
-          reachedEnd = visibleAsset;
-          break;
+    if (typeof xShotScanCarouselTrack === "function") {
+      let initial = true;
+      const result = await xShotScanCarouselTrack(
+        scroller,
+        (direction) => {
+          const list = initial ? (initial = false, card.entries) : card.readEntries();
+          return collect(direction, list);
+        },
+        { deadline, stepRatio: 0.85, maxPasses: 30, stepWaitMs: 900, signal }
+      );
+      reachedEnd = result.reachedEnd;
+    } else {
+      scroller.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      const direction = getComputedStyle(scroller).direction === "rtl" ? -1 : 1;
+      collect(direction, card.entries);
+      const previousLeft = scroller.scrollLeft;
+      const previousSnap = scroller.style.getPropertyValue("scroll-snap-type");
+      const previousPriority = scroller.style.getPropertyPriority("scroll-snap-type");
+      scroller.style.setProperty("scroll-snap-type", "none", "important");
+      try {
+        let position = 0;
+        for (let pass = 0; pass < 30 && scroller.isConnected && performance.now() < deadline; pass++) {
+          signal.throwIfAborted();
+          scroller.scrollTo({ left: direction * position, behavior: "instant" });
+          await waitForMediaChange(scroller, () => collect(direction, card.readEntries()),
+            Math.min(900, Math.max(0, deadline - performance.now())), signal);
+          if (!scroller.isConnected) break;
+          const maximum = scroller.scrollWidth - scroller.clientWidth;
+          const actual = direction * scroller.scrollLeft;
+          const visibleAsset = collect(direction, card.readEntries());
+          const clampedTarget = Math.min(position, Math.max(0, maximum));
+          if (Math.abs(actual - clampedTarget) > 4 || !scroller.clientWidth) break;
+          if (actual >= maximum - 2) {
+            reachedEnd = visibleAsset;
+            break;
+          }
+          position = Math.min(maximum, position + Math.max(1, Math.floor(scroller.clientWidth * 0.85)));
         }
-        position = Math.min(maximum, position + Math.max(1, Math.floor(scroller.clientWidth * 0.85)));
+      } finally {
+        scroller.scrollTo({ left: previousLeft, behavior: "instant" });
+        if (previousSnap) scroller.style.setProperty("scroll-snap-type", previousSnap, previousPriority);
+        else scroller.style.removeProperty("scroll-snap-type");
       }
-    } finally {
-      scroller.scrollTo({ left: previousLeft, behavior: "instant" });
-      if (previousSnap) scroller.style.setProperty("scroll-snap-type", previousSnap, previousPriority);
-      else scroller.style.removeProperty("scroll-snap-type");
     }
     const entries = Array.from(slots.values()).sort((a, b) => a.position - b.position);
     return { entries, incomplete: !reachedEnd || entries.some((entry) => !entry.src) };
@@ -1594,60 +1860,114 @@
   }
 
   function xShotReadMountedCarousel(scroller, postId) {
-    if (!postId || !scroller.clientWidth || scroller.querySelector(`video, ${VIDEO}`)) return null;
-    const links = scroller.querySelectorAll(MEDIA_LINK);
+    if (!postId || !scroller.clientWidth || deepQuery(scroller, `video, ${VIDEO}`)) return null;
+    const links = deepQueryAll(scroller, MEDIA_LINK);
     if (links.length < 2) return null;
 
     const bounds = scroller.getBoundingClientRect();
     if (Math.abs(bounds.width - scroller.offsetWidth) > 1) return null;
     const style = getComputedStyle(scroller);
     const rtl = style.direction === "rtl";
-    const gap = Math.min(16, parseFloat(style.columnGap) || 0) + 2;
+    const gap = Math.min(16, parseFloat(style.getPropertyValue?.("column-gap") || style.columnGap) || 0) + 2;
+    const padStart = parseFloat(rtl
+      ? (style.getPropertyValue?.("padding-right") || style.paddingRight)
+      : (style.getPropertyValue?.("padding-left") || style.paddingLeft)) || 0;
+    const padEnd = parseFloat(rtl
+      ? (style.getPropertyValue?.("padding-left") || style.paddingLeft)
+      : (style.getPropertyValue?.("padding-right") || style.paddingRight)) || 0;
     const viewportLeft = bounds.left + scroller.clientLeft;
     const viewportRight = viewportLeft + scroller.clientWidth;
     const scrollLeft = Math.abs(scroller.scrollLeft);
     const items = [];
     const seen = new Set();
-    let end = 0;
+    let end = padStart;
 
     // Any hole in the track may be a slide X will mount only after scrolling.
     for (const [index, link] of links.entries()) {
       const permalink = mediaPermalink(link);
-      const image = link.querySelector("img");
+      const container = mediaContainerForLink(link, scroller);
+      const { image } = mediaElementIn(container);
       const src = imageUrl(image);
       const loadedSrc = assetUrl(image?.currentSrc || image?.getAttribute("src"));
-      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src || src !== loadedSrc ||
-          !image.complete || !image.naturalWidth || !image.naturalHeight) return null;
+      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src || src !== loadedSrc) return null;
       const key = assetKey(src);
       if (seen.has(key)) return null;
       seen.add(key);
-      const rect = link.getBoundingClientRect();
+      const slide = carouselSlideFor(container, scroller);
+      const rect = slide.getBoundingClientRect();
       const start = scrollLeft + (rtl ? viewportRight - rect.right : rect.left - viewportLeft);
       if (Math.abs(start - end) > gap || rect.width <= 0) return null;
+      let width;
+      let height;
+      if (image.complete && image.naturalWidth && image.naturalHeight) {
+        width = image.naturalWidth;
+        height = image.naturalHeight;
+      } else if (MEDIA_PATH.test(src) && rect.height > 0) {
+        width = rect.width;
+        height = rect.height;
+      } else {
+        return null;
+      }
       end = start + rect.width;
-      items.push({ node: link, src, alt: image.alt?.trim() || "帖子图片",
-        width: image.naturalWidth, height: image.naturalHeight });
+      items.push({ node: slide, src, alt: image.alt?.trim() || "帖子图片", width, height });
     }
-    return Math.abs(end - scroller.scrollWidth) <= gap ? items : null;
+    const endMatches = Math.abs(end + padEnd - scroller.scrollWidth) <= gap ||
+      (padEnd > 0 && Math.abs(end - scroller.scrollWidth) <= gap);
+    return endMatches ? items : null;
+  }
+
+  const PHOTO_BADGE_LABEL = /^(?:alt|gif|4k|hd|live|\d+:\d+)$/i;
+
+  function isHarmlessPhotoOverlayText(link) {
+    const raw = (link.textContent || "").trim();
+    if (!raw) return true;
+    const tokens = raw.split(/\s+/).filter(Boolean);
+    return tokens.length <= 2 && tokens.every((token) => PHOTO_BADGE_LABEL.test(token));
+  }
+
+  function largePhotoGridTarget(link) {
+    let cur = link?.parentElement;
+    for (let depth = 0; depth < 4 && cur; depth++, cur = cur.parentElement) {
+      if (getComputedStyle(cur).display === "grid") return cur;
+      if (cur.matches?.(GALLERY_BOUNDARY) || cur.querySelector?.(GALLERY_BOUNDARY)) break;
+      if (cur.querySelectorAll?.(MEDIA_LINK).length !== 1) break;
+    }
+    return link?.parentElement || null;
   }
 
   // Only replace a complete, photo-only grid. Never absorb an author, quote or controls.
+  // Tolerate harmless photo overlay badges such as ALT pills inside each photo link.
   function xShotLargePhotoGrid(link) {
-    const grid = link.parentElement;
+    const grid = largePhotoGridTarget(link);
     if (!grid || grid.children.length < 5 || getComputedStyle(grid).display !== "grid" ||
-        grid.scrollWidth > grid.clientWidth + 4 || grid.querySelector("video, button, time, article") ||
-        grid.textContent.trim()) return null;
+        grid.scrollWidth > grid.clientWidth + 4 || deepQuery(grid, "video") || grid.querySelector("time, article")) return null;
     const id = mediaPermalink(link)?.id;
     if (!id) return null;
     const items = [];
     for (const child of grid.children) {
-      if (!child.matches(MEDIA_LINK)) return null;
-      const ref = mediaPermalink(child);
-      const image = child.querySelector("img");
+      const childLink = child.matches(MEDIA_LINK) ? child : child.querySelector(MEDIA_LINK);
+      if (!childLink || (!child.matches(MEDIA_LINK) && child.querySelectorAll(MEDIA_LINK).length !== 1)) return null;
+      if (!isHarmlessPhotoOverlayText(child)) return null;
+      for (const btn of child.querySelectorAll("button")) {
+        const label = (btn.textContent || "").trim();
+        if (label && !PHOTO_BADGE_LABEL.test(label)) return null;
+      }
+      const ref = mediaPermalink(childLink);
+      const { image } = mediaElementIn(child);
       const src = imageUrl(image);
-      if (ref?.id !== id || ref.slot !== "photo/" + (items.length + 1) ||
-          !src || !image.complete || !image.naturalWidth || !image.naturalHeight) return null;
-      items.push({ src, alt: image.alt, width: image.naturalWidth, height: image.naturalHeight });
+      if (ref?.id !== id || ref.slot !== "photo/" + (items.length + 1) || !src) return null;
+      let width = image.naturalWidth;
+      let height = image.naturalHeight;
+      if (!image.complete || !width || !height) {
+        const rect = child.getBoundingClientRect();
+        if (MEDIA_PATH.test(src) && rect.width > 0 && rect.height > 0) {
+          width = rect.width;
+          height = rect.height;
+        } else {
+          return null;
+        }
+      }
+      items.push({ src, alt: image.alt, width, height });
     }
     return items;
   }
@@ -1886,7 +2206,7 @@
   }
 
   Object.assign(globalThis, {
-    xShotReadPost, xShotReadPosts, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
-    xShotMeasuredGalleryItems, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
+    xShotReadPost, xShotReadPosts, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotMeasuredGalleryItems, xShotLargePhotoGridTarget: largePhotoGridTarget, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();

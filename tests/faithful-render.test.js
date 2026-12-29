@@ -739,6 +739,13 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
   const requests = [];
   const canvasOps = [];
   let lastSvgDataUrl = "";
+  const fontEntries = new Map(Array.from({ length: 48 }, (_, i) => [String(i), null]));
+  const fontCache = {
+    match: async () => new Response("stale HTML response"),
+    put: async (key, response) => fontEntries.set(key, response),
+    keys: async () => [...fontEntries.keys()],
+    delete: async key => fontEntries.delete(key)
+  };
   const woff2Bytes = Buffer.concat([Buffer.from("wOF2"), Buffer.from([0, 1, 2, 3])]);
   const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 
@@ -816,6 +823,7 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
     XMLSerializer: class { serializeToString(node) { return serializeFakeXml(node); } },
     FileReader: FakeFileReader,
     fetch: fakeFetch,
+    caches: { open: async () => fontCache }, Response,
     AbortController,
     DOMException,
     URL,
@@ -903,6 +911,9 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
   assert.equal(result.ok, true);
   assert.deepEqual([result.width, result.height], [598, 320]);
   assert.ok(!requests.some((u) => u.includes("evil.test")));
+  assert.equal(fontEntries.size, 48);
+  assert.equal(fontEntries.has("0"), false);
+  assert.ok(fontEntries.get("https://abs-0.twimg.com/fonts/chirp.woff2") instanceof Response);
   assert.ok(requests.includes("https://abs-0.twimg.com/fonts/chirp.woff2"));
   assert.ok(requests.includes("https://abs-0.twimg.com/emoji/v2/svg/1f44b.svg"));
   assert.ok(requests.includes("https://pbs.twimg.com/media/photo.png"));
@@ -1223,4 +1234,906 @@ test("xShotLoadPost expands carousel into grid render without rAF and post-rende
   assert.ok(legacySvg.includes("x-shot-share-sheet"));
   assert.ok(!legacySvg.includes('<div class="x-shot-share-metrics"'));
   assert.ok(!legacySvg.includes("喜欢"));
+});
+
+test("dom-shared hides detail-page views and stats rows while keeping timestamps, and post-snapshot handles srcset, ALT badges, and UA border resets", () => {
+  const { doc, getComputedStyle } = createFakeDom("https://x.com/author/status/42");
+  const article = doc.createElement("article");
+  article.setAttribute("data-testid", "tweet");
+  article._rect = { width: 598, height: 300 };
+  article._computed = { display: "flex", "flex-direction": "column", width: "598px", height: "300px" };
+
+  const body = doc.createElement("div");
+  body.setAttribute("data-testid", "tweetText");
+  body.textContent = "Detail post body";
+
+  // Detail timestamp row with inline dot + Views counter
+  const metaRow = doc.createElement("div");
+  const timeLink = doc.createElement("a");
+  timeLink.setAttribute("href", "/author/status/42");
+  const timeEl = doc.createElement("time");
+  timeEl.textContent = "10:00 PM · Dec 27, 2026";
+  timeLink.append(timeEl);
+  const dotSep = doc.createElement("span");
+  dotSep.textContent = "·";
+  const viewsLink = doc.createElement("a");
+  viewsLink.setAttribute("href", "/author/status/42/analytics");
+  viewsLink.textContent = "1.5K Views";
+  metaRow.append(timeLink, dotSep, viewsLink);
+
+  // Standalone detail stats row (Reposts / Quotes / Likes)
+  const statsRow = doc.createElement("div");
+  const rtLink = doc.createElement("a");
+  rtLink.setAttribute("href", "/author/status/42/retweets");
+  rtLink.textContent = "12 Reposts";
+  const qLink = doc.createElement("a");
+  qLink.setAttribute("href", "/author/status/42/quotes");
+  qLink.textContent = "3 Quotes";
+  statsRow.append(rtLink, qLink);
+
+  // Primary action bar
+  const group = doc.createElement("div");
+  group.setAttribute("role", "group");
+  const likeBtn = doc.createElement("button");
+  likeBtn.setAttribute("data-testid", "like");
+  likeBtn.textContent = "99";
+  group.append(likeBtn);
+
+  // 5-photo grid where photos carry ALT badges
+  const grid = doc.createElement("div");
+  grid._computed = { display: "grid" };
+  grid.clientWidth = 500;
+  grid.scrollWidth = 500;
+  for (let i = 1; i <= 5; i++) {
+    const a = doc.createElement("a");
+    a.setAttribute("href", `/author/status/42/photo/${i}`);
+    const img = doc.createElement("img");
+    img.setAttribute("srcset", `https://pbs.twimg.com/media/p${i}?name=small 360w, https://pbs.twimg.com/media/p${i}?name=large 1200w`);
+    img.complete = true;
+    img.naturalWidth = 1200;
+    img.naturalHeight = 900;
+    const altBtn = doc.createElement("button");
+    altBtn.textContent = "ALT";
+    a.append(img, altBtn);
+    grid.append(a);
+  }
+
+  article.append(body, metaRow, statsRow, group, grid);
+  doc.body.append(article);
+
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: "https://x.com/author/status/42" },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+    URL,
+    getComputedStyle,
+    performance
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("post-snapshot.js"), ctx);
+
+  // xShotEngagementBars catches group, statsRow, viewsLink, and separator dot, while preserving timeLink!
+  const hidden = ctx.xShotEngagementBars(article);
+  assert.ok(hidden.includes(group));
+  assert.ok(hidden.includes(statsRow));
+  assert.ok(hidden.includes(viewsLink));
+  assert.ok(hidden.includes(dotSep));
+  assert.ok(!hidden.includes(metaRow));
+  assert.ok(!hidden.includes(timeLink));
+
+  // xShotLargePhotoGrid tolerates ALT badges and srcset picks highest resolution (1200w)
+  const items = ctx.xShotLargePhotoGrid(grid.children[0]);
+  assert.equal(items.length, 5);
+  assert.equal(items[0].src, "https://pbs.twimg.com/media/p1?name=large");
+
+  // hideMetrics snapshot keeps timestamp & body, drops statsRow, viewsLink, dotSep, and group
+  const post = ctx.xShotReadPost(article, { hideMetrics: true });
+  const serialized = JSON.stringify(post.render.root);
+  assert.ok(serialized.includes("10:00 PM · Dec 27, 2026"));
+  assert.ok(serialized.includes("Detail post body"));
+  assert.ok(!serialized.includes("1.5K Views"));
+  assert.ok(!serialized.includes("12 Reposts"));
+  assert.ok(!serialized.includes("99"));
+});
+
+test("post-render uses minimal SVG percent-encoding, parallel createImageBitmap validation, and multi-format output", async () => {
+  const { doc } = createFakeDom("https://x.com/home");
+  let capturedSvgUrl = "";
+  let bitmapValidated = 0;
+  let bitmapClosed = 0;
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const docCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = docCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({ fillRect() {}, drawImage() {} });
+      el.toBlob = (cb, mime) => cb(new Blob([pngBytes], { type: mime || "image/png" }));
+    }
+    if (tag === "main") el.getBoundingClientRect = () => ({ width: 500, height: 200 });
+    return el;
+  };
+  function ser(node) {
+    if (node.nodeType === 3) return node.nodeValue;
+    const attrs = Array.from(node.attributesMap, ([k, v]) => ` ${k}="${v}"`).join("");
+    return `<${node.tagName}${attrs}>${node.childNodes.map(ser).join("")}</${node.tagName}>`;
+  }
+  class FakeFileReader {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then((buf) => {
+        this.result = `data:${blob.type};base64,${Buffer.from(buf).toString("base64")}`;
+        this.onload?.();
+        this.onloadend?.();
+      });
+    }
+  }
+  const ctx = vm.createContext({
+    document: doc,
+    Image: class {
+      set src(v) {
+        if (v.startsWith("data:image/svg+xml")) capturedSvgUrl = v;
+        else throw new Error("faithful mode should validate via createImageBitmap instead of Image");
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    createImageBitmap: async () => {
+      bitmapValidated += 1;
+      return { width: 100, height: 80, close() { bitmapClosed += 1; } };
+    },
+    XMLSerializer: class { serializeToString(n) { return ser(n); } },
+    FileReader: FakeFileReader,
+    fetch: async () => ({ ok: true, blob: async () => new Blob([pngBytes]) }),
+    AbortController, DOMException, URL, Blob, Uint8Array, setTimeout, clearTimeout
+  });
+  vm.runInContext(readSource("post-render.js"), ctx);
+
+  const res = await ctx.xShotRenderPostSnapshot(
+    {
+      theme: "light",
+      dpr: 1,
+      posts: [{
+        id: "1",
+        render: {
+          width: 500,
+          background: "rgb(255, 255, 255)",
+          styles: ["width:500px"],
+          pseudos: [],
+          defs: [],
+          fonts: [],
+          root: { t: "article", s: 0, c: [{ t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/a.png" } }] }
+        }
+      }]
+    },
+    new AbortController().signal,
+    undefined,
+    { mimeType: "image/png", extraFormat: { mimeType: "image/webp", quality: 0.92 } }
+  );
+
+  assert.equal(bitmapValidated, 1);
+  assert.equal(bitmapClosed, 1);
+  // Base64 characters (+, /, =) inside the SVG data URL are NOT expanded to %2B/%2F/%3D.
+  assert.ok(capturedSvgUrl.includes("data:image/png;base64,iVBORw0KGgoAAAAA"));
+  assert.ok(!capturedSvgUrl.includes("%3D"));
+  assert.ok(decodeURIComponent(capturedSvgUrl).includes("data:image/png;base64,iVBORw0KGgoAAAAA"));
+  assert.equal(res.blob.type, "image/png");
+  assert.equal(res.downloadBlob.type, "image/webp");
+});
+
+test("post-render retries transient failures and 403 credentials, refuses 404/redirect retries, falls back from createImageBitmap, and retries SVG full encoding", async () => {
+  const { doc } = createFakeDom("https://x.com/home");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const docCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = docCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({ fillRect() {}, drawImage() {} });
+      el.toBlob = (cb, mime) => cb(new Blob([pngBytes], { type: mime || "image/png" }));
+    }
+    if (tag === "main") el.getBoundingClientRect = () => ({ width: 500, height: 200 });
+    return el;
+  };
+  function ser(node) {
+    if (node.nodeType === 3) return node.nodeValue;
+    const attrs = Array.from(node.attributesMap, ([k, v]) => ` ${k}="${v}"`).join("");
+    return `<${node.tagName}${attrs}>${node.childNodes.map(ser).join("")}</${node.tagName}>`;
+  }
+  class FakeFileReader {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then((buf) => {
+        this.result = `data:${blob.type};base64,${Buffer.from(buf).toString("base64")}`;
+        this.onload?.();
+        this.onloadend?.();
+      });
+    }
+  }
+
+  const fetchCalls = [];
+  const svgAttempts = [];
+  let imageFallbackCalls = 0;
+
+  const fakeFetch = async (url, init) => {
+    fetchCalls.push({ url, credentials: init.credentials, redirect: init.redirect });
+    if (url.includes("flaky.png")) {
+      const count = fetchCalls.filter((c) => c.url === url).length;
+      if (count === 1) throw new TypeError("network hiccup");
+      if (count === 2) return { ok: false, status: 503, type: "basic", blob: async () => new Blob([]) };
+      return { ok: true, status: 200, type: "basic", blob: async () => new Blob([pngBytes]) };
+    }
+    if (url.includes("auth.png")) {
+      if (init.credentials === "omit") return { ok: false, status: 403, type: "basic", blob: async () => new Blob([]) };
+      return { ok: true, status: 200, type: "basic", blob: async () => new Blob([pngBytes]) };
+    }
+    if (url.includes("missing.png")) {
+      return { ok: false, status: 404, type: "basic", blob: async () => new Blob([]) };
+    }
+    if (url.includes("redir.png")) {
+      return { ok: false, status: 0, type: "opaqueredirect", blob: async () => new Blob([]) };
+    }
+    return { ok: true, status: 200, type: "basic", blob: async () => new Blob([pngBytes]) };
+  };
+
+  const ctx = vm.createContext({
+    document: doc,
+    Image: class {
+      set src(v) {
+        if (v.startsWith("data:image/svg+xml")) {
+          svgAttempts.push(v);
+          if (svgAttempts.length === 1) {
+            queueMicrotask(() => this.onerror?.());
+            return;
+          }
+        } else {
+          imageFallbackCalls += 1;
+        }
+        this.naturalWidth = 100;
+        this.naturalHeight = 80;
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    createImageBitmap: async () => { throw new Error("unsupported bitmap format"); },
+    XMLSerializer: class { serializeToString(n) { return ser(n); } },
+    FileReader: FakeFileReader,
+    fetch: fakeFetch,
+    AbortController, DOMException, URL, Blob, Uint8Array, setTimeout, clearTimeout
+  });
+  vm.runInContext(readSource("post-render.js"), ctx);
+
+  // Success path: flaky (TypeError -> 503 -> 200), auth (403 omit -> 200 include),
+  // createImageBitmap rejected -> Image fallback, SVG compact fails -> full encodeURIComponent succeeds.
+  const okRes = await ctx.xShotRenderPostSnapshot({
+    theme: "light",
+    dpr: 1,
+    posts: [{
+      id: "1",
+      render: {
+        width: 500,
+        background: "rgb(255, 255, 255)",
+        styles: ["width:500px"],
+        pseudos: [],
+        defs: [],
+        fonts: [],
+        root: {
+          t: "article",
+          s: 0,
+          c: [
+            { t: "div", c: ["你好 ? 'world'"] },
+            { t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/flaky.png" } },
+            { t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/auth.png" } }
+          ]
+        }
+      }
+    }]
+  }, new AbortController().signal);
+  assert.equal(okRes.ok, true);
+  assert.equal(fetchCalls.filter((c) => c.url.includes("flaky.png")).length, 3);
+  const authCalls = fetchCalls.filter((c) => c.url.includes("auth.png"));
+  assert.deepEqual(authCalls.map((c) => c.credentials), ["omit", "include"]);
+  assert.ok(fetchCalls.every((c) => c.redirect === "manual"));
+  assert.equal(imageFallbackCalls, 2);
+  assert.equal(svgAttempts.length, 2);
+  assert.ok(svgAttempts[0].includes("%E4%BD%A0%E5%A5%BD")); // Chinese encoded
+  assert.ok(svgAttempts[0].includes("%3F")); // ? encoded
+  assert.ok(svgAttempts[0].includes("%27")); // ' encoded
+  assert.ok(svgAttempts[0].includes("data:image/png;base64,iVBORw0KGgoAAAAA")); // Base64 compact
+  assert.ok(svgAttempts[1].includes("%3D") || svgAttempts[1].includes("%2B") || svgAttempts[1].includes("%2F") || svgAttempts[1].includes("%3A"));
+
+  // 404 must NOT retry and includes HTTP 404 diagnostic
+  fetchCalls.length = 0;
+  await assert.rejects(
+    () => ctx.xShotRenderPostSnapshot({
+      theme: "light",
+      dpr: 1,
+      posts: [{ id: "1", render: { width: 500, background: "rgb(255,255,255)", styles: [], pseudos: [], defs: [], fonts: [],
+        root: { t: "article", c: [{ t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/missing.png" } }] } } }]
+    }, new AbortController().signal),
+    /无法加载帖子配图（HTTP 404）/
+  );
+  assert.equal(fetchCalls.length, 1);
+
+  // opaqueredirect must NOT retry and reports redirect rejection
+  fetchCalls.length = 0;
+  await assert.rejects(
+    () => ctx.xShotRenderPostSnapshot({
+      theme: "light",
+      dpr: 1,
+      posts: [{ id: "1", render: { width: 500, background: "rgb(255,255,255)", styles: [], pseudos: [], defs: [], fonts: [],
+        root: { t: "article", c: [{ t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/redir.png" } }] } } }]
+    }, new AbortController().signal),
+    /无法加载帖子配图（已拒绝重定向）/
+  );
+  assert.equal(fetchCalls.length, 1);
+});
+
+test("post-snapshot avoids needsLoad false positives for decoded posterless video and polls, and skips m:1 on hidden photo imgs", () => {
+  const { doc, getComputedStyle } = createFakeDom("https://x.com/author/status/42");
+  const makePost = (id) => {
+    const a = doc.createElement("article");
+    a.setAttribute("data-testid", "tweet");
+    a._rect = { width: 500, height: 240 };
+    a._computed = { display: "flex", "flex-direction": "column", width: "500px", height: "240px" };
+    const link = doc.createElement("a");
+    link.setAttribute("href", `/author/status/${id}`);
+    const t = doc.createElement("time");
+    t.textContent = "10:00";
+    link.append(t);
+    a.append(link);
+    return a;
+  };
+
+  // 1. Posterless video with ready frame
+  const videoPost = makePost("101");
+  const video = doc.createElement("video");
+  video.readyState = 2;
+  video.videoWidth = 640;
+  video.videoHeight = 360;
+  videoPost.append(video);
+
+  // 2. Poll-only post with visible radiogroup text
+  const pollPost = makePost("102");
+  const poll = doc.createElement("div");
+  poll.setAttribute("data-testid", "cardPoll");
+  poll.textContent = "Yes 60% / No 40%";
+  pollPost.append(poll);
+
+  // 3. Hidden zero-rect img inside tweetPhoto must NOT receive m:1
+  const hiddenImgPost = makePost("103");
+  const body = doc.createElement("div");
+  body.setAttribute("data-testid", "tweetText");
+  body.textContent = "Text with hidden dup";
+  const photoWrap = doc.createElement("div");
+  photoWrap.setAttribute("data-testid", "tweetPhoto");
+  const zeroImg = doc.createElement("img");
+  zeroImg.setAttribute("src", "https://pbs.twimg.com/media/hidden.png");
+  zeroImg._clientRects = [];
+  photoWrap.append(zeroImg);
+  hiddenImgPost.append(body, photoWrap);
+
+  doc.body.append(videoPost, pollPost, hiddenImgPost);
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: "https://x.com/author/status/42" },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+    URL,
+    getComputedStyle,
+    performance
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("post-snapshot.js"), ctx);
+
+  assert.equal(ctx.xShotReadPost(videoPost).needsLoad, false);
+  assert.equal(ctx.xShotReadPost(pollPost).needsLoad, false);
+  const snap = ctx.xShotReadPost(hiddenImgPost);
+  assert.ok(!JSON.stringify(snap.render.root).includes('"m":1'));
+});
+
+test("XDS empty overlay photo links, Shadow DOM media, bleed-padded lazy carousels, and empty data-post-avatar spacer snapshot cleanly", async () => {
+  const { doc, getComputedStyle } = createFakeDom("https://x.com/U_KAyano/status/2137734005063815542");
+
+  const makeXdsSlide = ({ href, src, left, width, height, shadow = false, lazy = false, mounted = true }) => {
+    const slide = doc.createElement("div");
+    slide.setAttribute("class", "border-normal");
+    slide._rect = { left, top: 0, right: left + width, bottom: height, width, height };
+    slide._computed = { display: "block", width: `${width}px`, height: `${height}px` };
+
+    const inner = doc.createElement("div");
+    inner._rect = slide._rect;
+    const linkBox = doc.createElement("div");
+    linkBox._rect = slide._rect;
+
+    if (mounted) {
+      const img = doc.createElement("img");
+      img.setAttribute("src", src);
+      img.setAttribute("alt", "图像");
+      if (lazy) {
+        img.setAttribute("loading", "lazy");
+        img.loading = "lazy";
+        img.complete = false;
+        img.naturalWidth = 0;
+        img.naturalHeight = 0;
+      } else {
+        img.complete = true;
+        img.naturalWidth = Math.round(width);
+        img.naturalHeight = Math.round(height);
+      }
+      img._rect = slide._rect;
+      if (shadow) {
+        const sr = linkBox.attachShadow({ mode: "open" });
+        sr.append(img);
+      } else {
+        linkBox.append(img);
+      }
+    }
+
+    // Empty overlay sibling anchor (XDS structure: <a> does NOT wrap <img>)
+    const overlayLink = doc.createElement("a");
+    overlayLink.setAttribute("href", href);
+    overlayLink._rect = slide._rect;
+    linkBox.append(overlayLink);
+    inner.append(linkBox);
+    slide.append(inner);
+    return { slide, linkBox };
+  };
+
+  const makeScroller = ({ width, height, pad, gap, slides }) => {
+    const scroller = doc.createElement("div");
+    const last = slides.at(-1).slide._rect;
+    scroller.clientWidth = width;
+    scroller.offsetWidth = width;
+    scroller.clientLeft = 0;
+    scroller.scrollLeft = 0;
+    scroller.scrollWidth = last.right + pad;
+    scroller._rect = { left: 0, top: 0, right: width, bottom: height, width, height };
+    scroller._computed = {
+      display: "flex",
+      "overflow-x": "auto",
+      "overflow-y": "hidden",
+      "column-gap": `${gap}px`,
+      "padding-left": `${pad}px`,
+      "padding-right": `${pad}px`,
+      width: `${width}px`,
+      height: `${height}px`
+    };
+    scroller.scrollTo = ({ left }) => { scroller.scrollLeft = left; };
+    for (const s of slides) scroller.append(s.slide);
+    return scroller;
+  };
+
+  const focal = doc.createElement("article");
+  focal._rect = { left: 0, top: 0, right: 598, bottom: 900, width: 598, height: 900 };
+  focal._computed = { display: "flex", "flex-direction": "column", width: "598px", height: "900px" };
+
+  // Empty XDS avatar spacer followed by real profile <img>
+  const emptyAvatar = doc.createElement("div");
+  emptyAvatar.setAttribute("data-post-avatar", "true");
+  const avatarSpacer = doc.createElement("div");
+  emptyAvatar.append(avatarSpacer);
+  const avatarWrap = doc.createElement("div");
+  avatarWrap.setAttribute("class", "x-avatar");
+  const avatarImg = doc.createElement("img");
+  const avatarUrl = "https://pbs.twimg.com/profile_images/1937152063168712705/7Vm6qgcd_normal.jpg";
+  avatarImg.setAttribute("src", avatarUrl);
+  avatarImg.setAttribute("alt", "@U_KAyano");
+  avatarImg.complete = true;
+  avatarImg.naturalWidth = 40;
+  avatarImg.naturalHeight = 40;
+  avatarWrap.append(avatarImg);
+
+  const focalBody = doc.createElement("div");
+  focalBody.setAttribute("dir", "auto");
+  focalBody.setAttribute("class", "whitespace-pre-wrap");
+  focalBody.textContent = "設営完了、シャッター開放しました！";
+
+  const focalPermalink = doc.createElement("a");
+  focalPermalink.setAttribute("href", "/U_KAyano/status/2137734005063815542");
+  const focalTime = doc.createElement("time");
+  focalTime.textContent = "10:14 · 2026年12月29日";
+  focalPermalink.append(focalTime);
+
+  const focalUrls = [
+    "https://pbs.twimg.com/media/focal1?format=jpg&name=large",
+    "https://pbs.twimg.com/media/focal2?format=jpg&name=large"
+  ];
+  const focalSlides = [
+    makeXdsSlide({ href: "/U_KAyano/status/2137734005063815542/photo/1", src: focalUrls[0], left: 16, width: 432, height: 384, shadow: false, lazy: false }),
+    makeXdsSlide({ href: "/U_KAyano/status/2137734005063815542/photo/2", src: focalUrls[1], left: 452, width: 452, height: 384, shadow: true, lazy: true })
+  ];
+  const focalWrap = doc.createElement("div");
+  const focalScroller = makeScroller({ width: 598, height: 389, pad: 16, gap: 4, slides: focalSlides });
+  focalWrap.append(focalScroller);
+
+  // Quoted tweet with 9 lazy Shadow-DOM photos
+  const quoteFrame = doc.createElement("div");
+  quoteFrame.setAttribute("data-slot", "embedded-tweet-frame");
+  quoteFrame.setAttribute("role", "link");
+  quoteFrame.setAttribute("data-href", "/U_KAyano/status/2136437083233517922");
+  quoteFrame._rect = { left: 0, top: 0, right: 565, bottom: 450, width: 565, height: 450 };
+
+  const quotedArticle = doc.createElement("article");
+  quotedArticle._rect = { left: 0, top: 0, right: 565, bottom: 450, width: 565, height: 450 };
+  const quotedBody = doc.createElement("div");
+  quotedBody.setAttribute("dir", "auto");
+  quotedBody.setAttribute("class", "whitespace-pre-wrap");
+  quotedBody.textContent = "C109 のお品書きです！";
+
+  const quotedUrls = Array.from({ length: 9 }, (_, i) => `https://pbs.twimg.com/media/q${i + 1}?format=jpg&name=large`);
+  const quotedSlides = quotedUrls.map((src, i) => makeXdsSlide({
+    href: `/U_KAyano/status/2136437083233517922/photo/${i + 1}`,
+    src,
+    left: 12 + i * 254,
+    width: 250,
+    height: 356,
+    shadow: true,
+    lazy: true
+  }));
+  const quotedWrap = doc.createElement("div");
+  const quotedScroller = makeScroller({ width: 565, height: 361, pad: 12, gap: 4, slides: quotedSlides });
+  quotedWrap.append(quotedScroller);
+  quotedArticle.append(quotedBody, quotedWrap);
+  quoteFrame.append(quotedArticle);
+
+  focal.append(emptyAvatar, avatarWrap, focalBody, focalWrap, quoteFrame, focalPermalink);
+
+  // Unmounted XDS carousel must still report needsLoad=true until the missing slide mounts on scroll
+  const partialArticle = doc.createElement("article");
+  partialArticle._rect = { left: 0, top: 0, right: 598, bottom: 400, width: 598, height: 400 };
+  const partialLink = doc.createElement("a");
+  partialLink.setAttribute("href", "/U_KAyano/status/300");
+  const partialTime = doc.createElement("time");
+  partialTime.textContent = "12:00";
+  partialLink.append(partialTime);
+  const partialSlides = [
+    makeXdsSlide({ href: "/U_KAyano/status/300/photo/1", src: "https://pbs.twimg.com/media/part1?format=jpg&name=large", left: 16, width: 400, height: 300 }),
+    makeXdsSlide({ href: "/U_KAyano/status/300/photo/2", src: "https://pbs.twimg.com/media/part2?format=jpg&name=large", left: 420, width: 400, height: 300, mounted: false })
+  ];
+  const partialScroller = makeScroller({ width: 598, height: 304, pad: 16, gap: 4, slides: partialSlides });
+  partialScroller.scrollTo = ({ left }) => {
+    partialScroller.scrollLeft = left;
+    if (left > 0 && !partialSlides[1].linkBox.shadowRoot) {
+      const sr = partialSlides[1].linkBox.attachShadow({ mode: "open" });
+      const mountedImg = doc.createElement("img");
+      mountedImg.setAttribute("src", "https://pbs.twimg.com/media/part2?format=jpg&name=large");
+      mountedImg.complete = true;
+      mountedImg.naturalWidth = 400;
+      mountedImg.naturalHeight = 300;
+      mountedImg._rect = partialSlides[1].slide._rect;
+      sr.append(mountedImg);
+    }
+  };
+  partialArticle.append(partialLink, partialScroller);
+
+  doc.body.append(focal, partialArticle);
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { scrollY: 0, scrollX: 0, scrollTo() {} },
+    location: { href: "https://x.com/U_KAyano/status/2137734005063815542" },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+    URL,
+    getComputedStyle,
+    performance,
+    MutationObserver: class { observe() {} disconnect() {} },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => { throw new Error("rAF must not be called"); }
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("post-snapshot.js"), ctx);
+
+  const post = ctx.xShotReadPost(focal);
+  assert.equal(post.avatar, avatarUrl);
+  assert.equal(post.needsLoad, false);
+  assert.equal(post.quote.needsLoad, false);
+  assert.deepEqual([...post.images.map((i) => i.src)], focalUrls);
+  assert.deepEqual([...post.quote.images.map((i) => i.src)], quotedUrls);
+
+  const renderJson = JSON.stringify(post.render.root);
+  for (const url of [...focalUrls, ...quotedUrls]) {
+    assert.ok(renderJson.includes(url), `Missing rendered photo URL: ${url}`);
+  }
+
+  const partialBefore = ctx.xShotReadPost(partialArticle);
+  assert.equal(partialBefore.needsLoad, true);
+  assert.equal(partialBefore.images.length, 1);
+
+  const partialAfter = await ctx.xShotLoadPost(partialArticle, new AbortController().signal);
+  assert.equal(partialAfter.needsLoad, false);
+  assert.deepEqual([...partialAfter.images.map((i) => i.src)], [
+    "https://pbs.twimg.com/media/part1?format=jpg&name=large",
+    "https://pbs.twimg.com/media/part2?format=jpg&name=large"
+  ]);
+  const partialRenderJson = JSON.stringify(partialAfter.render.root);
+  assert.ok(partialRenderJson.includes("part1?format=jpg&name=large"));
+  assert.ok(partialRenderJson.includes("part2?format=jpg&name=large"));
+});
+
+test("post-render bounds in-flight fetch plus response.blob concurrency to MAX_IMAGE_CONCURRENCY", async () => {
+  const { doc } = createFakeDom("https://x.com/home");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const docCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = docCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({ fillRect() {}, drawImage() {} });
+      el.toBlob = (cb, mime) => cb(new Blob([pngBytes], { type: mime || "image/png" }));
+    }
+    if (tag === "main") el.getBoundingClientRect = () => ({ width: 500, height: 200 });
+    return el;
+  };
+  function ser(node) {
+    if (node.nodeType === 3) return node.nodeValue;
+    const attrs = Array.from(node.attributesMap, ([k, v]) => ` ${k}="${v}"`).join("");
+    return `<${node.tagName}${attrs}>${node.childNodes.map(ser).join("")}</${node.tagName}>`;
+  }
+  class FakeFileReader {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then((buf) => {
+        this.result = `data:${blob.type};base64,${Buffer.from(buf).toString("base64")}`;
+        this.onload?.();
+        this.onloadend?.();
+      });
+    }
+  }
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fakeFetch = async () => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    return {
+      ok: true,
+      status: 200,
+      type: "basic",
+      blob: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        inFlight -= 1;
+        return new Blob([pngBytes]);
+      }
+    };
+  };
+
+  const ctx = vm.createContext({
+    document: doc,
+    Image: class {
+      set src(_v) {
+        this.naturalWidth = 10;
+        this.naturalHeight = 10;
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    createImageBitmap: async () => ({ width: 10, height: 10, close() {} }),
+    XMLSerializer: class { serializeToString(n) { return ser(n); } },
+    FileReader: FakeFileReader,
+    fetch: fakeFetch,
+    AbortController, DOMException, URL, Blob, Uint8Array, setTimeout, clearTimeout
+  });
+  vm.runInContext(readSource("post-render.js"), ctx);
+
+  const imgNodes = Array.from({ length: 8 }, (_, i) => ({
+    t: "img",
+    m: 1,
+    a: { src: `https://pbs.twimg.com/media/c${i}.png` }
+  }));
+  const res = await ctx.xShotRenderPostSnapshot({
+    theme: "light",
+    dpr: 1,
+    posts: [{
+      id: "1",
+      render: { width: 500, background: "rgb(255,255,255)", styles: ["width:500px"], pseudos: [], defs: [], fonts: [],
+        root: { t: "article", s: 0, c: imgNodes } }
+    }]
+  }, new AbortController().signal);
+
+  assert.equal(res.ok, true);
+  assert.ok(maxInFlight <= 6, `Expected max in-flight <= 6, got ${maxInFlight}`);
+});
+
+test("xShotReadMountedCarousel accepts eager unloaded MEDIA_PATH photo and padEnd excluded from scrollWidth", () => {
+  const { doc, getComputedStyle } = createFakeDom("https://x.com/U_KAyano/status/2137734005063815542");
+  const scroller = doc.createElement("div");
+  scroller.clientWidth = 598;
+  scroller.offsetWidth = 598;
+  scroller.clientLeft = 0;
+  scroller.scrollLeft = 0;
+  scroller._rect = { left: 0, top: 0, right: 598, bottom: 389, width: 598, height: 389 };
+  scroller._computed = {
+    display: "flex",
+    "overflow-x": "auto",
+    "column-gap": "4px",
+    "padding-left": "16px",
+    "padding-right": "16px",
+    width: "598px",
+    height: "389px"
+  };
+
+  const makeSlide = (index, left, width, eagerUnloaded) => {
+    const slide = doc.createElement("div");
+    slide._rect = { left, top: 0, right: left + width, bottom: 384, width, height: 384 };
+    const img = doc.createElement("img");
+    img.setAttribute("src", `https://pbs.twimg.com/media/e${index}?format=jpg&name=large`);
+    img.complete = !eagerUnloaded;
+    img.naturalWidth = eagerUnloaded ? 0 : width;
+    img.naturalHeight = eagerUnloaded ? 0 : 384;
+    img._rect = slide._rect;
+    const link = doc.createElement("a");
+    link.setAttribute("href", `/U_KAyano/status/2137734005063815542/photo/${index}`);
+    link._rect = slide._rect;
+    slide.append(img, link);
+    return slide;
+  };
+  const s1 = makeSlide(1, 16, 432, true);
+  const s2 = makeSlide(2, 452, 452, false);
+  // Simulate flex container scrollWidth excluding trailing padEnd (904 instead of 920).
+  scroller.scrollWidth = 904;
+  scroller.append(s1, s2);
+  doc.body.append(scroller);
+
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: "https://x.com/U_KAyano/status/2137734005063815542" },
+    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+    URL,
+    getComputedStyle,
+    performance
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("post-snapshot.js"), ctx);
+
+  const items = ctx.xShotReadMountedCarousel(scroller, "2137734005063815542");
+  assert.equal(items.length, 2);
+  assert.deepEqual([items[0].width, items[0].height], [432, 384]);
+  assert.equal(items[0].src, "https://pbs.twimg.com/media/e1?format=jpg&name=large");
+});
+
+test("post-render retries empty body and truncated decode with cache no-store and downgraded size, and diagnoses SVG decode failure", async () => {
+  const { doc } = createFakeDom("https://x.com/home");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const docCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = docCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({ fillRect() {}, drawImage() {} });
+      el.toBlob = (cb, mime) => cb(new Blob([pngBytes], { type: mime || "image/png" }));
+    }
+    if (tag === "main") el.getBoundingClientRect = () => ({ width: 500, height: 200 });
+    return el;
+  };
+  function ser(node) {
+    if (node.nodeType === 3) return node.nodeValue;
+    const attrs = Array.from(node.attributesMap, ([k, v]) => ` ${k}="${v}"`).join("");
+    return `<${node.tagName}${attrs}>${node.childNodes.map(ser).join("")}</${node.tagName}>`;
+  }
+  class FakeFileReader {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then((buf) => {
+        this.result = `data:${blob.type};base64,${Buffer.from(buf).toString("base64")}`;
+        this.onload?.();
+        this.onloadend?.();
+      });
+    }
+  }
+
+  const calls = [];
+  let decodeCount = 0;
+  let failSvg = false;
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, cache: init.cache });
+    if (calls.length === 1) {
+      return { ok: true, status: 200, type: "basic", blob: async () => new Blob([]) };
+    }
+    return { ok: true, status: 200, type: "basic", blob: async () => new Blob([pngBytes]) };
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    Image: class {
+      set src(v) {
+        if (v.startsWith("data:image/svg+xml")) {
+          if (failSvg) {
+            queueMicrotask(() => this.onerror?.());
+            return;
+          }
+          this.naturalWidth = 500;
+          this.naturalHeight = 200;
+          queueMicrotask(() => this.onload?.());
+          return;
+        }
+        decodeCount += 1;
+        if (decodeCount === 1) {
+          queueMicrotask(() => this.onerror?.());
+          return;
+        }
+        this.naturalWidth = 100;
+        this.naturalHeight = 80;
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    createImageBitmap: async () => {
+      if (decodeCount === 0) throw new Error("truncated image");
+      return { width: 100, height: 80, close() {} };
+    },
+    XMLSerializer: class { serializeToString(n) { return ser(n); } },
+    FileReader: FakeFileReader,
+    fetch: fakeFetch,
+    AbortController, DOMException, URL, Blob, Uint8Array, setTimeout, clearTimeout
+  });
+  vm.runInContext(readSource("post-render.js"), ctx);
+
+  const snapshot = {
+    theme: "light",
+    dpr: 1,
+    posts: [{
+      id: "1",
+      render: {
+        width: 500,
+        background: "rgb(255,255,255)",
+        styles: ["width:500px"],
+        pseudos: [],
+        defs: [],
+        fonts: [],
+        root: { t: "article", s: 0, c: [{ t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/trunc?format=jpg&name=large" } }] }
+      }
+    }]
+  };
+
+  const okRes = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+  assert.equal(okRes.ok, true);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].cache, undefined);
+  assert.equal(calls[1].cache, "no-store");
+  assert.equal(calls[2].cache, "no-store");
+  assert.ok(calls[2].url.includes("name=medium"));
+
+  // Double SVG sheet decode failure reports diagnostic message.
+  failSvg = true;
+  await assert.rejects(
+    () => ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal),
+    /SVG 解码失败/
+  );
+});
+
+test("offscreen stale heartbeat callback never closes or revokes a completed or newer job", async () => {
+  let onMessage = null;
+  let heartbeatFn = null;
+  let closed = 0;
+  const revoked = [];
+  const aliveResolvers = [];
+  const ctx = vm.createContext({
+    XShotPngStitcher: class { begin() {} addFrame() {} finish() {} abort() {} },
+    xShotRenderPostSnapshot: async () => ({ ok: true, blob: new Blob([new Uint8Array([1, 2])], { type: "image/png" }), width: 10, height: 10 }),
+    window: { addEventListener() {}, close() { closed += 1; } },
+    chrome: {
+      runtime: {
+        onMessage: { addListener(fn) { onMessage = fn; } },
+        sendMessage: (msg) => {
+          if (msg.type === "X_SHOT_ALIVE") {
+            return new Promise((resolve) => aliveResolvers.push(resolve));
+          }
+          return Promise.resolve({ ok: true });
+        }
+      }
+    },
+    URL: { createObjectURL: () => "blob://job-1", revokeObjectURL: (u) => revoked.push(u) },
+    AbortController,
+    Blob,
+    setInterval: (fn) => { heartbeatFn = fn; return 1; },
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(readSource("offscreen.js"), ctx);
+
+  let response;
+  await new Promise((resolve) => {
+    onMessage({ target: "offscreen", type: "X_SHOT_RENDER_POSTS", jobId: "j1", snapshot: {} }, {}, (res) => {
+      response = res;
+      resolve();
+    });
+    // Trigger heartbeat while j1 is still active, then let j1 finish before X_SHOT_ALIVE replies.
+    if (heartbeatFn) heartbeatFn();
+  });
+  assert.equal(response.ok, true);
+  assert.equal(aliveResolvers.length, 1);
+
+  aliveResolvers.shift()({ alive: false });
+  await new Promise(setImmediate);
+  assert.equal(closed, 0);
+  assert.deepEqual(revoked, []);
 });

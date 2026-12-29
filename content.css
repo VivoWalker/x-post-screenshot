@@ -26,6 +26,22 @@ html.x-shot-selecting::after {
   z-index: 2147483647 !important;
 }
 
+.x-shot-picked-box[data-order]::before {
+  content: attr(data-order);
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #10b981;
+  color: #ffffff;
+  font: 700 12px/22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  text-align: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+}
+
 #x-shot-toast {
   --x-shot-toast-bottom: calc(var(--x-cookie-banner-clearance, 0px) + max(24px, calc(var(--safe-area-bottom, 0px) + var(--x-toast-clearance, var(--x-bottom-bar-clearance, 0px)))));
   position: fixed;
@@ -76,7 +92,82 @@ html.x-shot-selecting::after {
 }
 
 #x-shot-toast[data-kind="selection"] {
-  max-width: min(560px, calc(100vw - 32px));
+  max-width: min(760px, calc(100vw - 24px));
+  padding: 10px 12px;
+}
+
+#x-shot-toast.visible[data-kind="selection"] {
+  pointer-events: auto;
+  cursor: default;
+}
+
+.x-shot-hud {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.x-shot-hud-mode {
+  font-weight: 700;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.x-shot-hud-chip,
+.x-shot-toast-action {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: inherit;
+  padding: 4px 10px;
+  font: 600 12px/16px inherit;
+  cursor: pointer !important;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.x-shot-hud-chip:hover,
+.x-shot-toast-action:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.x-shot-hud-chip.is-active {
+  background: rgba(29, 155, 240, 0.36);
+  border-color: rgba(101, 190, 255, 0.72);
+}
+
+.x-shot-hud-chip.x-shot-hud-confirm {
+  background: #1d9bf0;
+  border-color: #1d9bf0;
+  color: #ffffff;
+}
+
+.x-shot-hud-chip.x-shot-hud-confirm:hover {
+  background: #1a8cd8;
+}
+
+.x-shot-hud-chip.x-shot-hud-cancel {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: transparent;
+  opacity: 0.85;
+}
+
+.x-shot-hud-kbd {
+  opacity: 0.72;
+  font-weight: 500;
+  margin-left: 3px;
+}
+
+.x-shot-toast-action {
+  flex: 0 0 auto;
+  margin-left: 4px;
+  background: rgba(29, 155, 240, 0.28);
+  border-color: rgba(101, 190, 255, 0.65);
 }
 
 #x-shot-toast.visible {

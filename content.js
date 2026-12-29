@@ -1,147 +1,4 @@
-function xShotStatusId(href) {
-  if (!href) return null;
-  try {
-    const url = new URL(href, location.href);
-    if (!/^(?:www\.)?(?:x\.com|twitter\.com)$/.test(url.hostname)) return null;
-    return url.pathname.match(/^\/(?:[^/]+|i\/web)\/status\/(\d+)\/?$/)?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function xShotNormalizeMediaKey(src) {
-  if (!src) return "";
-  try {
-    const base = typeof location !== "undefined" && location.href ? location.href : "https://x.com";
-    const url = new URL(src, base);
-    if (url.protocol === "data:") return src;
-    url.searchParams.delete("name");
-    url.searchParams.sort();
-    return url.href;
-  } catch {
-    return src;
-  }
-}
-
-function xShotFindPostWrapper(article, selector) {
-  const wrapper = article.parentElement?.closest(selector);
-  if (!wrapper || wrapper.closest("article") || wrapper.matches("main")) return null;
-
-  const row = article.closest('[data-testid="cellInnerDiv"], li, main');
-  if (row && !row.contains(wrapper)) return null;
-  // Quoted articles belong to this post. An adjacent article does not.
-  for (const post of wrapper.querySelectorAll("article")) {
-    if (!article.contains(post)) return null;
-  }
-  return wrapper;
-}
-
-function xShotPostLink(article) {
-  const link = xShotFindPostWrapper(
-    article,
-    '[role="link"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"]), [role="article"][data-href]:not([data-slot="embedded-tweet-frame"]):not([data-testid="quoteTweet"])'
-  );
-  return xShotStatusId(link?.getAttribute("data-href")) ? link : null;
-}
-
-function xShotPostBox(article) {
-  const link = xShotPostLink(article);
-  const padded = xShotFindPostWrapper(article, ".px-horizontal.py-vertical");
-  if (padded && (!link || padded.contains(link))) return padded;
-  return link || article;
-}
-
-function xShotReplyComposer(article, box = article) {
-  const editors = box?.querySelectorAll(
-    'textarea, [data-testid^="tweetTextarea_"], [role="textbox"][contenteditable="true"]'
-  );
-  const ownEditors = Array.from(editors || []).filter((element) =>
-    (element.closest("article") || article) === article &&
-    !element.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="dialog"]') &&
-    !element.closest('[data-testid="tweetText"], [data-slot="post-text"], div[dir="auto"].whitespace-pre-wrap'));
-  // Original captures can already have hidden the same composer before inspecting media.
-  let editor = ownEditors.find((element) => element.getClientRects().length) ||
-    ownEditors.find((element) => element.closest(".x-shot-transient-hidden"));
-  // X can show a collapsed reply prompt before mounting the editable field.
-  if (!editor) {
-    const prompt = /^(?:发布你的回复|请输入回复|請輸入回覆|發佈你的回覆|發表你的回覆|post your reply|返信をポスト|返信を入力)[…。.]*$/i;
-    for (const control of box?.querySelectorAll("button, [role=button]") || []) {
-      if (!/^(回复|回覆|reply|返信)$/i.test(control.textContent.trim()) ||
-          control.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="dialog"], [role="group"]') ||
-          (control.closest("article") || article) !== article) continue;
-      for (let row = control.parentElement; row && row !== box && row !== article; row = row.parentElement) {
-        if (row.querySelector('article, time, [role="group"], [data-testid="tweetText"], [data-slot="post-text"]')) break;
-        if ([...row.querySelectorAll("span, div, [role=textbox]")].some(node =>
-          prompt.test(node.textContent.trim()) && (node.getClientRects().length || node.closest(".x-shot-transient-hidden")))) {
-          editor = row;
-          break;
-        }
-      }
-      if (editor) break;
-    }
-  }
-  if (!editor) return null;
-
-  const container = article.contains(editor) ? article : box;
-  const row = editor.closest("form") || editor.closest(".cursor-text");
-  let composer = row && row !== container && container.contains(row) ? row : editor;
-  while (composer.parentElement !== container) {
-    const parent = composer.parentElement;
-    const divider = composer.previousElementSibling;
-    // The detail view groups the editor with its own separator.
-    const withDivider = parent.children.length === 2 && divider?.matches(".-mx-horizontal") &&
-      divider.querySelector(".border-divider.border-t");
-    if (parent.children.length !== 1 && !withDivider) break;
-    composer = parent;
-  }
-  return composer;
-}
-
-function xShotPostMediaElements(article, selector) {
-  const nodes = Array.from(article?.querySelectorAll(selector) || []);
-  if (!nodes.length) return nodes;
-  const composer = xShotReplyComposer(article);
-  return composer ? nodes.filter((node) => !composer.contains(node)) : nodes;
-}
-
-function xShotEngagementBars(article) {
-  if (!article) return [];
-  const box = xShotPostBox(article);
-  const composer = xShotReplyComposer(article, box);
-  return Array.from(box.querySelectorAll('[role="group"]')).filter((group) =>
-    (group.closest("article") || article) === article &&
-    !group.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]') &&
-    (!composer || !composer.contains(group)) &&
-    Boolean(group.querySelector('[data-testid="reply"], [data-engagement-action="reply"], [data-testid="like"], [data-engagement-action="like"]'))
-  );
-}
-
-function getStatusId(article) {
-  const postLink = xShotPostLink(article);
-  if (postLink) return xShotStatusId(postLink.getAttribute("data-href"));
-
-  const ids = new Set();
-  const timestamps = new Set();
-  const hiddenPermalinks = new Set();
-  for (const link of article.querySelectorAll('a[href*="/status/"]')) {
-    const embedded = link.parentElement?.closest('[data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"], [role="link"]');
-    if (link.closest("article") !== article ||
-        (embedded && article.contains(embedded)) ||
-        link.closest('[data-testid="tweetText"], [dir="auto"].whitespace-pre-wrap')) continue;
-    const id = xShotStatusId(link.getAttribute("href"));
-    if (!id) continue;
-    if (link.querySelector("time")) {
-      if (link.closest('[data-testid="User-Name"]')) return id;
-      timestamps.add(id);
-    }
-    if (link.getAttribute("aria-hidden") === "true") hiddenPermalinks.add(id);
-    ids.add(id);
-  }
-  if (timestamps.size === 1) return [...timestamps][0];
-  if (hiddenPermalinks.size === 1) return [...hiddenPermalinks][0];
-  return ids.size === 1 ? [...ids][0] : null;
-}
-
+// Core post DOM helpers live in dom-shared.js (loaded before content.js).
 function xShotFooterTop(article, mediaBottom, scrollY, captureTop) {
   const actionTops = Array.from(article?.querySelectorAll('[data-testid="reply"]') || [])
     .map((button) => button.closest('[role="group"]'))
@@ -239,7 +96,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   const state = {
     selecting: false,
     captureOptions: null,
-    backgroundJob: null,
+    backgroundJobs: new Map(),
+    bgEscapeBound: false,
+    pendingClipboard: null,
     pointer: null,
     hoverBox: null,
     selectionObserver: null,
@@ -317,7 +176,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       return true;
     }
     if (message?.type === "X_SHOT_NOTICE") {
-      showToast(message.text, message.kind);
+      if (message.deferredJobId && state.pendingClipboard?.jobId === message.deferredJobId) {
+        showPendingCopy(message.text);
+      } else {
+        showToast(message.text, message.kind);
+      }
       sendResponse({ ok: true });
     }
   });
@@ -377,15 +240,118 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     state.picks.clear();
   }
 
+  function toggleBackgroundMode() {
+    if (typeof xShotReadPost !== "function") return;
+    state.captureOptions = { ...state.captureOptions, backgroundPng: !state.captureOptions?.backgroundPng };
+    showSelectionHint();
+  }
+
+  function cycleOutputAction() {
+    const order = ["copy", "both", "download"];
+    const current = order.includes(state.captureOptions?.outputAction) ? state.captureOptions.outputAction : "copy";
+    state.captureOptions = { ...state.captureOptions, outputAction: order[(order.indexOf(current) + 1) % order.length] };
+    showSelectionHint();
+  }
+
+  function toggleHideMetrics() {
+    state.captureOptions = { ...state.captureOptions, hideMetrics: !state.captureOptions?.hideMetrics };
+    showSelectionHint();
+  }
+
+  function toggleCardPadding() {
+    state.captureOptions = { ...state.captureOptions, cardPadding: !state.captureOptions?.cardPadding };
+    showSelectionHint();
+  }
+
+  function toggleMultiSelect() {
+    state.multiSelect = !state.multiSelect;
+    if (!state.multiSelect) clearPicks();
+    showSelectionHint();
+  }
+
+  function confirmMultiSelect(forceDownload = false) {
+    if (!state.multiSelect || !state.picks.size) return;
+    refreshPicks();
+    const targets = Array.from(state.picks.values(), (pick) => pick.article);
+    if (targets.some((article) => !article)) {
+      showToast("所选帖子已离开页面，请滚回原帖或按 Esc 重新选择", "selection");
+      return;
+    }
+    targets.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+    state.selectedArticles = targets;
+    startCapture({ ids: targets.map(getStatusId), multi: true }, { forceDownload });
+  }
+
+  function makeHudChip(label, kbd, { active = false, className = "", onClick: handler } = {}) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = ["x-shot-hud-chip", active ? "is-active" : "", className].filter(Boolean).join(" ");
+    const labelEl = document.createElement("span");
+    labelEl.textContent = label;
+    btn.appendChild(labelEl);
+    if (kbd) {
+      const keyEl = document.createElement("span");
+      keyEl.className = "x-shot-hud-kbd";
+      keyEl.textContent = kbd;
+      btn.appendChild(keyEl);
+    }
+    if (handler) {
+      btn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        handler(event);
+      });
+    }
+    return btn;
+  }
+
   function showSelectionHint() {
-    const output = state.captureOptions?.outputAction;
-    const outputText = output === "download" ? " · 仅下载" : output === "both" ? " · 复制+下载" : "";
-    const hint = state.multiSelect
-      ? `多选模式 · 已选 ${state.picks.size} 条 · 单击增减 · Enter 截图 · Shift 切回单选 · B 切模式 · D 切输出 · Esc 取消`
-      : "单选模式 · 单击截图 · Alt+点击加下载 · Shift 切换多选 · B 切模式 · D 切输出 · Esc 取消";
-    const mode = state.captureOptions?.backgroundPng ? "后台 PNG" : "原样截图";
-    const video = !state.multiSelect && state.captureOptions?.recordMp4 ? " · 视频单选录制 MP4" : "";
-    showToast(`${hint} · ${mode}${outputText}${video}`, "selection");
+    const opts = state.captureOptions || {};
+    const output = opts.outputAction;
+    const outputLabel = output === "download" ? "仅下载" : output === "both" ? "复制+下载" : "仅复制";
+    const modeLabel = opts.backgroundPng ? "后台 PNG" : "原样截图";
+    const leadText = state.multiSelect ? `多选模式 · 已选 ${state.picks.size} 条` : "单选模式";
+
+    const hud = document.createElement("div");
+    hud.className = "x-shot-hud";
+    const modeEl = document.createElement("span");
+    modeEl.className = "x-shot-hud-mode";
+    modeEl.textContent = leadText;
+    hud.appendChild(modeEl);
+
+    if (typeof xShotReadPost === "function") {
+      hud.appendChild(makeHudChip(modeLabel, "B", { active: Boolean(opts.backgroundPng), onClick: toggleBackgroundMode }));
+    } else {
+      hud.appendChild(makeHudChip(modeLabel, "", { active: false }));
+    }
+    hud.appendChild(makeHudChip(outputLabel, "D", { active: output === "both" || output === "download", onClick: cycleOutputAction }));
+    hud.appendChild(makeHudChip("隐藏互动", "M", { active: Boolean(opts.hideMetrics), onClick: toggleHideMetrics }));
+    hud.appendChild(makeHudChip("留白圆角", "P", { active: Boolean(opts.cardPadding), onClick: toggleCardPadding }));
+    hud.appendChild(makeHudChip(state.multiSelect ? "切单选" : "多选", "Shift", {
+      active: state.multiSelect,
+      onClick: toggleMultiSelect
+    }));
+    if (state.multiSelect && state.picks.size > 0) {
+      hud.appendChild(makeHudChip(`截取 ${state.picks.size} 条`, "Enter", {
+        className: "x-shot-hud-confirm",
+        onClick: (event) => confirmMultiSelect(Boolean(event.altKey))
+      }));
+    }
+    if (!state.multiSelect && opts.recordMp4) {
+      const mp4Tag = document.createElement("span");
+      mp4Tag.className = "x-shot-hud-kbd";
+      mp4Tag.textContent = "视频录 MP4";
+      hud.appendChild(mp4Tag);
+    }
+    hud.appendChild(makeHudChip("取消", "Esc", {
+      className: "x-shot-hud-cancel",
+      onClick: () => {
+        exitSelection();
+        showToast("已取消", "info");
+      }
+    }));
+
+    showToast(hud, "selection");
   }
 
   function postColumn(article) {
@@ -498,6 +464,22 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       }
     }
     if (state.picks.size !== previousCount) showSelectionHint();
+    updatePickOrderBadges();
+  }
+
+  function updatePickOrderBadges() {
+    const connected = [];
+    for (const pick of state.picks.values()) {
+      if (pick.article?.isConnected) {
+        connected.push(pick);
+      } else if (pick.box.dataset) {
+        delete pick.box.dataset.order;
+      }
+    }
+    connected.sort((a, b) => a.article.compareDocumentPosition(b.article) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+    connected.forEach((pick, index) => {
+      pick.box.dataset.order = String(index + 1);
+    });
   }
 
   function scheduleSelectionPaint() {
@@ -510,6 +492,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function onMouseMove(event) {
+    if (event.target?.closest?.("#x-shot-toast")) {
+      state.pointer = null;
+      scheduleSelectionPaint();
+      return;
+    }
     state.pointer = { x: event.clientX, y: event.clientY };
     scheduleSelectionPaint();
   }
@@ -531,9 +518,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
     event.preventDefault();
     event.stopImmediatePropagation();
-    state.multiSelect = !state.multiSelect;
-    if (!state.multiSelect) clearPicks();
-    showSelectionHint();
+    toggleMultiSelect();
   }
 
   function onKeyDown(event) {
@@ -549,17 +534,25 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         if (lower === "b" && typeof xShotReadPost === "function") {
           event.preventDefault();
           event.stopImmediatePropagation();
-          state.captureOptions = { ...state.captureOptions, backgroundPng: !state.captureOptions?.backgroundPng };
-          showSelectionHint();
+          toggleBackgroundMode();
           return;
         }
         if (lower === "d") {
           event.preventDefault();
           event.stopImmediatePropagation();
-          const order = ["copy", "both", "download"];
-          const current = order.includes(state.captureOptions?.outputAction) ? state.captureOptions.outputAction : "copy";
-          state.captureOptions = { ...state.captureOptions, outputAction: order[(order.indexOf(current) + 1) % order.length] };
-          showSelectionHint();
+          cycleOutputAction();
+          return;
+        }
+        if (lower === "m") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          toggleHideMetrics();
+          return;
+        }
+        if (lower === "p") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          toggleCardPadding();
           return;
         }
       }
@@ -568,15 +561,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!state.picks.size || event.repeat) return;
-      refreshPicks();
-      const targets = Array.from(state.picks.values(), (pick) => pick.article);
-      if (targets.some((article) => !article)) {
-        showToast("所选帖子已离开页面，请滚回原帖或按 Esc 重新选择", "selection");
-        return;
-      }
-      targets.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
-      state.selectedArticles = targets;
-      startCapture({ ids: targets.map(getStatusId), multi: true }, { forceDownload: event.altKey });
+      confirmMultiSelect(Boolean(event.altKey));
       return;
     }
     if (event.key !== "Escape") return;
@@ -587,6 +572,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function onClick(event) {
+    if (event.target?.closest?.("#x-shot-toast")) return;
     const article = articleAtPoint(event.clientX, event.clientY);
     if (!article) return;
     event.preventDefault();
@@ -608,6 +594,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         positionBox(box, article);
         state.picks.set(key, { article, box });
       }
+      updatePickOrderBadges();
       showSelectionHint();
       return;
     }
@@ -622,27 +609,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     return { handle: match?.[1] || "", id };
   }
 
-  function startCapture(selection, { forceDownload = false } = {}) {
-    const rawAction = state.captureOptions?.outputAction || "copy";
-    const outputAction = forceDownload && rawAction === "copy" ? "both" : rawAction;
-    const filenameHint = buildFilenameHint(selection, state.selectedArticles.at(-1));
-    const configuredSelection = {
-      ...selection,
-      outputAction,
-      galleryLayout: state.captureOptions?.galleryLayout,
-      hideMetrics: Boolean(state.captureOptions?.hideMetrics),
-      cardPadding: Boolean(state.captureOptions?.cardPadding),
-      exportScale: state.captureOptions?.exportScale || "auto",
-      ...(filenameHint ? { filenameHint } : {})
-    };
-    const needsVideoRecording = state.captureOptions?.recordMp4 && !configuredSelection.multi &&
-      xShotPostMediaElements(state.selectedArticles.at(-1),
-        'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"], a[href*="/video/"]').length > 0;
-    if (state.captureOptions?.backgroundPng && !needsVideoRecording) {
-      startBackgroundCapture(configuredSelection);
-      return;
-    }
-    exitSelection();
+  function startOriginalCapture(configuredSelection, needsVideoRecording = false) {
+    if (state.selecting) exitSelection();
     showToast(needsVideoRecording ? "正在准备 MP4 录制…" : "正在准备原样截图…", "progress");
     const job = { id: crypto.randomUUID(), controller: new AbortController(), selection: configuredSelection };
     state.job = job;
@@ -661,6 +629,31 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       })
       .catch((error) => showToast(`截图失败：${error?.message || String(error)}`, "error"))
       .finally(() => restorePage(job));
+  }
+
+  function startCapture(selection, { forceDownload = false } = {}) {
+    const rawAction = state.captureOptions?.outputAction || "copy";
+    const outputAction = forceDownload && rawAction === "copy" ? "both" : rawAction;
+    const filenameHint = buildFilenameHint(selection, state.selectedArticles.at(-1));
+    const configuredSelection = {
+      ...selection,
+      outputAction,
+      galleryLayout: state.captureOptions?.galleryLayout,
+      hideMetrics: Boolean(state.captureOptions?.hideMetrics),
+      cardPadding: Boolean(state.captureOptions?.cardPadding),
+      exportScale: state.captureOptions?.exportScale || "auto",
+      downloadFormat: state.captureOptions?.downloadFormat || "png",
+      filenameTimestamp: Boolean(state.captureOptions?.filenameTimestamp),
+      ...(filenameHint ? { filenameHint } : {})
+    };
+    const needsVideoRecording = state.captureOptions?.recordMp4 && !configuredSelection.multi &&
+      xShotPostMediaElements(state.selectedArticles.at(-1),
+        'video, [data-testid="videoPlayer"], [data-testid="videoComponent"], [data-slot="post-video"], a[href*="/video/"]').length > 0;
+    if (state.captureOptions?.backgroundPng && !needsVideoRecording) {
+      startBackgroundCapture(configuredSelection);
+      return;
+    }
+    startOriginalCapture(configuredSelection, needsVideoRecording);
   }
 
   function snapshotPosts(articles, selection) {
@@ -683,29 +676,61 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     return posts;
   }
 
-  async function startBackgroundCapture(selection) {
-    exitSelection();
-    const articles = state.selectedArticles;
-    state.selectedArticles = [];
-    if (state.backgroundJob) {
-      showToast("已有后台截图正在生成", "progress");
-      return;
-    }
-    const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false };
-    state.backgroundJob = job;
-    const onBgKeyDown = (event) => {
-      if (event.key !== "Escape" || state.selecting || state.job || job.cancelled) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
+  function onBackgroundKeyDown(event) {
+    if (event.key !== "Escape" || state.selecting || state.job || !state.backgroundJobs.size) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const activeIds = Array.from(state.backgroundJobs.keys());
+    for (const job of state.backgroundJobs.values()) {
       job.cancelled = true;
-      runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: job.id }).catch(() => {});
-      job.clipboard?.reject(new Error("已取消"));
-      hideToast(document.getElementById("x-shot-toast"));
-      showToast("已取消", "info");
-    };
-    document.addEventListener("keydown", onBgKeyDown, true);
+      job.clipboard?.reject?.(new Error("已取消"));
+    }
+    if (activeIds.length) {
+      runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: activeIds[0], cancelQueued: true }).catch(() => {});
+      for (let i = 1; i < activeIds.length; i++) {
+        runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: activeIds[i] }).catch(() => {});
+      }
+    }
+    hideToast(document.getElementById("x-shot-toast"));
+    showToast("已取消", "info");
+  }
+
+  function bindBackgroundEscape() {
+    if (state.bgEscapeBound) return;
+    state.bgEscapeBound = true;
+    document.addEventListener("keydown", onBackgroundKeyDown, true);
+  }
+
+  function unbindBackgroundEscapeIfIdle() {
+    if (!state.bgEscapeBound || state.backgroundJobs.size) return;
+    state.bgEscapeBound = false;
+    document.removeEventListener("keydown", onBackgroundKeyDown, true);
+  }
+
+  async function startBackgroundCapture(selection) {
+    const articles = state.selectedArticles.slice();
+    state.selectedArticles = [];
+    exitSelection();
+    const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false };
+    state.backgroundJobs.set(job.id, job);
+    bindBackgroundEscape();
     try {
       if (typeof xShotReadPosts !== "function") throw new Error("后台截图组件未加载，请刷新 X 页面后重试");
+      // Only pre-arm clipboard write when this is the sole active background job
+      // so queued captures never race concurrent navigator.clipboard.write calls.
+      if (selection.outputAction === "download") {
+        job.clipboard = null;
+      } else if (state.backgroundJobs.size === 1) {
+        job.clipboard = prepareBackgroundClipboard();
+      } else {
+        job.clipboard = { parts: [], deferredOnly: true };
+      }
+      showToast(
+        state.backgroundJobs.size > 1
+          ? `已加入后台队列（前方还有 ${state.backgroundJobs.size - 1} 条）…`
+          : "正在后台生成截图…",
+        "progress"
+      );
       const scaleOption = Number(selection.exportScale);
       const dpr = [1, 2, 3].includes(scaleOption)
         ? scaleOption : Math.min(3, Math.max(2, window.devicePixelRatio || 2));
@@ -718,18 +743,38 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         dpr,
         posts: snapshotPosts(articles, selection)
       };
-      job.clipboard = selection.outputAction === "download" ? null : prepareBackgroundClipboard();
-      showToast("正在后台生成截图…", "progress");
       const result = await runtime.sendMessage({
         type: "X_SHOT_SELECTION", jobId: job.id, selection, snapshot, copyInPage: Boolean(job.clipboard)
       });
       if (!result?.ok && !job.cancelled) throw new Error(result?.error || "后台没有返回结果");
     } catch (error) {
-      if (!job.cancelled) showToast(`截图失败：${error?.message || String(error)}`, "error");
+      if (!job.cancelled) {
+        if (state.pendingClipboard?.jobId === job.id) {
+          showPendingCopy(`下载失败：${error.message}`);
+          return;
+        }
+        const canRetryOriginal = articles.length > 0 && articles.every((article) => article?.isConnected);
+        showToast(
+          `截图失败：${error?.message || String(error)}`,
+          "error",
+          canRetryOriginal
+            ? {
+              action: {
+                label: "原样截图重试",
+                onClick: () => {
+                  if (state.job || state.selecting) return;
+                  state.selectedArticles = articles;
+                  startOriginalCapture(selection, false);
+                }
+              }
+            }
+            : undefined
+        );
+      }
     } finally {
-      document.removeEventListener("keydown", onBgKeyDown, true);
-      job.clipboard?.reject(new Error("后台截图已结束"));
-      state.backgroundJob = null;
+      job.clipboard?.reject?.(new Error("后台截图已结束"));
+      state.backgroundJobs.delete(job.id);
+      unbindBackgroundEscapeIfIdle();
     }
   }
 
@@ -748,9 +793,57 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     return { parts: [], resolve, reject, written };
   }
 
+  function clearPendingClipboard() {
+    if (state.pendingClipboard?.timer != null) {
+      clearTimeout(state.pendingClipboard.timer);
+    }
+    state.pendingClipboard = null;
+  }
+
+  function offerDeferredClipboardCopy(blob, jobId) {
+    clearPendingClipboard();
+    const timer = setTimeout(() => {
+      if (state.pendingClipboard?.jobId !== jobId) return;
+      clearPendingClipboard();
+      const toast = document.getElementById("x-shot-toast");
+      if (toast?.dataset.copyJob === jobId && toast.classList.contains("visible")) {
+        showToast("待复制的截图已过期，请重新截图", "info");
+      }
+    }, 120_000);
+    timer?.unref?.();
+    state.pendingClipboard = { blob, timer, jobId };
+    showPendingCopy("截图已生成，请点击复制到剪贴板");
+  }
+
+  function showPendingCopy(text) {
+    const jobId = state.pendingClipboard.jobId;
+    showToast(text, "info", {
+      copyJob: jobId,
+      persist: true,
+      action: {
+        label: "点此复制",
+        onClick: async () => {
+          const pending = state.pendingClipboard;
+          if (pending?.jobId !== jobId) return;
+          try {
+            if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") {
+              throw new Error("当前浏览器不支持写入 PNG 剪贴板");
+            }
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": pending.blob })]);
+            if (state.pendingClipboard !== pending) return;
+            clearPendingClipboard();
+            showToast("已复制到剪贴板", "success");
+          } catch (error) {
+            if (state.pendingClipboard === pending) showPendingCopy(`复制失败：${error?.message || String(error)}`);
+          }
+        }
+      }
+    });
+  }
+
   async function receiveBackgroundPng(message) {
-    const job = state.backgroundJob;
-    if (!job || job.id !== message.jobId || !job.clipboard) throw new Error("原标签页已刷新，请重新截图");
+    const job = state.backgroundJobs.get(message.jobId);
+    if (!job || !job.clipboard) throw new Error("原标签页已刷新，请重新截图");
     const clipboard = job.clipboard;
     let bytes;
     if (typeof Uint8Array.fromBase64 === "function") {
@@ -762,9 +855,28 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
     clipboard.parts.push(bytes);
     if (!message.last) return { ok: true };
-    clipboard.resolve(new Blob(clipboard.parts, { type: "image/png" }));
+    const blob = new Blob(clipboard.parts, { type: "image/png" });
     clipboard.parts.length = 0;
-    return clipboard.written;
+
+    let writeResult = { ok: false };
+    if (typeof clipboard.resolve === "function") {
+      clipboard.resolve(blob);
+      writeResult = (await clipboard.written) || { ok: false };
+      if (writeResult.ok) return { ok: true };
+    }
+
+    const hasFocus = typeof document.hasFocus !== "function" || document.hasFocus();
+    if (hasFocus && typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function") {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        return { ok: true };
+      } catch (error) {
+        writeResult = { ok: false, error: error?.message || String(error) };
+      }
+    }
+
+    offerDeferredClipboardCopy(blob, job.id);
+    return { ok: true, deferredCopy: true, error: writeResult.error };
   }
 
   async function triggerPageDownload({ dataUrl, filename = "x-post.png" }) {
@@ -787,34 +899,40 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const signal = AbortSignal.timeout(30000);
     const posts = [];
     let anchor = postId;
-    for (let attempt = 0; attempt < 14; attempt++) {
-      signal.throwIfAborted();
-      const articles = selectablePosts(postColumn());
-      const index = articles.findIndex((article) => getStatusId(article) === anchor);
-      if (index < 0 && !attempt) return null;
-      if (index >= 0) {
-        const items = includeParents ? articles.slice(0, index + (posts.length ? 0 : 1)) : [articles[index]];
-        const resolved = [];
-        // Image readiness is read-only. Expansion and scrolling must stay sequential.
-        if (typeof xShotWaitForCardImages === "function") {
-          await Promise.all(items.map((article) => xShotWaitForCardImages(article, signal, 1500)));
+    const batch = typeof xShotCreateSnapshotBatch === "function" ? xShotCreateSnapshotBatch() : null;
+    const sharedOptions = batch ? { ...options, batch } : options;
+    try {
+      for (let attempt = 0; attempt < 14; attempt++) {
+        signal.throwIfAborted();
+        const articles = selectablePosts(postColumn());
+        const index = articles.findIndex((article) => getStatusId(article) === anchor);
+        if (index < 0 && !attempt) return null;
+        if (index >= 0) {
+          const items = includeParents ? articles.slice(0, index + (posts.length ? 0 : 1)) : [articles[index]];
+          const resolved = [];
+          // Image readiness is read-only. Expansion and scrolling must stay sequential.
+          if (typeof xShotWaitForCardImages === "function") {
+            await Promise.all(items.map((article) => xShotWaitForCardImages(article, signal, 1500)));
+          }
+          for (const article of items) {
+            const post = xShotReadPost(article, sharedOptions);
+            resolved.push(post.needsLoad ? await xShotLoadPost(article, signal, sharedOptions) : post);
+          }
+          posts.unshift(...resolved);
+          if (!includeParents || (posts.length >= 2 && !posts[0].reply)) return posts;
+          anchor = posts[0].id;
         }
-        for (const article of items) {
-          const post = xShotReadPost(article, options);
-          resolved.push(post.needsLoad ? await xShotLoadPost(article, signal, options) : post);
+        if (window.scrollY === 0) {
+          if (!attempt) return null; // X may still be populating the thread above the focal post.
+          break;
         }
-        posts.unshift(...resolved);
-        if (!includeParents || (posts.length >= 2 && !posts[0].reply)) return posts;
-        anchor = posts[0].id;
+        window.scrollTo({ top: Math.max(0, window.scrollY - innerHeight * 0.65), behavior: "instant" });
+        await new Promise((resolve) => setTimeout(resolve, 250));
       }
-      if (window.scrollY === 0) {
-        if (!attempt) return null; // X may still be populating the thread above the focal post.
-        break;
-      }
-      window.scrollTo({ top: Math.max(0, window.scrollY - innerHeight * 0.65), behavior: "instant" });
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
+    } finally {
+      batch?.dispose();
     }
-    throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
   }
 
   function onVisibilityChange() {
@@ -1395,15 +1513,16 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const processedScrollers = new Set();
     const processedBlocks = new Set();
     for (const article of articles) {
-      const mediaItems = xShotPostMediaElements(article, 'a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"], video');
+      const mediaItems = xShotPostMediaElements(article, 'a[href*="/photo/"], a[href*="/photo/"] img, img[src*="pbs.twimg.com/media"], video');
       for (const item of mediaItems) {
         const scroller = findHorizontalScroller(item, article);
         if (!scroller) {
-          const link = item.closest('a[href*="/photo/1"]');
-          if (layout !== "original" && link && !processedBlocks.has(link.parentElement) &&
-              typeof xShotLargePhotoGrid === "function") {
+          const link = xShotComposedClosest(item, 'a[href*="/photo/1"]');
+          if (layout !== "original" && link && typeof xShotLargePhotoGrid === "function") {
+            const grid = xShotLargePhotoGridTarget(link);
+            if (!grid || processedBlocks.has(grid)) continue;
             const items = xShotLargePhotoGrid(link);
-            if (items) await insertGallery(link.parentElement, items);
+            if (items) await insertGallery(grid, items);
           }
           continue;
         }
@@ -1412,14 +1531,18 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
         const originalScrollLeft = scroller.scrollLeft;
         state.originalMediaScrolls.push({ element: scroller, left: originalScrollLeft });
-        const mounted = xShotReadMountedCarousel(scroller, getStatusId(article));
+        const mediaRoot = xShotComposedClosest(scroller, "article") || article;
+        const mediaPostId = getStatusId(mediaRoot) ||
+          xShotStatusId(xShotComposedClosest(mediaRoot, "[data-href]")?.getAttribute("data-href")) ||
+          getStatusId(article);
+        const mounted = xShotReadMountedCarousel(scroller, mediaPostId);
         const items = mounted || await collectCarouselImages(scroller, signal);
         signal.throwIfAborted();
         if (!mounted) scroller.scrollLeft = originalScrollLeft;
         if (items.length < 2 && !scroller.querySelector("video")) continue;
         if (!items.length) continue;
 
-        const mediaBlock = xShotCarouselMediaBlock(scroller, article);
+        const mediaBlock = xShotCarouselMediaBlock(scroller, mediaRoot);
         if (!mediaBlock || processedBlocks.has(mediaBlock)) continue;
         await insertGallery(mediaBlock, items);
       }
@@ -1451,51 +1574,62 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function findHorizontalScroller(mediaElement, article) {
-    let node = mediaElement.parentElement;
-    while (node && node !== article) {
-      if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 4) {
-        const style = getComputedStyle(node);
-        if (["auto", "scroll", "hidden"].includes(style.overflowX)) return node;
-      }
-      node = node.parentElement;
-    }
-    return null;
+    return xShotHorizontalScroller(mediaElement, article);
   }
 
   async function collectCarouselImages(scroller, signal) {
     const collected = new Map();
-    const collectVisible = () => {
-      for (const image of scroller.querySelectorAll("img")) {
-        const src = image.currentSrc || image.src;
-        const photoLink = image.closest('a[href*="/photo/"]');
+    const collectVisible = (direction) => {
+      const bounds = scroller.getBoundingClientRect();
+      let bestOverlap = 0;
+      let visibleAsset = false;
+      for (const image of xShotDeepQueryAll(scroller, "img")) {
+        const src = image.currentSrc || image.getAttribute("src") || image.src;
+        let photoLink = xShotComposedClosest(image, 'a[href*="/photo/"]');
+        if (!photoLink) {
+          for (let parent = xShotComposedParent(image); parent && parent !== scroller; parent = xShotComposedParent(parent)) {
+            const links = parent.querySelectorAll?.('a[href*="/photo/"]') || [];
+            if (links.length === 1) {
+              photoLink = links[0];
+              break;
+            }
+            if (links.length > 1) break;
+          }
+        }
         if (!src || (!photoLink && !/pbs\.twimg\.com\/media\//i.test(src))) continue;
         const key = xShotNormalizeMediaKey(src);
+        const node = photoLink || image;
+        const rect = node.getBoundingClientRect();
+        const offset = direction > 0 ? rect.left - bounds.left : bounds.right - rect.right;
+        const position = Math.round(direction * scroller.scrollLeft + offset);
         if (!collected.has(key)) {
           collected.set(key, {
             src,
             alt: image.alt || "帖子图片",
             width: image.naturalWidth || image.width,
-            height: image.naturalHeight || image.height
+            height: image.naturalHeight || image.height,
+            position
           });
         }
+        const overlap = Math.min(rect.right, bounds.right) - Math.max(rect.left, bounds.left);
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          visibleAsset = Boolean(src);
+        }
       }
+      return visibleAsset;
     };
 
-    const step = Math.max(1, Math.floor(scroller.clientWidth * 0.8));
-    let position = 0;
-    for (let pass = 0; pass < 30; pass += 1) {
-      scroller.scrollTo({ left: position, behavior: "instant" });
-      await animationFrames(2, signal);
-      signal.throwIfAborted();
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      signal.throwIfAborted();
-      collectVisible();
-
-      const maximum = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-      if (position >= maximum - 1) return Array.from(collected.values());
-      position = Math.min(maximum, position + step);
-    }
-    throw new Error("横向图库过长，无法完整截取");
+    const { reachedEnd, passedLimit } = await xShotScanCarouselTrack(scroller, collectVisible, {
+      deadline: performance.now() + 8000,
+      stepRatio: 0.85,
+      maxPasses: 30,
+      stepWaitMs: 600,
+      signal
+    });
+    if (passedLimit) throw new Error("横向图库过长，无法完整截取");
+    if (!reachedEnd) throw new Error("横向图库未加载完整，请稍后重试");
+    return Array.from(collected.values()).sort((a, b) => a.position - b.position);
   }
 
   function buildMediaGallery(items, layout) {
@@ -1533,7 +1667,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     // Wait for offscreen lazy images when their segment enters the viewport.
     // Eager images also settle layout during preparation; hidden gallery
     // originals never contribute to either the layout or the current frame.
-    const images = state.selectedArticles.flatMap((article) => Array.from(article.querySelectorAll("img")))
+    const images = state.selectedArticles.flatMap((article) => xShotDeepQueryAll(article, "img"))
       .filter((image) => {
         const rect = image.getBoundingClientRect();
         if (!image.getClientRects().length) return false;
@@ -1576,37 +1710,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   async function waitForImageElements(images, timeout, signal) {
-    signal.throwIfAborted();
-    const pending = images.filter((image) => !image.complete);
-    if (pending.length) {
-      await new Promise((resolve, reject) => {
-        const remaining = new Set(pending);
-        const timer = setTimeout(done, timeout);
-        function done() {
-          clearTimeout(timer);
-          signal.removeEventListener("abort", done);
-          for (const image of pending) {
-            image.removeEventListener("load", loaded);
-            image.removeEventListener("error", loaded);
-          }
-          if (signal.aborted) reject(signal.reason);
-          else resolve();
-        }
-        function loaded(event) {
-          remaining.delete(event.target);
-          if (!remaining.size) done();
-        }
-        signal.addEventListener("abort", done, { once: true });
-        for (const image of pending) {
-          image.addEventListener("load", loaded);
-          image.addEventListener("error", loaded);
-        }
-      });
-    }
-    if (images.some((image) => !image.complete || !image.naturalWidth)) {
-      throw new Error("帖子图片未完整加载，请等待图片显示后重试");
-    }
-    return pending.length > 0;
+    return xShotWaitForImageElements(images, timeout, signal, { requireLoaded: true });
   }
 
   function animationFrames(count, signal) {
@@ -1742,6 +1846,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       });
       toast.addEventListener("pointerdown", (event) => {
         if (event.button > 0 || !toast.classList.contains("visible") || !isDismissibleToast(toast.dataset.kind)) return;
+        if (event.target?.closest?.("button")) return;
         pauseToastTimer();
         toast.classList.remove("x-shot-toast-snapback");
         state.toastSwipe = { pointerId: event.pointerId, startY: event.clientY, startTime: performance.now(), dy: 0 };
@@ -1826,22 +1931,42 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     if (!animating) hidePopoverSafe(toast);
   }
 
-  function showToast(text, kind = "info") {
+  function showToast(content, kind = "info", { action, persist = false, copyJob = "" } = {}) {
     const toast = ensureToast();
+    toast.dataset.copyJob = copyJob;
     const changedKind = toast.dataset.kind !== kind;
     toast.dataset.kind = kind;
 
-    let textEl = toast.querySelector(".x-shot-toast-text");
-    if (changedKind || !textEl) {
-      const children = [];
-      const icon = buildToastIcon(kind);
-      if (icon) children.push(icon);
-      textEl = document.createElement("span");
-      textEl.className = "x-shot-toast-text";
-      children.push(textEl);
-      toast.replaceChildren(...children);
+    const isElementContent = typeof content === "object" && content !== null;
+    if (isElementContent) {
+      toast.replaceChildren(content);
+    } else {
+      let textEl = toast.querySelector(".x-shot-toast-text");
+      const existingAction = toast.querySelector(".x-shot-toast-action");
+      if (changedKind || !textEl || Boolean(existingAction) !== Boolean(action) || action) {
+        const children = [];
+        const icon = buildToastIcon(kind);
+        if (icon) children.push(icon);
+        textEl = document.createElement("span");
+        textEl.className = "x-shot-toast-text";
+        children.push(textEl);
+        if (action?.label && typeof action.onClick === "function") {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "x-shot-toast-action";
+          btn.textContent = action.label;
+          btn.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            hideToast(toast);
+            action.onClick();
+          });
+          children.push(btn);
+        }
+        toast.replaceChildren(...children);
+      }
+      textEl.textContent = content;
     }
-    textEl.textContent = text;
 
     toast.classList.remove(
       "x-shot-toast-leaving",
@@ -1863,7 +1988,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
     clearTimeout(state.toastTimer);
     state.toastTimer = null;
-    state.toastRemaining = isDismissibleToast(kind) ? (kind === "error" ? 12000 : 4000) : 0;
+    state.toastRemaining = (!persist && isDismissibleToast(kind)) ? (kind === "error" ? 12000 : 4000) : 0;
     resumeToastTimer(toast);
   }
 })();

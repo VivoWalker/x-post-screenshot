@@ -1,0 +1,16 @@
+{
+  "name": "x-post-screenshot",
+  "version": "0.9.5",
+  "private": true,
+  "description": "Chrome and Firefox MV3 extension for capturing X/Twitter posts as PNG/WebP/JPEG or MP4.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "build:firefox": "node build-firefox.js",
+    "pack": "node scripts/pack.js",
+    "pack:check": "node scripts/pack.js --check"
+  }
+}

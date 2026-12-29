@@ -162,13 +162,19 @@ test("scroll frame intervals cover each generated region once and preserve regio
 
 test("frame boundaries are contiguous and page is restored after repeated captures", async () => {
   const f = fixture();
+  let offscreenCreates = 0;
+  const origCreate = f.chrome.offscreen.createDocument;
+  f.chrome.offscreen.createDocument = async (...args) => { offscreenCreates += 1; return origCreate(...args); };
   for (const id of ["first", "second"]) {
     assert.equal((await f.start(id)).ok, true);
     const frames = f.trace.filter((m) => m.jobId === id && m.type === "X_SHOT_FRAME");
     assert.deepEqual(frames.map((m) => [m.frame.contentTop, m.frame.contentBottom]), [[0, 120], [120, 222], [222, 240]]);
-    assert.equal(f.chrome.offscreen.open, false);
-    assert.equal(f.trace.at(-1).type, "X_SHOT_RESTORE");
+    assert.equal(f.chrome.offscreen.open, true);
+    assert.ok(f.trace.some((m) => m.jobId === id && m.type === "X_SHOT_RESTORE"));
   }
+  // Consecutive pure-PNG captures reuse the warm Offscreen document instead of recreating it.
+  assert.equal(offscreenCreates, 1);
+  assert.ok(f.trace.some((m) => m.type === "X_SHOT_RELEASE"));
 });
 
 for (const [name, invalidate] of Object.entries({
@@ -318,7 +324,8 @@ for (const support of ["absent", "rejects"]) {
     assert.deepEqual(chunks.map(({ last }) => last), chunks.map((_, index) => index === chunks.length - 1));
     assert.deepEqual(Buffer.concat(chunks.map(({ data }) => Buffer.from(data, "base64"))), Buffer.from(bytes));
     assert.ok(!f.trace.some(({ type }) => ["X_SHOT_PREPARE", "X_SHOT_SCROLL", "X_SHOT_RESTORE"].includes(type)));
-    assert.equal(f.chrome.offscreen.open, false);
+    assert.equal(f.chrome.offscreen.open, true);
+    assert.ok(f.trace.some(({ type }) => type === "X_SHOT_RELEASE"));
   });
 }
 
@@ -433,15 +440,20 @@ test("enabled MP4 encoder failure interrupts pending playback and restores the t
   assert.equal(f.chrome.offscreen.open, false);
 });
 
-test("download completion and interruption both remove listeners", async () => {
+test("download completion and interruption both remove listeners and use parameterized format label", async () => {
   const f = fixture();
   const changed = event();
   f.chrome.downloads = { onChanged: changed, search: async () => [{ state: "in_progress" }] };
-  for (const state of ["complete", "interrupted"]) {
-    const waiting = vm.runInContext("waitForDownload(42)", f.context);
+  for (const [state, label, expected] of [
+    ["complete", "PNG", null],
+    ["interrupted", "PNG", /PNG 下载中断/],
+    ["interrupted", "WebP", /WebP 下载中断/],
+    ["interrupted", "MP4", /MP4 下载中断/]
+  ]) {
+    const waiting = vm.runInContext(`waitForDownload(42, ${JSON.stringify(label)})`, f.context);
     changed.fire({ id: 42, state: { current: state } });
     if (state === "complete") await waiting;
-    else await assert.rejects(waiting, /中断/);
+    else await assert.rejects(waiting, expected);
     assert.equal(changed.listeners.size, 0);
   }
 });
@@ -670,7 +682,7 @@ test("offscreen document starts alongside X_SHOT_PREPARE and closes when prepare
   assert.equal((await f.start()).ok, true);
   assert.equal(resolvePrepare !== undefined, true);
   assert.equal(offscreenCreatedBeforePrepareDone, true);
-  assert.equal(f.chrome.offscreen.open, false);
+  assert.equal(f.chrome.offscreen.open, true);
 
   const failed = fixture();
   const failPage = failed.chrome.tabs.sendMessage;
@@ -720,6 +732,7 @@ test("xShotNormalizeMediaKey ignores query parameter order when removing name", 
     crypto: { randomUUID: () => "k" },
     Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
   });
+  vm.runInContext(source("dom-shared.js"), ctx);
   vm.runInContext(source("content.js"), ctx);
   assert.equal(
     ctx.xShotNormalizeMediaKey("https://pbs.twimg.com/media/abc.jpg?name=small&format=jpg"),
@@ -831,7 +844,7 @@ test("PNG outputAction supports download-only, both, and page fallback without c
   assert.equal(pageDlMsg.filename, "X-Post-Screenshot/x-bob-99.png");
 });
 
-test("chromeSelectionOptions returns outputAction, hideMetrics, cardPadding, and exportScale", async () => {
+test("chromeSelectionOptions returns all capture, layout, format, and filename options", async () => {
   const f = fixture({
     backgroundPng: false,
     mp4Enabled: true,
@@ -839,7 +852,9 @@ test("chromeSelectionOptions returns outputAction, hideMetrics, cardPadding, and
     hideMetrics: true,
     cardPadding: true,
     galleryLayout: "original",
-    exportScale: "1"
+    exportScale: "1",
+    downloadFormat: "webp",
+    filenameTimestamp: true
   });
   const opts = await f.context.chromeSelectionOptions();
   assert.deepEqual({ ...opts }, {
@@ -849,17 +864,19 @@ test("chromeSelectionOptions returns outputAction, hideMetrics, cardPadding, and
     hideMetrics: true,
     cardPadding: true,
     galleryLayout: "original",
-    exportScale: "1"
+    exportScale: "1",
+    downloadFormat: "webp",
+    filenameTimestamp: true
   });
 });
 
-test("Firefox background PNG path completes snapshot, copies via browser.clipboard, and downloads", async () => {
+test("Firefox background PNG path completes snapshot, copies via browser.clipboard, and downloads accurately", async () => {
   const notices = [];
   const pageMessages = [];
   const clipboardWrites = [];
   const ctx = vm.createContext({
     browser: {
-      storage: { local: { get: async () => ({ hideMetrics: true, outputAction: "both" }) } },
+      storage: { local: { get: async () => ({ hideMetrics: true, outputAction: "both", downloadFormat: "webp", filenameTimestamp: true }) } },
       clipboard: { async setImageData(buf, fmt) { clipboardWrites.push({ len: buf.byteLength, fmt }); } }
     },
     fetch, btoa, Blob,
@@ -876,6 +893,8 @@ test("Firefox background PNG path completes snapshot, copies via browser.clipboa
   assert.equal(opts.recordMp4, false);
   assert.equal(opts.hideMetrics, true);
   assert.equal(opts.outputAction, "both");
+  assert.equal(opts.downloadFormat, "webp");
+  assert.equal(opts.filenameTimestamp, true);
 
   await ctx.run({
     id: "ff-1", tabId: 3, independent: true,
@@ -886,7 +905,8 @@ test("Firefox background PNG path completes snapshot, copies via browser.clipboa
 
   assert.deepEqual(clipboardWrites, [{ len: 4, fmt: "png" }]);
   assert.deepEqual(pageMessages, [{ type: "X_SHOT_DOWNLOAD", dataUrl: "data:image/png;base64,AQIDBA==", filename: "X-Post-Screenshot/x-ff-12.png" }]);
-  assert.deepEqual(notices.map((m) => ({ ...m })), [{ wantsCopy: true, wantsDownload: true, filename: "X-Post-Screenshot/x-ff-12.png" }]);
+  // Page download fallback reports basename (no fake X-Post-Screenshot/ subfolder).
+  assert.deepEqual(notices.map((m) => ({ ...m })), [{ wantsCopy: true, wantsDownload: true, filename: "x-ff-12.png", downloadConfirmed: false, formatLabel: "PNG" }]);
 });
 
 test("Chrome optional permissions gate MP4 and native downloads.download cleanly", async () => {
@@ -1112,4 +1132,457 @@ test("blobToDataUrl fallback encodes multi-chunk binary with and without Uint8Ar
   vm.runInContext(source("capture-controller.js"), nativeCtx);
   assert.equal(await nativeCtx.blobToDataUrl(blob), expected);
   assert.equal(usedToBase64, true);
+});
+
+test("Offscreen document is reused across consecutive background PNGs and closes after idle TTL", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture();
+  let creates = 0;
+  let closes = 0;
+  f.chrome.offscreen.createDocument = async () => { creates += 1; f.chrome.offscreen.open = true; };
+  f.chrome.offscreen.closeDocument = async () => { closes += 1; f.chrome.offscreen.open = false; };
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (m) => {
+    const res = await send(m);
+    if (m.type === "X_SHOT_RENDER_POSTS") return { ok: true, blobUrl: "blob://reuse", width: 100, height: 100 };
+    return res;
+  };
+  Object.assign(f.context, {
+    navigator: { clipboard: { write: async () => {} } },
+    ClipboardItem: class {},
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" }) })
+  });
+
+  const runBg = (jobId) => f.send("X_SHOT_SELECTION", jobId, {
+    selection: { ids: ["1"] },
+    snapshot: { posts: [{ id: "1", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+
+  assert.equal((await runBg("reuse-1")).ok, true);
+  assert.equal(creates, 1);
+  assert.equal(closes, 0);
+  assert.equal(f.chrome.offscreen.open, true);
+
+  // Second capture within idle window reuses the warm Offscreen document.
+  t.mock.timers.tick(10_000);
+  assert.equal((await runBg("reuse-2")).ok, true);
+  assert.equal(creates, 1);
+  assert.equal(closes, 0);
+
+  // After idle TTL (45s), Offscreen closes automatically.
+  t.mock.timers.tick(45_000);
+  await new Promise(setImmediate);
+  assert.equal(closes, 1);
+  assert.equal(f.chrome.offscreen.open, false);
+});
+
+test("background PNG FIFO queue drains consecutive captures in order and cancels queued jobs on Esc", async () => {
+  const f = fixture();
+  const startedOrder = [];
+  let releaseFirst;
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (m) => {
+    f.trace.push(m);
+    if (m.type === "X_SHOT_RENDER_POSTS") {
+      startedOrder.push(m.jobId);
+      if (m.jobId === "q-1") {
+        await new Promise((resolve) => { releaseFirst = resolve; });
+      }
+      return { ok: true, blobUrl: `blob://${m.jobId}`, width: 100, height: 100 };
+    }
+    return send(m);
+  };
+  Object.assign(f.context, {
+    navigator: { clipboard: { write: async () => {} } },
+    ClipboardItem: class {},
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" }) })
+  });
+
+  const submit = (jobId) => f.send("X_SHOT_SELECTION", jobId, {
+    selection: { ids: [jobId] },
+    snapshot: { posts: [{ id: jobId, text: jobId, needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+
+  const p1 = submit("q-1");
+  await new Promise(setImmediate);
+  const p2 = submit("q-2");
+  const p3 = submit("q-3");
+  // Cancel q-3 while queued; q-2 should still run after q-1 finishes.
+  const cancelQ3 = await f.send("X_SHOT_CANCEL", "q-3");
+  assert.equal(cancelQ3.ok, true);
+  const r3 = await p3;
+  assert.equal(r3.ok, false);
+  assert.match(r3.error, /取消/);
+
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.deepEqual(startedOrder, ["q-1", "q-2"]);
+});
+
+test("on-demand content script injection covers both selection mode and background work tabs", async () => {
+  const f = fixture();
+  const executed = [];
+  const insertedCss = [];
+  const injectedTabs = new Set();
+  f.chrome.scripting = {
+    executeScript: async ({ target, files }) => { executed.push({ tabId: target.tabId, files }); injectedTabs.add(target.tabId); },
+    insertCSS: async ({ target, files }) => { insertedCss.push({ tabId: target.tabId, files }); }
+  };
+  f.chrome.tabs.create = async () => ({ id: 19 });
+  f.chrome.tabs.remove = async () => {};
+  f.chrome.tabs.sendMessage = async (id, msg) => {
+    if (!injectedTabs.has(id)) throw new Error("Could not establish connection. Receiving end does not exist.");
+    f.trace.push({ tabId: id, ...msg });
+    if (msg.type === "X_SHOT_READ_WORK_POST") {
+      return { ok: true, posts: [{ id: "777", text: "loaded", needsLoad: false }] };
+    }
+    return { ok: true };
+  };
+
+  await f.context.enterSelectionMode({ id: 3, url: "https://x.com/home" }, f.context.chromeSelectionOptions);
+  assert.deepEqual(
+    { tabId: executed[0].tabId, files: [...executed[0].files] },
+    { tabId: 3, files: ["dom-shared.js", "post-snapshot.js", "content.js"] }
+  );
+  assert.deepEqual(
+    { tabId: insertedCss[0].tabId, files: [...insertedCss[0].files] },
+    { tabId: 3, files: ["content.css"] }
+  );
+
+  const workJob = { id: "w1", tabId: 3, windowId: 8, url: "https://x.com/home", step: (fn) => fn() };
+  const posts = await f.context.readPostInWorkTab(workJob, "777", false, {});
+  assert.equal(posts[0].id, "777");
+  assert.deepEqual(
+    { tabId: executed[1].tabId, files: [...executed[1].files] },
+    { tabId: 19, files: ["dom-shared.js", "post-snapshot.js", "content.js"] }
+  );
+  // Work tab skips CSS injection.
+  assert.equal(insertedCss.length, 1);
+});
+
+test("buildPngFilename supports downloadFormat extensions, optional timestamp, and accurate fallback display paths", async () => {
+  const ctx = vm.createContext({ chrome: {} });
+  vm.runInContext(source("capture-controller.js"), ctx);
+  const fixedDate = new Date(2026, 11, 27, 22, 35, 9);
+
+  assert.equal(
+    ctx.buildPngFilename({ downloadFormat: "webp" }, { posts: [{ handle: "@alice", id: "42" }] }, fixedDate),
+    "X-Post-Screenshot/x-alice-42.webp"
+  );
+  assert.equal(
+    ctx.buildPngFilename({ downloadFormat: "jpeg", filenameTimestamp: true }, { posts: [{ handle: "@alice", id: "42" }] }, fixedDate),
+    "X-Post-Screenshot/20261227-223509-x-alice-42.jpg"
+  );
+  assert.equal(ctx.downloadDisplayPath("X-Post-Screenshot/x-alice-42.png", true), "X-Post-Screenshot/x-alice-42.png");
+  assert.equal(ctx.downloadDisplayPath("X-Post-Screenshot/x-alice-42.png", false), "x-alice-42.png");
+});
+
+test("Firefox native downloads permission saves to X-Post-Screenshot subfolder and reports full path", async () => {
+  const notices = [];
+  const downloads = [];
+  const changed = event();
+  const revoked = [];
+  const ctx = vm.createContext({
+    browser: {
+      storage: { local: { get: async () => ({ outputAction: "download", downloadFormat: "webp" }) } },
+      permissions: { contains: async ({ permissions }) => permissions.includes("downloads") },
+      downloads: {
+        onChanged: changed,
+        search: async () => [{ state: "complete" }],
+        download: async (opts) => { downloads.push(opts); return 55; }
+      }
+    },
+    URL: { createObjectURL: () => "blob://ff-dl", revokeObjectURL(url) { revoked.push(url); } },
+    Blob, setTimeout, clearTimeout,
+    completePostSnapshot: async (_job, _sel, snap) => snap,
+    xShotRenderPostSnapshot: async () => ({
+      ok: true,
+      blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/webp" }),
+      width: 100,
+      height: 100
+    }),
+    hasOptionalPermission: async () => true,
+    waitForDownload: async () => {},
+    downloadDisplayPath: (fn, native) => native ? fn : fn.split("/").pop(),
+    formatDownloadMeta: (f) => f === "webp" ? { format: "webp", mimeType: "image/webp", ext: "webp", label: "WebP", quality: 0.92 } : { format: "png", mimeType: "image/png", ext: "png", label: "PNG" },
+    buildPngFilename: () => "X-Post-Screenshot/x-ff-88.webp",
+    notifyPngReady: (_id, _res, meta) => notices.push(meta),
+    installCaptureController: (run) => { ctx.run = run; }
+  });
+  vm.runInContext(source("firefox-background.js"), ctx);
+  await ctx.run({
+    id: "ff-dl", tabId: 3, independent: true,
+    controller: new AbortController(),
+    step: (fn) => fn(),
+    page: async () => { throw new Error("should not fall back to page download"); }
+  }, { ids: ["88"], outputAction: "download", downloadFormat: "webp" }, { posts: [{ id: "88", text: "hi" }] });
+
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].filename, "X-Post-Screenshot/x-ff-88.webp");
+  assert.deepEqual(revoked, ["blob://ff-dl"]);
+  assert.deepEqual(notices.map((m) => ({ ...m })), [{
+    wantsCopy: false, wantsDownload: true, filename: "X-Post-Screenshot/x-ff-88.webp", downloadConfirmed: true, formatLabel: "WebP"
+  }]);
+});
+
+test("X_SHOT_START_CAPTURE launches selection mode from extension popup only and rejects content scripts", async () => {
+  const f = fixture();
+  const popupSender = { url: "chrome-extension://test/options.html" };
+  const tabRes = await f.send("X_SHOT_START_CAPTURE", undefined, { tab: { id: 3, url: "https://x.com/home" } }, popupSender);
+  assert.deepEqual({ ...tabRes }, { ok: true, started: true, tabId: 3 });
+  assert.ok(f.trace.some((m) => m.type === "X_SHOT_ENTER"));
+
+  const unsupportedRes = await f.send("X_SHOT_START_CAPTURE", undefined, { tab: { id: 9, url: "https://example.com/" } }, popupSender);
+  assert.deepEqual({ ...unsupportedRes }, { ok: true, started: false, reason: "unsupported" });
+
+  const forgedRes = await f.send("X_SHOT_START_CAPTURE", undefined, { tab: { id: 3, url: "https://x.com/home" } }, { tab: { id: 3 } });
+  assert.equal(forgedRes.ok, false);
+  assert.match(forgedRes.error, /仅支持从扩展弹窗启动/);
+});
+
+test("permissions.onAdded applies unexpired pending permission settings and clears expired or unsatisfied intents", async () => {
+  const session = {};
+  const localData = {};
+  const f = fixture(localData, session);
+  const added = event();
+  const granted = new Set();
+  f.chrome.runtime.getManifest = () => ({ permissions: ["storage"], optional_permissions: ["tabCapture", "downloads"] });
+  f.chrome.permissions = {
+    onAdded: added,
+    contains: async ({ permissions }) => permissions.every((p) => granted.has(p))
+  };
+  f.chrome.storage.local.set = async (fields) => { Object.assign(localData, fields); };
+  f.chrome.storage.local.remove = async (key) => { delete localData[key]; };
+
+  // Re-run controller install with permissions.onAdded present (extensionApi is already loaded in fixture)
+  vm.runInContext("installCaptureController(async () => {})", f.context);
+
+  // Unsatisfied intent remains until all needed permissions are granted
+  session.xShotPendingPermissionSetting = {
+    key: "mp4Enabled",
+    value: true,
+    needed: ["tabCapture", "downloads"],
+    expiresAt: Date.now() + 60_000
+  };
+  granted.add("tabCapture");
+  added.fire({ permissions: ["tabCapture"] });
+  await new Promise(setImmediate);
+  assert.equal(localData.mp4Enabled, undefined);
+  assert.ok(session.xShotPendingPermissionSetting);
+
+  // Once both permissions are added, setting is persisted and intent cleared
+  granted.add("downloads");
+  added.fire({ permissions: ["downloads"] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(localData.mp4Enabled, true);
+  assert.equal(session.xShotPendingPermissionSetting, undefined);
+
+  // Expired intent is dropped without writing setting
+  localData.mp4Enabled = false;
+  session.xShotPendingPermissionSetting = {
+    key: "mp4Enabled",
+    value: true,
+    needed: ["tabCapture", "downloads"],
+    expiresAt: Date.now() - 1
+  };
+  added.fire({ permissions: ["downloads"] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(localData.mp4Enabled, false);
+  assert.equal(session.xShotPendingPermissionSetting, undefined);
+});
+
+test("readPostInWorkTab re-injects after /i/web/status redirect and avoids reinjecting while SPA mounts", async () => {
+  const f = fixture();
+  const injections = [];
+  let stage = 0;
+  let injectedAfterRedirect = false;
+  f.chrome.scripting = {
+    executeScript: async ({ target, files }) => {
+      injections.push({ tabId: target.tabId, stage, files: [...files] });
+      if (stage === 2) injectedAfterRedirect = true;
+    }
+  };
+  f.chrome.tabs.create = async () => ({ id: 29 });
+  f.chrome.tabs.remove = async () => {};
+  f.chrome.tabs.get = async () => ({
+    id: 29,
+    url: stage < 2 ? "https://x.com/i/web/status/777" : "https://x.com/author/status/777"
+  });
+  f.chrome.tabs.sendMessage = async (id, msg) => {
+    assert.equal(id, 29);
+    assert.equal(msg.type, "X_SHOT_READ_WORK_POST");
+    if (stage === 0) {
+      stage = 1;
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    }
+    if (stage === 1) {
+      // Simulate script alive on /i/web/status returning null before redirect happens.
+      stage = 2;
+      return null;
+    }
+    if (stage === 2 && !injectedAfterRedirect) {
+      // After redirect, receiver is gone until re-injected!
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    }
+    if (stage === 2) {
+      // After re-injection, SPA still mounting once -> must NOT reinject on null.
+      stage = 3;
+      return null;
+    }
+    return { ok: true, posts: [{ id: "777", text: "after redirect", needsLoad: false }] };
+  };
+
+  const workJob = { id: "w-redir", tabId: 3, windowId: 8, url: "https://x.com/home", step: (fn) => fn() };
+  const posts = await f.context.readPostInWorkTab(workJob, "777", false, {});
+  assert.equal(posts[0].text, "after redirect");
+  assert.equal(injections.length, 2);
+});
+
+test("deliverPngOutput preserves deferred copy prompt and keeps Offscreen warm when page lost focus", async () => {
+  const f = fixture();
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    assert.equal(id, 3);
+    f.trace.push(message);
+    if (message.type === "X_SHOT_BACKGROUND_PNG_PART") return { ok: true, deferredCopy: true };
+    return { ok: true };
+  };
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (message) => {
+    const res = await send(message);
+    if (message.type === "X_SHOT_RENDER_POSTS") return { ok: true, blobUrl: "blob://bg-def", width: 100, height: 100 };
+    return res;
+  };
+  Object.assign(f.context, {
+    btoa,
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }) })
+  });
+
+  const res = await f.send("X_SHOT_SELECTION", "def-1", {
+    selection: { ids: ["1"], outputAction: "copy" },
+    snapshot: { posts: [{ id: "1", text: "hi", needsLoad: false }] },
+    copyInPage: true
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+
+  assert.equal(res.ok, true);
+  assert.ok(!f.trace.some((m) => m.type === "X_SHOT_NOTICE" && m.kind === "success"));
+  assert.equal(f.chrome.offscreen.open, true);
+});
+
+test("startOffscreenRender recovers from cold-start disconnect, stale reused offscreen, and concurrent idle close", async () => {
+  const f = fixture();
+  let creates = 0;
+  let closes = 0;
+  let renderAttempts = 0;
+  let releaseClose;
+  let createWhileClosing = false;
+  let closingNow = false;
+  const origClose = f.chrome.offscreen.closeDocument;
+  const origCreate = f.chrome.offscreen.createDocument;
+  f.chrome.offscreen.closeDocument = async () => {
+    closes += 1;
+    closingNow = true;
+    if (releaseClose) {
+      await new Promise((resolve) => { releaseClose = resolve; });
+    }
+    closingNow = false;
+    return origClose();
+  };
+  f.chrome.offscreen.createDocument = async () => {
+    if (closingNow) createWhileClosing = true;
+    creates += 1;
+    return origCreate();
+  };
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (m) => {
+    if (m.type === "X_SHOT_RENDER_POSTS") {
+      renderAttempts += 1;
+      if (renderAttempts === 1) throw new Error("Could not establish connection. Receiving end does not exist.");
+      if (renderAttempts === 3) throw new Error("Receiving end does not exist.");
+      return { ok: true, blobUrl: `blob://rec-${renderAttempts}`, width: 100, height: 100 };
+    }
+    return send(m);
+  };
+  Object.assign(f.context, {
+    navigator: { clipboard: { write: async () => {} } },
+    ClipboardItem: class {},
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" }) })
+  });
+
+  const runBg = (jobId) => f.send("X_SHOT_SELECTION", jobId, {
+    selection: { ids: ["1"] },
+    snapshot: { posts: [{ id: "1", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+
+  // Case 1: cold start throws disconnect once, retries and succeeds without recreating.
+  assert.equal((await runBg("rec-1")).ok, true);
+  assert.equal(creates, 1);
+  assert.equal(renderAttempts, 2);
+
+  // Case 2: warm reused document throws disconnect, closes & recreates, and succeeds.
+  assert.equal((await runBg("rec-2")).ok, true);
+  assert.equal(creates, 2);
+  assert.equal(closes, 1);
+  assert.equal(renderAttempts, 4);
+
+  // Case 3: concurrent idle close must finish before ensureOffscreenDocument creates a new one.
+  releaseClose = true;
+  const closePromise = f.context.closeOffscreenDocument();
+  const startPromise = runBg("rec-3");
+  await new Promise(setImmediate);
+  assert.equal(createWhileClosing, false);
+  releaseClose();
+  await closePromise;
+  assert.equal((await startPromise).ok, true);
+  assert.equal(createWhileClosing, false);
+  assert.equal(creates, 3);
+});
+
+test("readPostInWorkTab retries early-skeleton needsLoad replies and returns after limit", async () => {
+  const f = fixture();
+  let reads = 0;
+  f.chrome.tabs.create = async () => ({ id: 41 });
+  f.chrome.tabs.remove = async () => {};
+  f.chrome.tabs.sendMessage = async (_id, msg) => {
+    if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
+    reads += 1;
+    if (reads < 3) return { ok: true, posts: [{ id: "888", needsLoad: true }] };
+    return { ok: true, posts: [{ id: "888", text: "hydrated", needsLoad: false }] };
+  };
+  const workJob = { id: "w-hyd", tabId: 3, windowId: 8, url: "https://x.com/home", step: (fn) => fn() };
+  const posts = await f.context.readPostInWorkTab(workJob, "888", false, {});
+  assert.equal(reads, 3);
+  assert.equal(posts[0].text, "hydrated");
+  assert.equal(posts[0].needsLoad, false);
+
+  // If every attempt stays incomplete, stop after MAX_INCOMPLETE_RETRIES (4 retries = 5 reads).
+  let stuckReads = 0;
+  f.chrome.tabs.sendMessage = async (_id, msg) => {
+    if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
+    stuckReads += 1;
+    return { ok: true, posts: [{ id: "889", text: "partial", needsLoad: true }] };
+  };
+  const stuck = await f.context.readPostInWorkTab({ ...workJob, id: "w-stuck" }, "889", false, {});
+  assert.equal(stuckReads, 5);
+  assert.equal(stuck[0].needsLoad, true);
+});
+
+test("only completed downloads claim success, including when clipboard access is deferred", async () => {
+  const { context, trace } = fixture();
+  for (const downloadConfirmed of [false, true]) {
+    for (const mode of ["download", "both", "deferred"]) {
+      const deferredJobId = mode === "deferred" ? "pending" : undefined;
+      await context.notifyPngReady(3, {}, {
+        wantsCopy: mode !== "download", wantsDownload: true, filename: "x.png",
+        downloadConfirmed, deferredJobId
+      });
+      const notice = trace.at(-1);
+      assert.equal(notice.deferredJobId, deferredJobId);
+      assert.equal(notice.kind, downloadConfirmed && !deferredJobId ? "success" : "info");
+      assert.equal(notice.text.includes("已复制"), mode === "both");
+      assert.equal(notice.text.includes("已保存"), downloadConfirmed);
+      assert.equal(notice.text.includes("已发起下载"), !downloadConfirmed);
+    }
+  }
 });

@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "116",
   "name": "X 帖子截图",
-  "version": "0.9.3",
+  "version": "0.9.5",
   "description": "用快捷键截取 X/Twitter 帖子并复制 PNG 到剪贴板，可在选项中开启 MP4 录制。",
   "icons": {
     "16": "icons/icon-16.png",
@@ -28,17 +29,6 @@
   "background": {
     "service_worker": "background.js"
   },
-  "content_scripts": [
-    {
-      "matches": [
-        "https://x.com/*",
-        "https://twitter.com/*"
-      ],
-      "js": ["post-snapshot.js", "content.js"],
-      "css": ["content.css"],
-      "run_at": "document_idle"
-    }
-  ],
   "commands": {
     "start-capture": {
       "suggested_key": {
@@ -49,7 +39,8 @@
     }
   },
   "action": {
-    "default_title": "选择并截图 X 帖子",
+    "default_title": "X 帖子截图",
+    "default_popup": "options.html",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png",

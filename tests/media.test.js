@@ -145,34 +145,48 @@ test("real profile selection falls back after failed probes and stops all tracks
   assert.deepEqual(stopped, [1, 2, "audio", "tab"]);
 });
 
-test("Firefox package is self-contained and both manifests reference shipped files", () => {
+test("Firefox package is self-contained, includes worker & shared DOM scripts, and both manifests reference shipped files", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "x-shot-build-"));
   try {
     execFileSync(process.execPath, [path.join(root, "build-firefox.js"), dir]);
     const chrome = JSON.parse(source("manifest.json"));
     const firefox = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
-    const { background, permissions, description, browser_specific_settings, host_permissions, content_scripts, ...common } = firefox;
+    const {
+      background, permissions, optional_permissions, description,
+      browser_specific_settings, host_permissions, ...common
+    } = firefox;
     assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
     assert.deepEqual(chrome.optional_permissions, ["downloads", "tabCapture"]);
-    assert.ok(!("optional_permissions" in firefox));
+    assert.equal(chrome.version, JSON.parse(source("package.json")).version);
+    assert.equal(chrome.minimum_chrome_version, "116");
+    assert.ok(!("content_scripts" in chrome));
+    assert.ok(!("content_scripts" in firefox));
+    assert.deepEqual(optional_permissions, ["downloads"]);
     assert.deepEqual(
       Object.keys(firefox).sort(),
-      [...Object.keys(chrome).filter((key) => key !== "optional_permissions"), "browser_specific_settings"].sort()
+      [...Object.keys(chrome).filter((key) => key !== "minimum_chrome_version"), "browser_specific_settings"].sort()
     );
     assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "post-render.js", "firefox-background.js"]);
     assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting", "storage"]);
     assert.deepEqual(host_permissions, ["https://x.com/*", "https://twitter.com/*", "https://*.twimg.com/*"]);
-    assert.deepEqual(content_scripts, chrome.content_scripts);
     assert.match(description, /PNG/);
     assert.equal(browser_specific_settings.gecko.id, "x-post-screenshot@vivowalker.github.io");
+    assert.equal(browser_specific_settings.gecko.strict_min_version, "126.0");
     assert.deepEqual(browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);
     const iconSizes = ["16", "32", "48", "128"];
     const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     assert.deepEqual(Object.keys(chrome.icons).sort((a, b) => Number(a) - Number(b)), iconSizes);
     assert.deepEqual(chrome.action.default_icon, chrome.icons);
+    assert.equal(chrome.action.default_popup, "options.html");
+    assert.equal(firefox.action.default_popup, "options.html");
+    const dynamicContentFiles = ["dom-shared.js", "post-snapshot.js", "content.js", "content.css", "png-encode-worker.js"];
     for (const [where, config] of [[dir, firefox], [root, chrome]]) {
-      const files = [...(config.background.scripts || [config.background.service_worker]), config.options_ui.page,
-        ...config.content_scripts.flatMap((c) => [...c.js, ...c.css])];
+      const files = [
+        ...(config.background.scripts || [config.background.service_worker]),
+        config.options_ui.page,
+        config.action.default_popup,
+        ...dynamicContentFiles
+      ];
       for (const file of files) assert.equal(fs.readFileSync(path.join(where, file), "utf8"), source(file));
       for (const iconMap of [config.icons, config.action.default_icon]) {
         assert.deepEqual(iconMap, chrome.icons);
@@ -186,8 +200,11 @@ test("Firefox package is self-contained and both manifests reference shipped fil
       }
       assert.equal(config.manifest_version, 3);
     }
-    assert.deepEqual(fs.readdirSync(dir).sort(), ["capture-controller.js", "content.css", "content.js", "firefox-background.js",
-      "icons", "manifest.json", "options.css", "options.html", "options.js", "png-stitch.js", "post-render.js", "post-snapshot.js"]);
+    assert.deepEqual(fs.readdirSync(dir).sort(), [
+      "capture-controller.js", "content.css", "content.js", "dom-shared.js", "firefox-background.js",
+      "icons", "manifest.json", "options.css", "options.html", "options.js",
+      "png-encode-worker.js", "png-stitch.js", "post-render.js", "post-snapshot.js"
+    ]);
     assert.deepEqual(fs.readdirSync(path.join(dir, "icons")).sort(), ["icon-128.png", "icon-16.png", "icon-32.png", "icon-48.png"]);
     assert.ok(!/chrome\.(offscreen|tabCapture|downloads)/.test(source("firefox-background.js") + source("capture-controller.js")));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -325,4 +342,108 @@ test("XShotPngStitcher cardPadding wraps canvas in padded rounded frame", () => 
   assert.equal(framedCtx.out.width, 140);
   assert.equal(framedCtx.out.height, 120);
   assert.equal(fills[0].fill, "#0d1115");
+});
+
+test("offscreen reuses persistent PNG worker across captures and supports extra WebP/JPEG download format", async () => {
+  let workerCreations = 0;
+  let workerTerminations = 0;
+  const postedTypes = [];
+  class FakeWorker {
+    constructor() { workerCreations += 1; }
+    postMessage({ id, mimeType, bitmap }) {
+      postedTypes.push(mimeType);
+      bitmap.close?.();
+      queueMicrotask(() => this.onmessage?.({ data: { id, blob: new Blob([new Uint8Array([1, 2])], { type: mimeType }) } }));
+    }
+    terminate() { workerTerminations += 1; }
+  }
+  const ctx = context({
+    Blob,
+    Worker: FakeWorker,
+    createImageBitmap: async () => ({ width: 10, height: 10, close() {} })
+  });
+  const canvas = { width: 10, height: 10, toBlob: () => { throw new Error("should use worker"); } };
+  const sig = new AbortController().signal;
+  const pngBlob = await ctx.encodePngInWorker(canvas, sig, { mimeType: "image/png" });
+  const webpBlob = await ctx.encodePngInWorker(canvas, sig, { mimeType: "image/webp", quality: 0.92 });
+  assert.equal(pngBlob.type, "image/png");
+  assert.equal(webpBlob.type, "image/webp");
+  assert.equal(workerCreations, 1);
+  assert.equal(workerTerminations, 0);
+  assert.deepEqual(postedTypes, ["image/png", "image/webp"]);
+  ctx.dispose();
+  assert.equal(workerTerminations, 1);
+});
+
+test("pack script creates clean Chrome ZIP/CRX3 and Firefox ZIP archives with verifiable RSA-SHA256 signature", () => {
+  const crypto = require("node:crypto");
+  const { packAll } = require(path.join(root, "scripts", "pack.js"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "x-shot-pack-"));
+  try {
+    const res = packAll(dir, { writeFiles: true });
+    assert.ok(fs.existsSync(res.chromeZip));
+    assert.ok(fs.existsSync(res.chromeCrx));
+    assert.ok(fs.existsSync(res.firefoxZip));
+    assert.equal(res.chromeZipBuf.readUInt32LE(0), 0x04034b50);
+    assert.equal(res.firefoxZipBuf.readUInt32LE(0), 0x04034b50);
+
+    // Verify CRX3 container structure & cryptographic signature
+    assert.equal(res.chromeCrxBuf.subarray(0, 4).toString("ascii"), "Cr24");
+    assert.equal(res.chromeCrxBuf.readUInt32LE(4), 3);
+    const headerLen = res.chromeCrxBuf.readUInt32LE(8);
+    const header = res.chromeCrxBuf.subarray(12, 12 + headerLen);
+    const payload = res.chromeCrxBuf.subarray(12 + headerLen);
+    assert.equal(Buffer.compare(payload, res.chromeZipBuf), 0);
+    assert.match(res.extensionId, /^[a-p]{32}$/);
+
+    // Parse protobuf fields inside CrxFileHeader and verify RSA signature
+    const readVarint = (buf, pos) => {
+      let val = 0; let shift = 0;
+      while (true) {
+        const b = buf[pos++];
+        val |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) return [val >>> 0, pos];
+        shift += 7;
+      }
+    };
+    let pos = 0; let proofBuf; let signedHeaderData;
+    while (pos < header.length) {
+      const [tag, p1] = readVarint(header, pos);
+      const [len, p2] = readVarint(header, p1);
+      const val = header.subarray(p2, p2 + len);
+      pos = p2 + len;
+      if ((tag >>> 3) === 2) proofBuf = val;
+      if ((tag >>> 3) === 10000) signedHeaderData = val;
+    }
+    let pPos = 0; let pubKeyDer; let sig;
+    while (pPos < proofBuf.length) {
+      const [tag, p1] = readVarint(proofBuf, pPos);
+      const [len, p2] = readVarint(proofBuf, p1);
+      const val = proofBuf.subarray(p2, p2 + len);
+      pPos = p2 + len;
+      if ((tag >>> 3) === 1) pubKeyDer = val;
+      if ((tag >>> 3) === 2) sig = val;
+    }
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32LE(signedHeaderData.length, 0);
+    const signedInput = Buffer.concat([Buffer.from("CRX3 SignedData\0", "ascii"), lenBuf, signedHeaderData, payload]);
+    const pubKey = crypto.createPublicKey({ key: pubKeyDer, format: "der", type: "spki" });
+    assert.equal(crypto.verify("sha256", signedInput, pubKey, sig), true);
+
+    // Re-running packAll reuses the generated PEM key to preserve extensionId
+    const res2 = packAll(dir, { writeFiles: true });
+    assert.equal(res2.extensionId, res.extensionId);
+
+    const chromeNames = res.chromeEntries.map((e) => e.name);
+    const firefoxNames = res.firefoxEntries.map((e) => e.name);
+    assert.ok(chromeNames.includes("dom-shared.js"));
+    assert.ok(chromeNames.includes("png-encode-worker.js"));
+    assert.ok(firefoxNames.includes("dom-shared.js"));
+    assert.ok(firefoxNames.includes("png-encode-worker.js"));
+    for (const names of [chromeNames, firefoxNames]) {
+      assert.ok(!names.some((n) => n.startsWith("tests/") || n.startsWith("scripts/") || n.endsWith(".svg")));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

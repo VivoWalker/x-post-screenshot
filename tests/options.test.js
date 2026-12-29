@@ -1,0 +1,246 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const root = path.resolve(__dirname, "..");
+const optionsSource = fs.readFileSync(path.join(root, "options.js"), "utf8");
+
+function createOptionsEnv({
+  currentTab = undefined,
+  activeTab = { id: 7, url: "https://x.com/home" },
+  shortcut = "Alt+Shift+S",
+  grantedPermissions = [],
+  requestResult = true,
+  search = "",
+  initialStorage = {},
+  hasSessionStorage = true
+} = {}) {
+  const elements = new Map();
+  const events = [];
+  const docClasses = new Set();
+  const storageLocal = { ...initialStorage };
+  const storageSession = {};
+  const storageListeners = [];
+  let closed = false;
+
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const listeners = new Map();
+      elements.set(id, {
+        id,
+        hidden: id.endsWith("-settings") || id === "popup-shortcut",
+        disabled: true,
+        checked: false,
+        value: "",
+        textContent: "",
+        classList: {
+          set: new Set(),
+          add(c) { this.set.add(c); },
+          remove(c) { this.set.delete(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (this.set.has(c)) { this.set.delete(c); return false; }
+              this.set.add(c); return true;
+            }
+            if (force) this.set.add(c); else this.set.delete(c);
+            return force;
+          },
+          contains(c) { return this.set.has(c); }
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        async fire(type) {
+          for (const fn of listeners.get(type) || []) await fn();
+        }
+      });
+    }
+    return elements.get(id);
+  };
+
+  const granted = new Set(grantedPermissions);
+  const chrome = {
+    runtime: {
+      getManifest: () => ({
+        version: "0.9.3",
+        permissions: ["activeTab", "clipboardWrite", "offscreen", "scripting", "storage"],
+        optional_permissions: ["downloads", "tabCapture"]
+      }),
+      sendMessage: async (msg) => {
+        events.push({ type: "sendMessage", msg });
+        return { ok: true, started: true };
+      }
+    },
+    commands: {
+      getAll: async () => [{ name: "start-capture", shortcut }]
+    },
+    tabs: {
+      getCurrent: async () => currentTab,
+      query: async () => activeTab ? [activeTab] : [],
+      create: async (opts) => { events.push({ type: "tabs.create", opts }); }
+    },
+    permissions: {
+      contains: async ({ permissions }) => permissions.every((p) => granted.has(p)),
+      request: async ({ permissions }) => {
+        events.push({ type: "permissions.request", permissions: [...permissions] });
+        if (requestResult) permissions.forEach((p) => granted.add(p));
+        return requestResult;
+      }
+    },
+    storage: {
+      onChanged: { addListener: (fn) => storageListeners.push(fn) },
+      local: {
+        get: async (key) => ({ [key]: storageLocal[key] }),
+        set: async (fields) => {
+          events.push({ type: "storage.local.set", fields: { ...fields } });
+          Object.assign(storageLocal, fields);
+          for (const [k, v] of Object.entries(fields)) {
+            for (const fn of storageListeners) fn({ [k]: { newValue: v } }, "local");
+          }
+        },
+        remove: async (key) => {
+          events.push({ type: "storage.local.remove", key });
+          delete storageLocal[key];
+        }
+      },
+      ...(hasSessionStorage ? {
+        session: {
+          set: async (fields) => {
+            events.push({ type: "storage.session.set", fields: { ...fields } });
+            Object.assign(storageSession, fields);
+          },
+          remove: async (key) => {
+            events.push({ type: "storage.session.remove", key });
+            delete storageSession[key];
+          }
+        }
+      } : {})
+    }
+  };
+
+  const ctx = vm.createContext({
+    chrome,
+    location: { search },
+    document: {
+      documentElement: {
+        classList: {
+          add(c) { docClasses.add(c); },
+          remove(c) { docClasses.delete(c); },
+          toggle(c, force) {
+            if (force) docClasses.add(c);
+            else docClasses.delete(c);
+          },
+          contains(c) { return docClasses.has(c); }
+        }
+      },
+      getElementById: getEl
+    },
+    window: {
+      addEventListener() {},
+      close() {
+        closed = true;
+        events.push({ type: "window.close" });
+      }
+    },
+    Date
+  });
+  vm.runInContext(optionsSource, ctx);
+
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 10));
+  return {
+    getEl,
+    events,
+    docClasses,
+    storageLocal,
+    storageSession,
+    isClosed: () => closed,
+    flush
+  };
+}
+
+test("popup mode enables capture on X pages, syncs shortcut, sends start message, and closes popup", async () => {
+  const env = createOptionsEnv({ currentTab: undefined, activeTab: { id: 42, url: "https://x.com/user/status/1" } });
+  await env.flush();
+
+  assert.equal(env.docClasses.has("is-tab"), false);
+  assert.equal(env.getEl("ext-version").textContent, "v0.9.3");
+  assert.equal(env.getEl("current-shortcut").textContent, "Alt+Shift+S");
+  assert.equal(env.getEl("popup-shortcut").textContent, "Alt+Shift+S");
+  assert.equal(env.getEl("popup-shortcut").hidden, false);
+  assert.equal(env.getEl("start-capture-btn").disabled, false);
+
+  await env.getEl("start-capture-btn").fire("click");
+  assert.equal(env.isClosed(), true);
+  const sentMsg = env.events.find((e) => e.type === "sendMessage").msg;
+  assert.equal(sentMsg.type, "X_SHOT_START_CAPTURE");
+  assert.equal(sentMsg.tab.id, 42);
+  assert.equal(sentMsg.tab.url, "https://x.com/user/status/1");
+});
+
+test("popup mode disables capture button on non-X pages while keeping settings active", async () => {
+  const env = createOptionsEnv({ currentTab: undefined, activeTab: { id: 9, url: "https://example.com/" } });
+  await env.flush();
+
+  assert.equal(env.getEl("start-capture-btn").disabled, true);
+  assert.match(env.getEl("capture-status").textContent, /X \(x\.com\)/);
+  assert.equal(env.getEl("capture-status").classList.contains("muted"), true);
+  assert.equal(env.getEl("background-png-enabled").disabled, false);
+});
+
+test("tab mode adds is-tab class when opened via options_ui", async () => {
+  const env = createOptionsEnv({ currentTab: { id: 1, url: "chrome-extension://test/options.html" } });
+  await env.flush();
+
+  assert.equal(env.docClasses.has("is-tab"), true);
+});
+
+test("outputAction saves preference before requesting downloads permission", async () => {
+  const env = createOptionsEnv({ currentTab: undefined, requestResult: false });
+  await env.flush();
+
+  const select = env.getEl("output-action");
+  select.value = "both";
+  await select.fire("change");
+
+  const setIdx = env.events.findIndex((e) => e.type === "storage.local.set" && e.fields.outputAction === "both");
+  const reqIdx = env.events.findIndex((e) => e.type === "permissions.request");
+  assert.ok(setIdx >= 0 && reqIdx > setIdx);
+  assert.equal(env.storageLocal.outputAction, "both");
+  assert.match(env.getEl("output-action-status").textContent, /页面方式/);
+});
+
+test("mp4Enabled skips permission prompt when already granted, and writes/clears pending intent when requesting", async () => {
+  const already = createOptionsEnv({
+    currentTab: undefined,
+    grantedPermissions: ["tabCapture", "downloads"]
+  });
+  await already.flush();
+  const alreadyToggle = already.getEl("mp4-enabled");
+  alreadyToggle.checked = true;
+  await alreadyToggle.fire("change");
+  assert.equal(already.events.some((e) => e.type === "permissions.request"), false);
+  assert.equal(already.storageLocal.mp4Enabled, true);
+
+  const denied = createOptionsEnv({
+    currentTab: undefined,
+    grantedPermissions: [],
+    requestResult: false
+  });
+  await denied.flush();
+  const deniedToggle = denied.getEl("mp4-enabled");
+  deniedToggle.checked = true;
+  await deniedToggle.fire("change");
+
+  const pendingIdx = denied.events.findIndex((e) => e.type === "storage.session.set");
+  const reqIdx = denied.events.findIndex((e) => e.type === "permissions.request");
+  const removeIdx = denied.events.findIndex((e) => e.type === "storage.session.remove");
+  assert.ok(pendingIdx >= 0 && reqIdx > pendingIdx && removeIdx > reqIdx);
+  assert.equal(denied.events[pendingIdx].fields.xShotPendingPermissionSetting.key, "mp4Enabled");
+  assert.equal(denied.storageLocal.mp4Enabled, undefined);
+  assert.equal(denied.storageSession.xShotPendingPermissionSetting, undefined);
+  assert.equal(deniedToggle.checked, false);
+  assert.match(denied.getEl("mp4-status").textContent, /无法开启 MP4/);
+});

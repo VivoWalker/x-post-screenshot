@@ -280,7 +280,7 @@ test("toast timer pauses on hover and hidden tab, and supports swipe-down to dis
   assert.equal(toast.classList.contains("x-shot-toast-swiped"), true);
 });
 
-test("selection mode hotkeys B and D toggle background mode and output action in hint", () => {
+test("selection mode hotkeys B, D, M, P and clickable HUD chips toggle capture options in place", () => {
   const baseEnv = createToastEnv();
   const doc = baseEnv.doc;
   doc.body = { nodeType: 1 };
@@ -311,10 +311,12 @@ test("selection mode hotkeys B and D toggle background mode and output action in
       }
     },
     performance: { now: () => 0 },
+    AbortController,
     setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
     crypto: { randomUUID: () => "sel-1" },
     Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
   });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
   vm.runInContext(readSource("content.js"), ctx);
   messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
   const toast = doc.getElementById("x-shot-toast");
@@ -330,6 +332,246 @@ test("selection mode hotkeys B and D toggle background mode and output action in
   fireDocKey("d");
   assert.ok(toast.textContent.includes("仅下载"));
 
+  // M and P toggle hideMetrics and cardPadding chips to active state
+  const findChip = (label) => toast.children[0].children.find((el) => el.tagName === "button" && el.textContent.includes(label));
+  assert.equal(findChip("隐藏互动").classList.contains("is-active"), false);
+  fireDocKey("m");
+  assert.equal(findChip("隐藏互动").classList.contains("is-active"), true);
+  assert.equal(findChip("留白圆角").classList.contains("is-active"), false);
+  fireDocKey("p");
+  assert.equal(findChip("留白圆角").classList.contains("is-active"), true);
+
+  // Clicking a HUD chip directly toggles state without keyboard
+  findChip("原样截图").dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+  assert.ok(toast.textContent.includes("后台 PNG"));
+
   fireDocKey("Escape");
   assert.equal(toast.textContent, "已取消");
+});
+
+test("startBackgroundCapture starts clipboard write before snapshotPosts and offers retry-as-original action on failure", async () => {
+  const baseEnv = createToastEnv();
+  const doc = baseEnv.doc;
+  const order = [];
+  const sentMessages = [];
+  let messageHandler = null;
+  const article = doc.createElement("article");
+  article.isConnected = true;
+  article.matches = (sel) => sel.includes("tweet");
+  article.closest = (sel) => sel === "article" ? article : null;
+  article.querySelector = () => null;
+  article.querySelectorAll = () => [];
+  article.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 200, right: 400, bottom: 200 });
+  const column = { contains: (el) => el === article, querySelectorAll: () => [article] };
+  doc.body = { nodeType: 1 };
+  doc.querySelector = () => column;
+  doc.querySelectorAll = () => [article];
+  doc.elementFromPoint = () => article;
+  const docListeners = new Map();
+  doc.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, new Set());
+    docListeners.get(type).add(fn);
+  };
+  doc.removeEventListener = (type, fn) => { docListeners.get(type)?.delete(fn); };
+
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {}, devicePixelRatio: 2 },
+    location: { href: "https://x.com/home", pathname: "/home" },
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    getComputedStyle: () => ({ visibility: "visible" }),
+    navigator: {
+      clipboard: {
+        write: async () => { order.push("clipboard"); }
+      }
+    },
+    ClipboardItem: class { constructor(d) { this.d = d; } },
+    xShotReadPostTheme: () => "dark",
+    xShotReadPostBackground: () => "rgb(0, 0, 0)",
+    xShotReadPost: () => ({ id: "1" }),
+    xShotReadPosts: () => { order.push("snapshot"); return [{ id: "1", render: { root: {} } }]; },
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { messageHandler = fn; } },
+        sendMessage: async (msg) => {
+          sentMessages.push(msg);
+          if (msg.type === "X_SHOT_SELECTION" && msg.snapshot) {
+            return { ok: false, error: "模拟后台渲染失败" };
+          }
+          return { ok: true };
+        }
+      }
+    },
+    performance: { now: () => 0 },
+    AbortController,
+    setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    crypto: { randomUUID: () => "bg-retry-1" },
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("content.js"), ctx);
+  messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
+
+  const clickEvt = { clientX: 50, clientY: 50, altKey: false, target: article, preventDefault() {}, stopImmediatePropagation() {} };
+  for (const fn of docListeners.get("click") || []) fn(clickEvt);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Clipboard activation must happen BEFORE synchronous DOM snapshot!
+  assert.deepEqual(order, ["clipboard", "snapshot"]);
+
+  // Error toast surfaces "原样截图重试" button
+  const toast = doc.getElementById("x-shot-toast");
+  assert.equal(toast.dataset.kind, "error");
+  const retryBtn = toast.querySelector(".x-shot-toast-action");
+  assert.ok(retryBtn);
+  assert.equal(retryBtn.textContent, "原样截图重试");
+
+  // Clicking retry starts original viewport capture without snapshot
+  retryBtn.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const originalReq = sentMessages.find((m) => m.type === "X_SHOT_SELECTION" && !m.snapshot);
+  assert.ok(originalReq);
+});
+
+test("deferred clipboard fallback surfaces persistent click-to-copy button on focus loss and avoids concurrent writes for queued jobs", async () => {
+  const baseEnv = createToastEnv();
+  const doc = baseEnv.doc;
+  let messageHandler = null;
+  let focused = false;
+  let clipboardCalls = 0;
+  let failClipboard = true;
+  let expireCopy;
+  const article = doc.createElement("article");
+  article.isConnected = true;
+  article.matches = (sel) => sel.includes("tweet");
+  article.closest = (sel) => sel === "article" ? article : null;
+  article.querySelector = () => null;
+  article.querySelectorAll = () => [];
+  article.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 200, right: 400, bottom: 200 });
+  const column = { contains: (el) => el === article, querySelectorAll: () => [article] };
+  doc.body = { nodeType: 1 };
+  doc.querySelector = () => column;
+  doc.querySelectorAll = () => [article];
+  doc.elementFromPoint = () => article;
+  doc.hasFocus = () => focused;
+  const docListeners = new Map();
+  doc.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, new Set());
+    docListeners.get(type).add(fn);
+  };
+  doc.removeEventListener = (type, fn) => { docListeners.get(type)?.delete(fn); };
+
+  const sentIds = [], completions = [], cancellations = [];
+  let uuidCount = 0;
+  const ctx = vm.createContext({
+    document: doc,
+    window: { addEventListener() {}, removeEventListener() {}, devicePixelRatio: 2 },
+    location: { href: "https://x.com/home", pathname: "/home" },
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    getComputedStyle: () => ({ visibility: "visible" }),
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    Blob,
+    Uint8Array,
+    navigator: {
+      clipboard: {
+        write: async (items) => {
+          clipboardCalls += 1;
+          const item = items[0];
+          const val = item.d["image/png"];
+          if (val && typeof val.then === "function") await val;
+          if (failClipboard) throw new Error("Document is not focused.");
+        }
+      }
+    },
+    ClipboardItem: class { constructor(d) { this.d = d; } },
+    xShotReadPostTheme: () => "dark",
+    xShotReadPostBackground: () => "rgb(0, 0, 0)",
+    xShotReadPost: () => ({ id: "1" }),
+    xShotReadPosts: () => [{ id: "1", images: [], render: { root: {} } }],
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { messageHandler = fn; } },
+        sendMessage: (msg) => {
+          if (msg.type === "X_SHOT_CANCEL") cancellations.push(msg.jobId);
+          if (msg.type === "X_SHOT_SELECTION") {
+            sentIds.push(msg.jobId);
+            return new Promise(resolve => completions.push(resolve));
+          }
+          return Promise.resolve({ ok: true });
+        }
+      }
+    },
+    performance: { now: () => 0 },
+    AbortController,
+    setTimeout: (fn, ms) => { if (ms === 120_000) expireCopy = fn; return 1; },
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    crypto: { randomUUID: () => `bg-q-${++uuidCount}` },
+    Node: { DOCUMENT_POSITION_FOLLOWING: 4 }
+  });
+  vm.runInContext(readSource("dom-shared.js"), ctx);
+  vm.runInContext(readSource("content.js"), ctx);
+
+  const clickEvt = { clientX: 50, clientY: 50, altKey: false, target: article, preventDefault() {}, stopImmediatePropagation() {} };
+  // First selection click starts job 1 and pre-arms clipboard once
+  messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
+  for (const fn of [...(docListeners.get("click") || [])]) fn(clickEvt);
+  await Promise.resolve();
+  assert.equal(clipboardCalls, 1, `toast=${doc.getElementById("x-shot-toast")?.textContent} sentIds=${JSON.stringify(sentIds)}`);
+  assert.equal(sentIds.length, 1, `toast=${doc.getElementById("x-shot-toast")?.textContent}`);
+
+  // Queue job 2 while job 1 is still active -> must NOT fire a second concurrent clipboard.write!
+  messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
+  for (const fn of [...(docListeners.get("click") || [])]) fn(clickEvt);
+  assert.equal(sentIds.length, 2, `sentIds=${JSON.stringify(sentIds)} toast=${doc.getElementById("x-shot-toast")?.textContent}`);
+  assert.equal(clipboardCalls, 1);
+
+  // Deliver PNG part for job 1 while unfocused -> returns deferredCopy: true and shows persistent copy button
+  const res = await new Promise((resolve) => {
+    messageHandler({
+      type: "X_SHOT_BACKGROUND_PNG_PART",
+      jobId: sentIds[0],
+      data: Buffer.from([1, 2, 3, 4]).toString("base64"),
+      last: true
+    }, {}, resolve);
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.deferredCopy, true);
+
+  const toast = doc.getElementById("x-shot-toast");
+  messageHandler({ type: "X_SHOT_NOTICE", kind: "info", deferredJobId: sentIds[0], text: "已保存至下载目录/x.png" }, {}, () => {});
+  const copyBtn = toast.querySelector(".x-shot-toast-action");
+  assert.ok(copyBtn);
+  assert.equal(copyBtn.textContent, "点此复制");
+
+  // User returns and clicks "点此复制" -> writes cached blob and succeeds
+  focused = true;
+  failClipboard = false;
+  await copyBtn.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(clipboardCalls, 2);
+  expireCopy();
+  assert.equal(toast.dataset.kind, "success");
+  assert.equal(toast.textContent, "已复制到剪贴板");
+
+  focused = false;
+  await new Promise(resolve => messageHandler({
+    type: "X_SHOT_BACKGROUND_PNG_PART", jobId: sentIds[1], data: "AQID", last: true
+  }, {}, resolve));
+  assert.ok(toast.querySelector(".x-shot-toast-action"));
+  expireCopy();
+  assert.match(toast.textContent, /已过期/);
+  for (const fn of [...docListeners.get("keydown")]) {
+    fn({ key: "Escape", preventDefault() {}, stopImmediatePropagation() {} });
+  }
+  assert.deepEqual(cancellations, sentIds);
+  for (const resolve of completions) resolve({ ok: true });
+  await new Promise(setImmediate);
+  assert.equal(docListeners.get("keydown").size, 0);
+  assert.ok(!toast.querySelector(".x-shot-toast-action"));
 });

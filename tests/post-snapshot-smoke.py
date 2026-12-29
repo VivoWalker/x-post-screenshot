@@ -18,9 +18,13 @@ class PostSnapshotSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pw = sync_playwright().start()
-        cls.browser = cls.pw.chromium.launch(executable_path=(
-            os.getenv('CHROMIUM') or shutil.which('chromium') or (str(CHROME) if CHROME.is_file() else None)
-        ))
+        if os.getenv("XSHOT_BROWSER") == "firefox":
+            cls.browser = cls.pw.firefox.launch()
+        else:
+            cls.browser = cls.pw.chromium.launch(executable_path=(
+                os.getenv('CHROMIUM') or shutil.which('chromium') or (str(CHROME) if CHROME.is_file() else None)
+            ))
+        print(cls.browser.browser_type.name, cls.browser.version, flush=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -34,6 +38,8 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.page.route(URL, lambda route: route.fulfill(body='<meta charset="utf-8">', content_type='text/html'))
         self.page.goto(URL)
         self.page.evaluate('window.chrome = {runtime:{onMessage:{addListener(){}}, sendMessage:async () => ({})}}')
+        if (ROOT / 'dom-shared.js').is_file():
+            self.page.add_script_tag(path=ROOT / 'dom-shared.js')
         self.page.add_script_tag(path=ROOT / 'content.js')
         if (ROOT / 'post-snapshot.js').is_file():
             self.page.add_script_tag(path=ROOT / 'post-snapshot.js')

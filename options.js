@@ -1,45 +1,186 @@
+const ext = globalThis.browser ?? chrome;
+const PENDING_PERMISSION_KEY = "xShotPendingPermissionSetting";
+const SUPPORTED_URL = /^https:\/\/(?:www\.)?(?:x\.com|twitter\.com)\//i;
+
 const shortcutElement = document.getElementById("current-shortcut");
+const popupShortcutElement = document.getElementById("popup-shortcut");
 const statusElement = document.getElementById("shortcut-status");
 const openButton = document.getElementById("open-shortcuts");
 const hintElement = document.getElementById("shortcut-hint");
-const firefoxShortcuts = typeof chrome.commands.openShortcutSettings === "function";
+const versionElement = document.getElementById("ext-version");
+const startCaptureButton = document.getElementById("start-capture-btn");
+const captureStatusElement = document.getElementById("capture-status");
+
+const firefoxShortcuts = typeof ext.commands?.openShortcutSettings === "function";
+const manifest = ext.runtime.getManifest();
+const permissions = manifest.permissions || [];
+const optionalPermissions = manifest.optional_permissions || [];
+const hasStorage = permissions.includes("storage") && Boolean(ext.storage?.local);
+const supportsMp4 = (permissions.includes("tabCapture") || optionalPermissions.includes("tabCapture")) && hasStorage;
+
+let isPopupMode = false;
+let activeTargetTab = null;
+
+if (versionElement && manifest.version) {
+  versionElement.textContent = `v${manifest.version}`;
+}
+
+if (typeof ext.tabs?.getCurrent !== "function" && !location.search.includes("popup=1")) {
+  document.documentElement.classList.add("is-tab");
+}
 
 hintElement.textContent = firefoxShortcuts
-  ? "Firefox 会在扩展快捷键页面中保存设置。修改后返回本页即可看到新快捷键。"
-  : "Chrome 会在扩展快捷键页面中保存设置。修改后返回本页即可看到新快捷键。";
+  ? "Firefox 会在扩展快捷键页面中保存设置。修改后返回即可看到新快捷键。"
+  : "Chrome 会在扩展快捷键页面中保存设置。修改后返回即可看到新快捷键。";
 
 async function refreshShortcut() {
   try {
-    const commands = await chrome.commands.getAll();
+    const commands = await ext.commands.getAll();
     const captureCommand = commands.find((command) => command.name === "start-capture");
     const shortcut = captureCommand?.shortcut || "";
 
     shortcutElement.textContent = shortcut || "未设置";
     shortcutElement.classList.toggle("unassigned", !shortcut);
+    if (popupShortcutElement) {
+      popupShortcutElement.textContent = shortcut;
+      popupShortcutElement.hidden = !shortcut;
+    }
     statusElement.textContent = shortcut
       ? ""
       : "当前没有绑定快捷键，请点击下方按钮进行设置。";
   } catch (error) {
     shortcutElement.textContent = "读取失败";
     shortcutElement.classList.add("unassigned");
+    if (popupShortcutElement) popupShortcutElement.hidden = true;
     statusElement.textContent = error?.message || String(error);
   }
 }
 
-openButton.addEventListener("click", async () => {
-  if (firefoxShortcuts) {
-    await chrome.commands.openShortcutSettings();
-  } else {
-    await chrome.tabs.create({ url: "chrome://extensions/shortcuts" });
+async function initPopupCapture() {
+  if (!startCaptureButton || !captureStatusElement) return;
+  try {
+    const [tab] = (await ext.tabs?.query?.({ active: true, currentWindow: true })) || [];
+    if (tab?.id != null && SUPPORTED_URL.test(tab.url || "")) {
+      activeTargetTab = { id: tab.id, url: tab.url };
+      startCaptureButton.disabled = false;
+      captureStatusElement.textContent = "";
+      captureStatusElement.classList.remove("muted");
+    } else {
+      activeTargetTab = null;
+      startCaptureButton.disabled = true;
+      captureStatusElement.textContent = "请在 X (x.com) 页面使用截图功能";
+      captureStatusElement.classList.add("muted");
+    }
+  } catch {
+    activeTargetTab = null;
+    startCaptureButton.disabled = true;
+    captureStatusElement.textContent = "无法读取当前标签页，请使用快捷键启动";
+    captureStatusElement.classList.add("muted");
+  }
+}
+
+async function initViewMode() {
+  let currentTab = null;
+  if (typeof ext.tabs?.getCurrent === "function") {
+    try {
+      currentTab = await ext.tabs.getCurrent();
+    } catch {
+      currentTab = null;
+    }
+  }
+  const forcePopup = location.search.includes("popup=1");
+  const isTab = !forcePopup && (Boolean(currentTab) || typeof ext.tabs?.getCurrent !== "function");
+  isPopupMode = !isTab;
+  document.documentElement.classList.toggle("is-tab", isTab);
+  if (isPopupMode) {
+    await initPopupCapture();
+  }
+}
+
+startCaptureButton?.addEventListener("click", async () => {
+  if (!activeTargetTab) return;
+  startCaptureButton.disabled = true;
+  captureStatusElement.textContent = "";
+  captureStatusElement.classList.remove("muted");
+  try {
+    const result = await ext.runtime.sendMessage({
+      type: "X_SHOT_START_CAPTURE",
+      tab: activeTargetTab
+    });
+    if (result?.ok && result.started !== false) {
+      window.close();
+      return;
+    }
+    captureStatusElement.textContent = result?.reason === "unsupported"
+      ? "请在 X (x.com) 页面使用截图功能"
+      : (result?.error || "无法启动截图，请重试");
+    captureStatusElement.classList.toggle("muted", result?.reason === "unsupported");
+  } catch (error) {
+    captureStatusElement.textContent = error?.message || String(error);
+  } finally {
+    if (activeTargetTab) startCaptureButton.disabled = false;
   }
 });
 
-async function setupSettingControl({ prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave }) {
+openButton.addEventListener("click", async () => {
+  if (firefoxShortcuts) {
+    await ext.commands.openShortcutSettings();
+  } else {
+    await ext.tabs.create({ url: "chrome://extensions/shortcuts" });
+  }
+  if (isPopupMode) window.close();
+});
+
+function pendingStore() {
+  return ext.storage?.session || ext.storage?.local || null;
+}
+
+async function clearPendingPermission() {
+  const store = pendingStore();
+  if (typeof store?.remove !== "function") return;
+  try {
+    await store.remove(PENDING_PERMISSION_KEY);
+  } catch { /* ignore */ }
+}
+
+async function ensureOptionalPermissions(needed, pendingIntent = null) {
+  const missing = needed.filter((name) => !permissions.includes(name));
+  if (!missing.length) return true;
+  if (typeof ext.permissions?.contains === "function") {
+    try {
+      if (await ext.permissions.contains({ permissions: missing })) return true;
+    } catch { /* proceed to request */ }
+  }
+  if (typeof ext.permissions?.request !== "function") return true;
+
+  const store = pendingIntent ? pendingStore() : null;
+  if (pendingIntent && typeof store?.set === "function") {
+    try {
+      await store.set({
+        [PENDING_PERMISSION_KEY]: {
+          ...pendingIntent,
+          needed: missing,
+          expiresAt: Date.now() + 120_000
+        }
+      });
+    } catch { /* ignore */ }
+  }
+
+  try {
+    return Boolean(await ext.permissions.request({ permissions: missing }));
+  } finally {
+    if (pendingIntent) await clearPendingPermission();
+  }
+}
+
+async function setupSettingControl({
+  prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave, afterSave
+}) {
   if (!enabled) return;
   document.getElementById(`${prefix}-settings`).hidden = false;
   const control = document.getElementById(controlId);
   const status = document.getElementById(`${prefix}-status`);
-  const storage = chrome.storage.local;
+  const storage = ext.storage.local;
   let saved;
   try {
     saved = parse((await storage.get(key))[key]);
@@ -49,7 +190,7 @@ async function setupSettingControl({ prefix, controlId, key, parse, readControl,
   }
 
   writeControl(control, saved);
-  chrome.storage.onChanged.addListener((changes, area) => {
+  ext.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes[key]) return;
     saved = parse(changes[key].newValue);
     writeControl(control, saved);
@@ -70,6 +211,10 @@ async function setupSettingControl({ prefix, controlId, key, parse, readControl,
       }
       await storage.set({ [key]: nextValue });
       saved = nextValue;
+      if (afterSave) {
+        const note = await afterSave(nextValue);
+        if (note?.message) status.textContent = note.message;
+      }
     } catch {
       writeControl(control, saved);
       status.textContent = "保存设置失败，请重试。";
@@ -91,39 +236,45 @@ const selectSetting = (allowed, fallback) => ({
   writeControl: (el, val) => { el.value = val; }
 });
 
-const manifest = chrome.runtime.getManifest();
-const permissions = manifest.permissions || [];
-const optionalPermissions = manifest.optional_permissions || [];
-const hasStorage = permissions.includes("storage") && Boolean(chrome.storage?.local);
-const supportsMp4 = (permissions.includes("tabCapture") || optionalPermissions.includes("tabCapture")) && hasStorage;
-
-async function ensureOptionalPermissions(needed) {
-  const missing = needed.filter((name) => !permissions.includes(name));
-  if (!missing.length || typeof chrome.permissions?.request !== "function") return true;
-  return Boolean(await chrome.permissions.request({ permissions: missing }));
-}
-
 window.addEventListener("focus", refreshShortcut);
 refreshShortcut();
+void initViewMode();
+
+setupSettingControl({
+  prefix: "background-png",
+  controlId: "background-png-enabled",
+  key: "backgroundPng",
+  parse: (v) => v !== false,
+  ...checkboxSetting,
+  enabled: hasStorage
+});
 setupSettingControl({
   prefix: "output-action",
   controlId: "output-action",
   key: "outputAction",
   ...selectSetting(["copy", "both", "download"], "copy"),
   enabled: hasStorage,
-  beforeSave: async (value) => {
+  // Persist download preference before requesting optional permission so popup dismissal cannot lose it.
+  afterSave: async (value) => {
     if ((value === "download" || value === "both") && optionalPermissions.includes("downloads")) {
       const granted = await ensureOptionalPermissions(["downloads"]);
-      if (!granted) return { cancel: false, message: "未授予扩展下载权限，将使用页面方式直接下载 PNG。" };
+      if (!granted) return { message: "未授予扩展下载权限，将使用页面方式直接下载到默认下载目录。" };
     }
     return null;
   }
 });
 setupSettingControl({
-  prefix: "background-png",
-  controlId: "background-png-enabled",
-  key: "backgroundPng",
-  parse: (v) => v !== false,
+  prefix: "download-format",
+  controlId: "download-format",
+  key: "downloadFormat",
+  ...selectSetting(["png", "webp", "jpeg"], "png"),
+  enabled: hasStorage
+});
+setupSettingControl({
+  prefix: "filename-timestamp",
+  controlId: "filename-timestamp-enabled",
+  key: "filenameTimestamp",
+  parse: (v) => v === true,
   ...checkboxSetting,
   enabled: hasStorage
 });
@@ -166,7 +317,10 @@ setupSettingControl({
   enabled: supportsMp4,
   beforeSave: async (value) => {
     if (value === true) {
-      const granted = await ensureOptionalPermissions(["tabCapture", "downloads"]);
+      const granted = await ensureOptionalPermissions(["tabCapture", "downloads"], {
+        key: "mp4Enabled",
+        value: true
+      });
       if (!granted) return { cancel: true, message: "未授予录屏和下载权限，无法开启 MP4 录制。" };
     }
     return null;

@@ -11,7 +11,7 @@ node build-firefox.js
 
 浏览器用例使用本地拦截的 X 页面、真实 Canvas、Async Clipboard、MediaRecorder 和音视频轨道。扩展消息通过测试适配器传递，录屏输入来自 Canvas 与 Web Audio。ffprobe 检查 MP4 中的两种流、输出尺寸与末端包时间差。Node 用例模拟标签页切换、后台消息、下载与编码异常。
 
-后台 PNG 有两组独立的浏览器用例，分别验证帖子数据提取及补齐、分享卡片排版及输出尺寸。使用相同的 Python Playwright 和 Chromium 环境运行。
+设置环境变量 `XSHOT_BROWSER=firefox` 并执行 `python -m playwright install firefox` 可在 Firefox 引擎中运行下面两组测试。默认使用 Chromium。后台 PNG 有两组独立的浏览器用例，分别验证帖子数据提取及补齐、分享卡片排版及输出尺寸。使用相同的 Python Playwright 和 Chromium 环境运行。
 
 ```sh
 python tests/post-snapshot-smoke.py
@@ -21,6 +21,10 @@ python tests/post-render-smoke.py
 [性能、历史回归与不变量审计](audit.md)包含选帖基准命令、属性测试覆盖和已复现的反例。
 
 运行 `python tests/png_bench.py --base e99dc81 --samples 5` 可对比后台 PNG 性能。脚本使用本地样例模拟图片请求，分别测量 DOM 读取和读取到 PNG 编码完成的中位耗时，并核对新旧输出尺寸与 RGBA 像素哈希。计时不包含扩展消息和剪贴板写入。
+
+### Chrome 发行目录集成测试
+
+执行 `python -m playwright install chromium` 后运行 `python tests/extension_smoke.py`。可设置 `EXT_CHROMIUM` 指向支持加载扩展的 Chromium 可执行文件。测试在临时配置中装入实际构建的 Chrome 扩展，由 Service Worker 启动选帖，在本地模拟的 X 详情页连续验证 12 次不同宽度的截图、尺寸、回复区排除、原页状态、队列清空及离屏文档数量。仅在隔离的 CI 中设置 `XSHOT_TEST_CLIPBOARD=1` 逐次检查剪贴板，并在首尾两次同时验证下载，该选项会写入系统剪贴板。
 
 ## 桌面浏览器验收
 

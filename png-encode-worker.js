@@ -1,12 +1,20 @@
-self.onmessage = async ({ data: bitmap }) => {
+self.onmessage = async ({ data }) => {
+  const isEnvelope = data && typeof data === "object" && "bitmap" in data;
+  const bitmap = isEnvelope ? data.bitmap : data;
+  const id = isEnvelope ? data.id : undefined;
+  const mimeType = isEnvelope && data.mimeType ? data.mimeType : "image/png";
+  const quality = isEnvelope && Number.isFinite(data.quality) ? data.quality : undefined;
+  let canvas;
   try {
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
     canvas.getContext("bitmaprenderer").transferFromImageBitmap(bitmap);
-    const blob = await canvas.convertToBlob({ type: "image/png" });
-    self.postMessage({ blob });
+    const options = quality !== undefined ? { type: mimeType, quality } : { type: mimeType };
+    const blob = await canvas.convertToBlob(options);
+    self.postMessage(isEnvelope ? { id, blob } : { blob });
   } catch (error) {
-    self.postMessage({ error: error.message });
+    self.postMessage(isEnvelope ? { id, error: error.message } : { error: error.message });
   } finally {
-    bitmap.close();
+    if (canvas) canvas.width = canvas.height = 0;
+    bitmap?.close?.();
   }
 };
