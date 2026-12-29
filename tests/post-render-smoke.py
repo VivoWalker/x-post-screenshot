@@ -10,7 +10,7 @@ import zlib
 from playwright.sync_api import sync_playwright
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.getenv("XSHOT_EXTENSION_ROOT") or Path(__file__).resolve().parents[1]).resolve()
 ORIGIN = "https://share-card.test"
 PHOTO = "https://pbs.twimg.com/media/share-card-test.png"
 CARD_PHOTO = "https://pbs.twimg.com/card_img/share-card-preview.png"
@@ -236,6 +236,43 @@ class PostRenderSmoke(unittest.TestCase):
         }""")
         self.assertEqual(load_states, [True, False])
 
+    def test_long_article_retains_quote_link_and_footer_at_fractional_dpr(self):
+        for theme, paper, ink, scale in [("light", "white", "black", 1.25), ("dark", "black", "white", 1.5)]:
+            with self.subTest(theme=theme, scale=scale):
+                context = self.browser.new_context(device_scale_factor=scale, color_scheme=theme)
+                self.addCleanup(context.close)
+                page = context.new_page()
+                page.set_content(f"""<style>
+                  body {{margin:0;background:{paper};color:{ink};font:16px/20px sans-serif}}
+                  article {{width:320px}}
+                </style><main data-testid="primaryColumn"><article data-testid="tweet">
+                  <header data-testid="User-Name">Alice @alice</header>
+                  <a href="https://x.com/alice/status/42"><time>Today</time></a>
+                  <div data-testid="tweetText">{"Article line<br>" * 60}Article end</div>
+                  <div data-slot="embedded-tweet-frame" role="link" data-href="https://x.com/b/status/43">
+                    <div data-testid="tweetText" style="background:#13a459">Quoted post</div>
+                  </div>
+                  <div data-testid="card.wrapper" style="background:#b54420">
+                    <a href="https://example.org">Link preview</a>
+                  </div>
+                  <div role="group" style="background:#3951ad">Interactions</div>
+                </article></main>""")
+                page.add_script_tag(path=ROOT / "post-snapshot.js")
+                article = page.locator("article")
+                dpr = page.evaluate("devicePixelRatio")
+                self.assertAlmostEqual(dpr, scale, places=2)
+                post = article.evaluate("el => xShotReadPost(el)")
+                self.assertIn("Article end", str(post["render"]["root"]))
+                colors = [(19, 164, 89), (181, 68, 32), (57, 81, 173)]
+                png = self.render([post], theme=theme, scan_colors=colors, dpr=dpr)
+                self.assertEqual(png["imageWidth"], round(320 * scale))
+                self.assertAlmostEqual(png["imageHeight"], article.bounding_box()["height"] * scale, delta=1)
+                previous = 1200 * scale
+                for span in png["spans"]:
+                    self.assertGreater(span["size"], 16 * scale)
+                    self.assertGreater(span["first"], previous)
+                    previous = span["last"]
+
     def test_background_png_preserves_four_photo_grid_with_padding(self):
         tiles = [(217, 51, 75), (37, 153, 87), (28, 122, 210), (233, 157, 35)]
         photos = "".join(
@@ -261,7 +298,7 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertFalse(snapshot["needsLoad"])
         self.assertEqual(len(snapshot["images"]), 4)
         height = article.bounding_box()["height"]
-        for dpr in (1, 2):
+        for dpr in (1, 1.25, 1.5, 2):
             for x, colors in [(0.25, [tiles[0], tiles[2]]), (0.75, [tiles[1], tiles[3]])]:
                 result = self.render([snapshot], theme="dark", scan_colors=colors, scan_x=x, dpr=dpr, card_padding=True)
                 self.assertEqual((result["width"], result["height"]), (320 * dpr, (height + 40) * dpr))

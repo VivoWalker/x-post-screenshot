@@ -7,6 +7,8 @@ import unittest
 
 from playwright.sync_api import expect, sync_playwright
 
+from mp4_fixture import check_recording
+
 ROOT = Path(__file__).resolve().parents[1]
 URL = "https://x.com/alice/status/42"
 PAGE = """<meta charset="utf-8">
@@ -31,13 +33,57 @@ class ExtensionSmoke(unittest.TestCase):
             ], cwd=ROOT, check=True)
             package = Path(tmp) / "chrome"
             context = pw.chromium.launch_persistent_context(
-                str(Path(tmp) / "profile"), channel="chromium", headless=True,
+                str(Path(tmp) / "profile"), channel="chromium", headless=True, device_scale_factor=1.25,
                 executable_path=os.getenv("EXT_CHROMIUM"),
-                args=[f"--disable-extensions-except={package}", f"--load-extension={package}"])
+                args=["--autoplay-policy=no-user-gesture-required",
+                      f"--disable-extensions-except={package}", f"--load-extension={package}"])
             try:
                 self.check_capture(context)
+                # Keep PNG verification independent of local ffprobe availability.
+                processor = context.new_page()
+                processor.goto(context.service_workers[0].url.rsplit("/", 1)[0] + "/offscreen.html")
+                with self.subTest(processor="packaged MP4"):
+                    check_recording(self, processor)
             finally:
                 context.close()
+
+    def check_settings(self, context, worker):
+        options = context.new_page()
+        url = worker.url.rsplit("/", 1)[0] + "/options.html"
+        options.goto(url)
+        commands = options.evaluate("chrome.commands.getAll()")
+        shortcut, = [c["shortcut"] for c in commands if c["name"] == "start-capture"]
+        expect(options.locator("#current-shortcut")).to_have_text(shortcut or "未设置")
+        scale = options.locator("#export-scale")
+        scale.select_option("3")
+        options.wait_for_function("async () => (await chrome.storage.local.get('exportScale')).exportScale === '3'")
+        options.goto(url + "?popup=1")
+        expect(scale).to_have_value("3")
+        if shortcut:
+            expect(options.locator("#popup-shortcut")).to_have_text(shortcut)
+        scale.select_option("1")
+        expect(scale).to_be_enabled()
+        options.goto(url)
+        expect(scale).to_have_value("1")
+        # Replace only the native dialog. Exercise the packaged control and storage listener.
+        options.evaluate("""() => {
+          chrome.permissions.request = async ({permissions}) => {
+            window.requested = permissions;
+            return false;
+          };
+        }""")
+        options.locator("#mp4-enabled").click()
+        expect(options.locator("#mp4-status")).to_contain_text("未授予")
+        expect(options.locator("#mp4-enabled")).not_to_be_checked()
+        self.assertCountEqual(options.evaluate("window.requested"), ["downloads", "tabCapture"])
+        # Simulate a stale opt-in after revocation. Use real permissions and worker APIs.
+        allowed = worker.evaluate("""async () => {
+          await chrome.storage.local.set({mp4Enabled:true});
+          await chrome.permissions.remove({permissions:['downloads','tabCapture']});
+          return (await chromeSelectionOptions()).recordMp4;
+        }""")
+        self.assertFalse(allowed)
+        options.close()
 
     def check_capture(self, context):
         worker = (context.service_workers or [context.wait_for_event("serviceworker", timeout=10000)])[0]
@@ -45,6 +91,9 @@ class ExtensionSmoke(unittest.TestCase):
         page.route("**/*", lambda route: route.abort())
         page.route(URL, lambda route: route.fulfill(content_type="text/html", body=PAGE))
         page.goto(URL)
+        self.check_settings(context, worker)
+        page.bring_to_front()
+        self.assertAlmostEqual(page.evaluate("devicePixelRatio"), 1.25, places=2)
         # Don't change the developer's system clipboard. Only read/write in isolated CI.
         clipboard = os.getenv("XSHOT_TEST_CLIPBOARD") == "1"
         if clipboard:

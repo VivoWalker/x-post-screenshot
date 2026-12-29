@@ -7,7 +7,7 @@ import unittest
 from playwright.sync_api import sync_playwright
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.getenv("XSHOT_EXTENSION_ROOT") or Path(__file__).resolve().parents[1]).resolve()
 URL = 'https://x.com/author/status/42'
 PHOTO = 'https://pbs.twimg.com/media/'
 POSTER = 'https://pbs.twimg.com/ext_tw_video_thumb/2/pu/img/poster.jpg'
