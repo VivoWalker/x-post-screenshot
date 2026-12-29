@@ -1586,3 +1586,37 @@ test("only completed downloads claim success, including when clipboard access is
     }
   }
 });
+
+test("closed or reloaded tabs release queued snapshots and allow another capture", async () => {
+  for (const event of ["removed", "loading", "discarded"]) {
+    const f = fixture();
+    const send = f.chrome.runtime.sendMessage;
+    f.chrome.runtime.sendMessage = message => message.type === "X_SHOT_RENDER_POSTS"
+      ? new Promise(() => {}) : send(message);
+    const submit = id => f.send("X_SHOT_SELECTION", id, {
+      selection: {}, snapshot: { posts: [{ id: "1", text: "post" }] }
+    });
+    const active = submit("first");
+    await new Promise(setImmediate);
+    const queued = submit("second");
+    if (event === "removed") f.chrome.tabs.onRemoved.fire(3);
+    else f.chrome.tabs.onUpdated.fire(3, event === "loading" ? { status: event } : { discarded: true });
+    for (const result of await Promise.all([active, queued])) assert.match(result.error, /关闭或刷新/);
+    assert.equal((await f.start("next")).ok, true);
+  }
+});
+
+test("cancellation and synchronous search failure release download listeners", async () => {
+  const f = fixture();
+  const changed = event();
+  const cancelled = [];
+  f.chrome.downloads = { onChanged: changed, search() { throw Error("gone"); }, cancel(id) { cancelled.push(id); } };
+  await assert.rejects(f.context.waitForDownload(6), /gone/);
+  assert.equal(changed.listeners.size, 0);
+  const controller = new AbortController();
+  const pending = f.context.waitForDownload(7, "MP4", controller.signal);
+  controller.abort(new Error("cancelled"));
+  await assert.rejects(pending, /cancelled/);
+  assert.deepEqual(cancelled, [7]);
+  assert.equal(changed.listeners.size, 0);
+});

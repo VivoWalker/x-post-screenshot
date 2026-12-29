@@ -78,7 +78,7 @@ async function deliverFirefoxDownload(job, { blob, dataUrl, filename, formatMeta
       const downloadId = await job.step(() => downloads.download({
         url, filename, saveAs: false, conflictAction: "uniquify"
       }));
-      await waitForDownload(downloadId, formatMeta.label);
+      await waitForDownload(downloadId, formatMeta.label, job.controller.signal);
       return { filename, downloadConfirmed: true };
     } finally {
       job.downloading = false;
@@ -103,12 +103,12 @@ installCaptureController(async (job, selection, snapshot) => {
 
   if (snapshot) {
     const complete = await completePostSnapshot(job, selection, snapshot);
-    const result = await xShotRenderPostSnapshot(
+    const result = await job.step(() => xShotRenderPostSnapshot(
       complete,
       job.controller.signal,
       encodeImageInFirefoxWorker,
       { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
-    );
+    ), 90000);
     if (!result?.blob?.size) throw new Error("后台截图未生成有效的图片");
     let dataUrl = null;
     const getDataUrl = async () => dataUrl ||= await job.step(() => blobToDataUrl(result.blob));

@@ -110,7 +110,7 @@ installCaptureController(async (job, selection, snapshot) => {
       url: recording.dataUrl, filename, saveAs: false, conflictAction: "uniquify"
     }));
     recording.dataUrl = null;
-    await waitForDownload(downloadId, "MP4");
+    await waitForDownload(downloadId, "MP4", job.controller.signal);
     let shown = true;
     try { await chrome.downloads.show(downloadId); } catch { shown = false; }
     await notify(tabId, "success", recording.truncated
@@ -227,7 +227,7 @@ async function deliverPngOutput(job, {
         const downloadId = await job.step(() => chrome.downloads.download({
           url: downloadUrl, filename, saveAs: false, conflictAction: "uniquify"
         }));
-        await waitForDownload(downloadId, formatMeta.label);
+        await waitForDownload(downloadId, formatMeta.label, job.controller.signal);
         downloadConfirmed = true;
         savedPath = downloadDisplayPath(filename, true);
       } finally {
@@ -280,7 +280,7 @@ function scheduleOffscreenIdleClose() {
   const timer = setTimeout(() => {
     offscreenPool.idleTimer = null;
     if (activeCapture) return;
-    void closeOffscreenDocument();
+    void closeOffscreenDocument().catch(() => {});
   }, OFFSCREEN_IDLE_MS);
   timer?.unref?.();
   offscreenPool.idleTimer = timer;
@@ -293,7 +293,11 @@ async function closeOffscreenDocument() {
   if (offscreenPool.closing) return offscreenPool.closing;
   const task = (async () => {
     if (await bounded(hasOffscreenDocument(), 3000)) {
-      await bounded(chrome.offscreen.closeDocument(), 3000);
+      try {
+        await bounded(chrome.offscreen.closeDocument(), 3000);
+      } catch (error) {
+        if (await bounded(hasOffscreenDocument(), 3000)) throw error;
+      }
     }
   })().finally(() => {
     if (offscreenPool.closing === task) offscreenPool.closing = null;
@@ -311,7 +315,10 @@ function isOffscreenDisconnectError(error) {
 async function startOffscreenRender(job, fields, ms) {
   const sendRender = () => job.step(() =>
     chrome.runtime.sendMessage({ target: "offscreen", type: "X_SHOT_RENDER_POSTS", jobId: job.id, ...fields }), ms
-  ).then(requireSuccess);
+  ).then(result => {
+    if (!result) throw new Error("Offscreen message channel closed without a response");
+    return requireSuccess(result);
+  });
   let { reused } = await ensureOffscreenDocument(job, ["BLOBS"]);
   const coldRetryDelays = [80, 200];
   let coldRetries = 0;
@@ -323,7 +330,7 @@ async function startOffscreenRender(job, fields, ms) {
       job.controller.signal.throwIfAborted();
       const disconnected = isOffscreenDisconnectError(error);
       const message = error?.message || "";
-      if (reused && !recreatedFromReuse && (disconnected || /截图任务冲突/.test(message))) {
+      if (!recreatedFromReuse && ((reused && disconnected) || /截图任务冲突|任务等待超时/.test(message))) {
         recreatedFromReuse = true;
         await closeOffscreenDocument();
         ({ reused } = await ensureOffscreenDocument(job, ["BLOBS"]));
@@ -368,7 +375,7 @@ async function ensureOffscreenDocument(job, reasons = ["BLOBS", "USER_MEDIA"]) {
   offscreenPool.reusable = false;
   // A previous worker may have stopped while it owned this document.
   if (await job.step(() => hasOffscreenDocument())) {
-    await job.step(() => chrome.offscreen.closeDocument());
+    await job.step(() => closeOffscreenDocument(), 10000);
   }
   offscreenPool.hasUserMedia = needsUserMedia;
   const creating = chrome.offscreen.createDocument({

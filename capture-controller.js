@@ -83,18 +83,24 @@ function downloadDisplayPath(filename, nativeDownload) {
   return String(filename || "").split("/").pop() || filename;
 }
 
-function waitForDownload(id, label = "PNG") {
+function waitForDownload(id, label = "PNG", signal) {
   const downloads = extensionApi.downloads;
   return new Promise((resolve, reject) => {
     let settled = false;
     const timeout = setTimeout(() => {
-      downloads.cancel?.(id)?.catch?.(() => {});
-      finish(new Error(`${label} 下载超时`));
+      cancel(new Error(`${label} 下载超时`));
     }, 120000);
+    function cancel(error) {
+      if (settled) return;
+      finish(error);
+      try { downloads.cancel?.(id)?.catch?.(() => {}); } catch { /* already removed */ }
+    }
+    const abort = () => cancel(signal.reason);
     function finish(error) {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
       downloads.onChanged.removeListener(onChanged);
       if (error) reject(error); else resolve();
     }
@@ -104,7 +110,9 @@ function waitForDownload(id, label = "PNG") {
       if (change.state.current === "interrupted") finish(new Error(`${label} 下载中断`));
     }
     downloads.onChanged.addListener(onChanged);
-    downloads.search({ id }).then(([item]) => {
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) return abort();
+    Promise.resolve().then(() => downloads.search({ id })).then(([item]) => {
       if (!item) return finish(new Error(`找不到 ${label} 下载任务`));
       if (item.state === "complete") finish();
       if (item?.state === "interrupted") finish(new Error(`${label} 下载中断`));
@@ -119,10 +127,22 @@ function installCaptureController(run, cleanup, selectionOptions) {
   extensionApi.tabs.onActivated.addListener(({ tabId, windowId }) => {
     if (activeCapture?.windowId === windowId && activeCapture.tabId !== tabId) cancelViewportCapture();
   });
-  extensionApi.tabs.onRemoved.addListener((id) => { if (activeCapture?.tabId === id) cancelViewportCapture(); });
+  // SPA route changes keep the same document. A reload or close invalidates
+  // the content script and every queued clipboard promise belonging to it.
+  function invalidateTab(id) {
+    const error = "原标签页已关闭或刷新，截图已取消";
+    for (let i = pendingBackgroundJobs.length - 1; i >= 0; i--) {
+      if (pendingBackgroundJobs[i].tab.id !== id) continue;
+      const [entry] = pendingBackgroundJobs.splice(i, 1);
+      try { entry.respond({ ok: false, error }); } catch { /* disconnected */ }
+    }
+    if (activeCapture?.tabId === id) activeCapture.controller.abort(new Error(error));
+  }
+  extensionApi.tabs.onRemoved.addListener(invalidateTab);
   extensionApi.tabs.onDetached.addListener((id) => { if (activeCapture?.tabId === id) cancelViewportCapture(); });
   extensionApi.tabs.onUpdated.addListener((id, change) => {
-    if (activeCapture?.tabId === id && (change.url || change.status === "loading" || change.discarded)) cancelViewportCapture();
+    if (change.status === "loading" || change.discarded) invalidateTab(id);
+    else if (activeCapture?.tabId === id && change.url) cancelViewportCapture();
   });
   extensionApi.windows.onRemoved.addListener((id) => { if (activeCapture?.windowId === id) cancelViewportCapture(); });
   extensionApi.windows.onFocusChanged.addListener((id) => {
@@ -177,7 +197,7 @@ function installCaptureController(run, cleanup, selectionOptions) {
             }
           }
         }
-        cancelCapture("截图已取消");
+        job.controller.abort(new Error("截图已取消"));
         respond({ ok: true });
       }
       return;
