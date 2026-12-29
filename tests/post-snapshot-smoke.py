@@ -18,9 +18,13 @@ class PostSnapshotSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pw = sync_playwright().start()
-        cls.browser = cls.pw.chromium.launch(executable_path=(
-            os.getenv('CHROMIUM') or shutil.which('chromium') or (str(CHROME) if CHROME.is_file() else None)
-        ))
+        if os.getenv("XSHOT_BROWSER") == "firefox":
+            cls.browser = cls.pw.firefox.launch()
+        else:
+            cls.browser = cls.pw.chromium.launch(executable_path=(
+                os.getenv('CHROMIUM') or shutil.which('chromium') or (str(CHROME) if CHROME.is_file() else None)
+            ))
+        print(cls.browser.browser_type.name, cls.browser.version, flush=True)
 
     @classmethod
     def tearDownClass(cls):

@@ -11,7 +11,7 @@ node build-firefox.js
 
 浏览器用例使用本地拦截的 X 页面、真实 Canvas、Async Clipboard、MediaRecorder 和音视频轨道。扩展消息通过测试适配器传递，录屏输入来自 Canvas 与 Web Audio。ffprobe 检查 MP4 中的两种流、输出尺寸与末端包时间差。Node 用例模拟标签页切换、后台消息、下载与编码异常。
 
-后台 PNG 有两组独立的浏览器用例，分别验证帖子数据提取及补齐、分享卡片排版及输出尺寸。使用相同的 Python Playwright 和 Chromium 环境运行。
+设置环境变量 `XSHOT_BROWSER=firefox` 并执行 `python -m playwright install firefox` 可在 Firefox 引擎中运行下面两组测试。默认使用 Chromium。后台 PNG 有两组独立的浏览器用例，分别验证帖子数据提取及补齐、分享卡片排版及输出尺寸。使用相同的 Python Playwright 和 Chromium 环境运行。
 
 ```sh
 python tests/post-snapshot-smoke.py

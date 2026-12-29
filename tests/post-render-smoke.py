@@ -43,9 +43,12 @@ class PostRenderSmoke(unittest.TestCase):
     def setUpClass(cls):
         cls.playwright = sync_playwright().start()
         cls.addClassCleanup(cls.playwright.stop)
-        cls.browser = cls.playwright.chromium.launch(executable_path=os.getenv("CHROMIUM") or shutil.which("chromium"))
+        if os.getenv("XSHOT_BROWSER") == "firefox":
+            cls.browser = cls.playwright.firefox.launch()
+        else:
+            cls.browser = cls.playwright.chromium.launch(executable_path=os.getenv("CHROMIUM") or shutil.which("chromium"))
         cls.addClassCleanup(cls.browser.close)
-        print("Chromium", cls.browser.version, flush=True)
+        print(cls.browser.browser_type.name, cls.browser.version, flush=True)
 
     def setUp(self):
         self.context = self.browser.new_context()

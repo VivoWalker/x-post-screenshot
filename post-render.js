@@ -200,11 +200,10 @@ globalThis.xShotRenderPostSnapshot = (() => {
     });
   }
 
-  function loadImage(source, signal) {
+  function loadImage(source, signal, image = new Image()) {
     signal.throwIfAborted();
     // Chrome offscreen documents can deliver load while decode() remains pending.
     return new Promise((resolve, reject) => {
-      const image = new Image();
       const cleanup = () => {
         image.onload = image.onerror = null;
         signal.removeEventListener("abort", abort);
@@ -223,7 +222,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         reject(new Error("无法读取图片"));
       };
       signal.addEventListener("abort", abort, { once: true });
-      image.src = source;
+      if (source) image.src = source;
     });
   }
 
@@ -937,6 +936,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
         ]);
       }
       signal.throwIfAborted();
+      // Firefox can still report zero intrinsic height for the last detached
+      // images after their data URLs have been decoded by createImageBitmap.
+      const pending = Array.from(sheet.querySelectorAll?.("img[src]") || [])
+        .filter(image => image.complete === false && !image.naturalWidth);
+      if (pending.length) {
+        await Promise.all(pending.map(image => loadImage(null, signal, image)));
+      }
       const logical = measure(sheet);
       return { sheet, logical, background: outerBg };
     } finally {

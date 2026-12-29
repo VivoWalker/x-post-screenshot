@@ -646,6 +646,10 @@
       }
       props.push(prop);
     }
+    // Firefox exposes these aliases via getPropertyValue but not style enumeration.
+    for (const prop of ["-webkit-line-clamp", "-webkit-box-orient"]) {
+      if (!props.includes(prop) && sampleStyle.getPropertyValue(prop)) props.push(prop);
+    }
     cachedVisualProps = props;
     cachedHtmlProps = props.filter((prop) => !SVG_ONLY_PROPS.has(prop));
     return props;
