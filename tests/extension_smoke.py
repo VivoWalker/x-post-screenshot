@@ -49,29 +49,45 @@ class ExtensionSmoke(unittest.TestCase):
         clipboard = os.getenv("XSHOT_TEST_CLIPBOARD") == "1"
         if clipboard:
             context.grant_permissions(["clipboard-read", "clipboard-write"], origin="https://x.com")
-        worker.evaluate("action => chrome.storage.local.set({outputAction:action, exportScale:'1'})",
-                        "both" if clipboard else "download")
-        for _ in range(12):
+        # Exercise downloads on the cold and warm paths without depending on
+        # Chromium allowing a burst of automatic downloads from one origin.
+        for index in range(12):
+            download_expected = not clipboard or index in (0, 11)
+            action = ("both" if download_expected else "copy") if clipboard else "download"
+            print(f"capture {index+1}/12, action={action}", flush=True)
+            worker.evaluate("action => chrome.storage.local.set({outputAction:action, exportScale:'1'})", action)
+            width = 400 + index  # detect stale clipboard contents
+            page.locator("article").evaluate("(el,w) => el.style.width = w + 'px'", width)
             result = worker.evaluate("() => enterSelectionMode(undefined, chromeSelectionOptions)")
             self.assertTrue(result["started"])
             expect(page.locator("#x-shot-toast")).to_contain_text("后台 PNG")
-            with page.expect_download(timeout=10000) as download:
-                page.locator("[data-testid=tweetText]").click()
-            image = download.value.path().read_bytes()
-            self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
-            self.assertEqual(int.from_bytes(image[16:20], "big"), 400)
-            height = int.from_bytes(image[20:24], "big")
-            self.assertTrue(140 < height < 300, height)
+            body = page.locator("[data-testid=tweetText]")
+            toast = page.locator("#x-shot-toast")
+            height = None
+            if download_expected:
+                with page.expect_download(timeout=10000) as download:
+                    body.click()
+                    expect(toast).to_contain_text("已发起下载")
+                image = download.value.path().read_bytes()
+                self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(int.from_bytes(image[16:20], "big"), width)
+                height = int.from_bytes(image[20:24], "big")
+                self.assertTrue(140 < height < 300, height)
+            else:
+                body.click()
+                expect(toast).to_contain_text("已复制")
             self.assertEqual(page.locator("textarea").input_value(), "Unsent draft")
             self.assertEqual(page.evaluate("scrollY"), 0)
-            expect(page.locator("#x-shot-toast")).to_contain_text("已发起下载")
             if clipboard:
                 dimensions = page.evaluate("""async () => {
                     const [item] = await navigator.clipboard.read();
                     const png = await createImageBitmap(await item.getType('image/png'));
                     return [png.width, png.height];
                 }""")
-                self.assertEqual(dimensions, [400, height])
+                self.assertEqual(dimensions[0], width)
+                self.assertTrue(140 < dimensions[1] < 300)
+                if download_expected:
+                    self.assertEqual(dimensions[1], height)
             # Wait for the controller's release handshake, not just the notification.
             idle = worker.evaluate("""async () => {
               for (let i = 0; i < 100; i++) {
