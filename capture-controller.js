@@ -504,19 +504,19 @@ function buildPngFilename(selection, snapshot, now) {
   return `X-Post-Screenshot/${prefix}x-${handle || "post"}-${id}.${ext}`;
 }
 
-function notifyPngReady(tabId, result, { wantsCopy = true, wantsDownload = false, filename = "", formatLabel = "PNG", deferredJobId } = {}) {
-  if (deferredJobId) {
-    return notify(tabId, "info", `${formatLabel} 已保存至下载目录/${filename}`, { deferredJobId });
+function notifyPngReady(tabId, result, {
+  wantsCopy = true, wantsDownload = false, filename = "", formatLabel = "PNG",
+  downloadConfirmed = false, deferredJobId
+} = {}) {
+  if (!wantsDownload) {
+    const text = result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板";
+    return notify(tabId, "success", text);
   }
-  let text;
-  if (wantsCopy && wantsDownload) {
-    text = `已复制到剪贴板并保存至下载目录/${filename}`;
-  } else if (wantsDownload) {
-    text = `${formatLabel} 已保存至下载目录/${filename}`;
-  } else {
-    text = result.scaled ? `已缩放至 ${result.width} × ${result.height} 并复制` : "已复制到剪贴板";
-  }
-  return notify(tabId, "success", text);
+  // A page link can request a download but cannot observe cancellation or completion.
+  const status = downloadConfirmed ? `已保存至下载目录/${filename}` : `已发起下载（${filename}）`;
+  if (deferredJobId) return notify(tabId, "info", `${formatLabel} ${status}`, { deferredJobId });
+  const prefix = wantsCopy ? "已复制到剪贴板，" : `${formatLabel} `;
+  return notify(tabId, downloadConfirmed ? "success" : "info", prefix + status);
 }
 
 function mergePostSnapshot(original, loaded) {

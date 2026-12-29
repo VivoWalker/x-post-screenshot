@@ -906,7 +906,7 @@ test("Firefox background PNG path completes snapshot, copies via browser.clipboa
   assert.deepEqual(clipboardWrites, [{ len: 4, fmt: "png" }]);
   assert.deepEqual(pageMessages, [{ type: "X_SHOT_DOWNLOAD", dataUrl: "data:image/png;base64,AQIDBA==", filename: "X-Post-Screenshot/x-ff-12.png" }]);
   // Page download fallback reports basename (no fake X-Post-Screenshot/ subfolder).
-  assert.deepEqual(notices.map((m) => ({ ...m })), [{ wantsCopy: true, wantsDownload: true, filename: "x-ff-12.png", formatLabel: "PNG" }]);
+  assert.deepEqual(notices.map((m) => ({ ...m })), [{ wantsCopy: true, wantsDownload: true, filename: "x-ff-12.png", downloadConfirmed: false, formatLabel: "PNG" }]);
 });
 
 test("Chrome optional permissions gate MP4 and native downloads.download cleanly", async () => {
@@ -1321,7 +1321,7 @@ test("Firefox native downloads permission saves to X-Post-Screenshot subfolder a
   assert.equal(downloads.length, 1);
   assert.equal(downloads[0].filename, "X-Post-Screenshot/x-ff-88.webp");
   assert.deepEqual(notices.map((m) => ({ ...m })), [{
-    wantsCopy: false, wantsDownload: true, filename: "X-Post-Screenshot/x-ff-88.webp", formatLabel: "WebP"
+    wantsCopy: false, wantsDownload: true, filename: "X-Post-Screenshot/x-ff-88.webp", downloadConfirmed: true, formatLabel: "WebP"
   }]);
 });
 
@@ -1564,4 +1564,23 @@ test("readPostInWorkTab retries early-skeleton needsLoad replies and returns aft
   const stuck = await f.context.readPostInWorkTab({ ...workJob, id: "w-stuck" }, "889", false, {});
   assert.equal(stuckReads, 5);
   assert.equal(stuck[0].needsLoad, true);
+});
+
+test("only completed downloads claim success, including when clipboard access is deferred", async () => {
+  const { context, trace } = fixture();
+  for (const downloadConfirmed of [false, true]) {
+    for (const mode of ["download", "both", "deferred"]) {
+      const deferredJobId = mode === "deferred" ? "pending" : undefined;
+      await context.notifyPngReady(3, {}, {
+        wantsCopy: mode !== "download", wantsDownload: true, filename: "x.png",
+        downloadConfirmed, deferredJobId
+      });
+      const notice = trace.at(-1);
+      assert.equal(notice.deferredJobId, deferredJobId);
+      assert.equal(notice.kind, downloadConfirmed && !deferredJobId ? "success" : "info");
+      assert.equal(notice.text.includes("已复制"), mode === "both");
+      assert.equal(notice.text.includes("已保存"), downloadConfirmed);
+      assert.equal(notice.text.includes("已发起下载"), !downloadConfirmed);
+    }
+  }
 });

@@ -81,7 +81,7 @@ async function deliverFirefoxDownload(job, { blob, dataUrl, filename, formatMeta
       if (typeof waitForDownload === "function") {
         await waitForDownload(downloadId, formatMeta.label);
       }
-      return typeof downloadDisplayPath === "function" ? downloadDisplayPath(filename, true) : filename;
+      return { filename, downloadConfirmed: true };
     } finally {
       job.downloading = false;
       if (objectUrl) {
@@ -92,9 +92,7 @@ async function deliverFirefoxDownload(job, { blob, dataUrl, filename, formatMeta
   }
   const resolvedDataUrl = dataUrl || await job.step(() => blobToDataUrl(blob));
   await job.page("X_SHOT_DOWNLOAD", { dataUrl: resolvedDataUrl, filename });
-  return typeof downloadDisplayPath === "function"
-    ? downloadDisplayPath(filename, false)
-    : (filename.split("/").pop() || filename);
+  return { filename: filename.split("/").pop(), downloadConfirmed: false };
 }
 
 installCaptureController(async (job, selection, snapshot) => {
@@ -131,11 +129,11 @@ installCaptureController(async (job, selection, snapshot) => {
         }
       }
     }
-    let savedPath = "";
+    let download = {};
     if (wantsDownload) {
       const filename = buildPngFilename(selection, complete);
       const downloadBlob = result.downloadBlob || result.blob;
-      savedPath = await deliverFirefoxDownload(job, {
+      download = await deliverFirefoxDownload(job, {
         blob: downloadBlob,
         dataUrl: downloadBlob === result.blob ? dataUrl : null,
         filename,
@@ -147,7 +145,7 @@ installCaptureController(async (job, selection, snapshot) => {
       ...(deferredCopy ? { deferredJobId: job.id } : {}),
       wantsCopy,
       wantsDownload,
-      filename: savedPath,
+      ...download,
       formatLabel: formatMeta.label
     });
     return;
@@ -177,13 +175,13 @@ installCaptureController(async (job, selection, snapshot) => {
         await copyPng(job, result.dataUrl);
       }
     }
-    let savedPath = "";
+    let download = {};
     if (wantsDownload) {
       const filename = typeof buildPngFilename === "function"
         ? buildPngFilename(selection) : `X-Post-Screenshot/x-post-${Date.now()}.${formatMeta.ext}`;
       const downloadBlob = result.downloadBlob || result.blob || null;
       const downloadDataUrl = result.downloadDataUrl || (downloadBlob ? null : result.dataUrl);
-      savedPath = await deliverFirefoxDownload(job, {
+      download = await deliverFirefoxDownload(job, {
         blob: downloadBlob,
         dataUrl: downloadDataUrl,
         filename,
@@ -196,7 +194,7 @@ installCaptureController(async (job, selection, snapshot) => {
       await notifyPngReady(job.tabId, result, {
         wantsCopy,
         wantsDownload,
-        filename: savedPath,
+        ...download,
         formatLabel: formatMeta.label
       });
     } else {

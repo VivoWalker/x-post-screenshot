@@ -217,6 +217,7 @@ async function deliverPngOutput(job, {
 
   let filename = "";
   let savedPath = "";
+  let downloadConfirmed = false;
   if (wantsDownload) {
     filename = buildPngFilename(selection, snapshot);
     if (typeof chrome.downloads?.download === "function" && await hasOptionalPermission("downloads")) {
@@ -227,6 +228,7 @@ async function deliverPngOutput(job, {
           url: downloadUrl, filename, saveAs: false, conflictAction: "uniquify"
         }));
         await waitForDownload(downloadId, formatMeta.label);
+        downloadConfirmed = true;
         savedPath = downloadDisplayPath(filename, true);
       } finally {
         job.downloading = false;
@@ -243,6 +245,7 @@ async function deliverPngOutput(job, {
     wantsCopy,
     wantsDownload,
     filename: savedPath,
+    downloadConfirmed,
     formatLabel: formatMeta.label
   });
 }
