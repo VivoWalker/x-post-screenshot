@@ -9,7 +9,7 @@ node build-firefox.js
 
 浏览器测试需要 Python 3、Python Playwright 和 Chromium。运行 `python tests/browser_smoke.py`。若 Chromium 不在 PATH，可设置 `CHROMIUM` 为浏览器可执行文件的路径。MP4 音视频流及同步检查需要 PATH 中的 ffprobe。缺少该工具时，浏览器仍运行录制和容器检查，音视频流用例标为跳过。
 
-浏览器用例使用本地拦截的 X 页面、真实 Canvas、Async Clipboard、MediaRecorder 和音视频轨道。扩展消息通过测试适配器传递，录屏输入来自 Canvas 与 Web Audio。ffprobe 检查 MP4 中的两种流、输出尺寸与末端包时间差。Node 用例模拟标签页切换、后台消息、下载与编码异常。
+浏览器用例使用本地拦截的 X 页面、真实 Canvas、Async Clipboard、MediaRecorder 和音视频轨道。扩展消息通过测试适配器传递，录屏输入来自 Canvas 与 Web Audio。ffprobe 检查 MP4 中的两种流、输出尺寸与首尾包时间差。Node 用例模拟标签页切换、后台消息、下载与编码异常。
 
 设置环境变量 `XSHOT_BROWSER=firefox` 并执行 `python -m playwright install firefox` 可在 Firefox 引擎中运行下面两组测试。默认使用 Chromium。后台 PNG 有两组独立的浏览器用例，分别验证帖子数据提取及补齐、分享卡片排版及输出尺寸。使用相同的 Python Playwright 和 Chromium 环境运行。
 
@@ -26,7 +26,18 @@ python tests/post-render-smoke.py
 
 执行 `python -m playwright install chromium` 后运行 `python tests/extension_smoke.py`。可设置 `EXT_CHROMIUM` 指向支持加载扩展的 Chromium 可执行文件。测试在临时配置中装入实际构建的 Chrome 扩展，由 Service Worker 启动选帖，在本地模拟的 X 详情页连续验证 12 次不同宽度的截图、尺寸、回复区排除、原页状态、队列清空及离屏文档数量。仅在隔离的 CI 中设置 `XSHOT_TEST_CLIPBOARD=1` 逐次检查剪贴板，并在首尾两次同时验证下载，该选项会写入系统剪贴板。
 
-## 桌面浏览器验收
+## 0.9.7 自动化验收范围
+
+| 环境 | 测试内容 |
+| --- | --- |
+| Chrome 与 Playwright Firefox | 本地 X 结构样例覆盖长正文、引用轮播、链接卡片、四图网格、回复框排除。浅色 1.25 和深色 1.5 使用浏览器 DPR 模拟，网格按 1、1.25、1.5、2 倍输出并检查 PNG 像素 |
+| 打包后的 Chromium 扩展 | `python tests/extension_smoke.py` 在独立配置中加载打包目录，核对命令注册、选项与 popup 布局的设置互读、模拟拒绝权限及无权限时的静态回退、12 次截图与离屏重建。仅在隔离 CI 中设置 `XSHOT_TEST_CLIPBOARD=1` 读写剪贴板，本地默认只测下载 |
+| Chrome 和 Chromium 扩展处理页 | 测试注入拒绝录制、清理后重试和真实 MP4 编码。扩展测试在标签页加载打包的 offscreen.html。ffprobe 核对尺寸、音视频轨道各自跨度超过 0.5 秒、首尾包时间戳差分别小于 250 ms |
+| 标准 Firefox | 安装 Selenium 4.32.0 和 geckodriver 后执行 `npm run build:firefox`、`python tests/firefox_extension_smoke.py`。临时安装 dist/firefox，核对快捷键、设置持久化、隐藏 MP4。另设 `XSHOT_EXTENSION_ROOT=dist/firefox` 和 `XSHOT_BROWSER=firefox` 对构建产物运行两组 Playwright 测试 |
+
+## 需人工实机确认（登录 X）
+
+自动化不覆盖真实账号时间线、浏览器工具栏弹窗、物理快捷键冲突、原生授权对话框的同意与撤销、真实 tabCapture 音源、系统缩放与签名安装。Firefox 的真实剪贴板和下载也需手测。下表列出验收步骤和预期结果，不代表已通过。
 
 | 场景 | 执行步骤 | 验收结果 |
 | --- | --- | --- |
