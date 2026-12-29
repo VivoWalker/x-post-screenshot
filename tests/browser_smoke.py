@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import unittest
 
 from playwright.sync_api import expect, sync_playwright
+
+from mp4_fixture import check_recording
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = """<meta charset="utf-8"><style>article{width:300px;min-height:140px}
@@ -1424,50 +1425,7 @@ class BrowserSmoke(unittest.TestCase):
     def test_real_mp4_audio_video(self):
         self.script("png-stitch.js")
         self.script("offscreen.js")
-        output = self.page.evaluate("""async () => {
-          const c=document.createElement('canvas'); c.width=320;c.height=240;
-          const ctx=c.getContext('2d');
-          function paint() {
-            ctx.fillStyle='green';ctx.fillRect(0,0,320,240);
-            ctx.fillStyle='#ff00ff';ctx.fillRect(8,8,24,24);
-            ctx.fillStyle='#00ffff';ctx.fillRect(288,208,24,24);
-          }
-          paint(); const timer=setInterval(paint,40);
-          const audio=new AudioContext(), dest=audio.createMediaStreamDestination(), osc=audio.createOscillator();
-          osc.connect(dest);osc.start(); await audio.resume();
-          const stream=new MediaStream([...c.captureStream(24).getTracks(),...dest.stream.getAudioTracks()]);
-          Object.defineProperty(navigator.mediaDevices,'getUserMedia',{value:async()=>stream});
-          const send=(type,fields={})=>handleMessage({type,jobId:'j',...fields});
-          try {
-            const capture={width:320,height:240,top:0,left:0};
-            const rect={left:40,top:50,width:100,height:90};
-            await send('X_SHOT_BEGIN',{capture});
-            await send('X_SHOT_FRAME',{dataUrl:c.toDataURL(),frame:{scrollY:0,contentTop:0,contentBottom:240,viewportWidth:320,viewportHeight:240}});
-            await send('X_SHOT_FINISH',{forVideo:true});
-            await send('X_SHOT_RECORD_BEGIN',{capture,layout:{documentVideoRect:rect,preservePostLayout:true}});
-            await send('X_SHOT_RECORD_CALIBRATE',{markers:{first:{x:20,y:20},second:{x:300,y:220}}});
-            await send('X_SHOT_RECORD_START',{videoRect:rect});
-            await new Promise(r=>setTimeout(r,1000));
-            const result=await send('X_SHOT_RECORD_FINISH');
-            if(stream.getTracks().some(t=>t.readyState!=='ended')) throw Error('live track after finish');
-            return result.dataUrl;
-          } finally { clearInterval(timer); dispose();osc.stop(); await audio.close(); }
-        }""")
-        data = base64.b64decode(output.split(",", 1)[1])
-        self.assertIn(b"ftyp", data[:32])
-        ffprobe = shutil.which("ffprobe")
-        if not ffprobe:
-            self.skipTest("Recording produced MP4. ffprobe is required for stream and sync assertions.")
-        probe = subprocess.run([ffprobe, "-v", "error", "-show_streams", "-show_packets", "-of", "json", "pipe:0"],
-            input=data, capture_output=True, check=True)
-        media = json.loads(probe.stdout)
-        streams = media["streams"]
-        packets = media["packets"]
-        ends = [max(float(p["pts_time"]) for p in packets if p["codec_type"] == kind) for kind in ("audio", "video")]
-        self.assertLess(abs(ends[0] - ends[1]), 0.25, ends)
-        self.assertEqual({s["codec_type"] for s in streams}, {"audio", "video"})
-        video = next(s for s in streams if s["codec_type"] == "video")
-        self.assertEqual((video["width"], video["height"]), (160, 120))
+        check_recording(self, self.page)
 
 
 if __name__ == "__main__":
