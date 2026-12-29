@@ -58,11 +58,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install browser test dependencies
+      - name: Install Playwright
+        run: python -m pip install playwright==1.66.1
+      - name: Install full Chromium for extension loading
+        timeout-minutes: 4
+        # The extension runs with channel="chromium". Other tests use system Chrome.
+        run: python -m playwright install --no-shell chromium
+      - name: Ensure ffprobe is available
+        timeout-minutes: 3
         run: |
-          python -m pip install playwright==1.66.1
-          python -m playwright install --with-deps chromium
-          sudo apt-get install -y ffmpeg
+          if ! command -v ffprobe >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
+            sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 install -y --no-install-recommends ffmpeg
+          fi
           ffprobe -version
       - name: Test Chrome snapshot, rendering, clipboard and MP4
         run: |
