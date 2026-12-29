@@ -157,14 +157,22 @@ test("Firefox package is self-contained, includes worker & shared DOM scripts, a
     } = firefox;
     assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
     assert.deepEqual(chrome.optional_permissions, ["downloads", "tabCapture"]);
-    assert.equal(chrome.version, JSON.parse(source("package.json")).version);
+    const release = JSON.parse(source("package.json")).version;
+    const rc = release === "1.0.0-rc.1";
+    assert.equal(chrome.version, rc ? "0.9.8" : release);
+    assert.equal(chrome.version_name, rc ? release : undefined);
+    assert.equal(firefox.version, chrome.version);
+    assert.ok(!("version_name" in firefox));
+    assert.match(chrome.version, /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){0,3}$/);
+    assert.ok(chrome.version.split(".").every(n => Number(n) <= 65535));
+    assert.ok(chrome.version.split(".").some(Number));
     assert.equal(chrome.minimum_chrome_version, "116");
     assert.ok(!("content_scripts" in chrome));
     assert.ok(!("content_scripts" in firefox));
     assert.deepEqual(optional_permissions, ["downloads"]);
     assert.deepEqual(
       Object.keys(firefox).sort(),
-      [...Object.keys(chrome).filter((key) => key !== "minimum_chrome_version"), "browser_specific_settings"].sort()
+      [...Object.keys(chrome).filter((key) => key !== "minimum_chrome_version" && key !== "version_name"), "browser_specific_settings"].sort()
     );
     assert.deepEqual(background.scripts, ["capture-controller.js", "png-stitch.js", "post-render.js", "firefox-background.js"]);
     assert.deepEqual(permissions, ["activeTab", "clipboardWrite", "scripting", "storage"]);
@@ -381,6 +389,10 @@ test("pack script creates clean Chrome ZIP/CRX3 and Firefox ZIP archives with ve
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "x-shot-pack-"));
   try {
     const res = packAll(dir, { writeFiles: true });
+    const release = JSON.parse(source("package.json")).version;
+    assert.equal(path.basename(res.chromeZip), 'x-post-screenshot-chrome-v' + release + '.zip');
+    assert.equal(path.basename(res.chromeCrx), 'x-post-screenshot-chrome-v' + release + '.crx');
+    assert.equal(path.basename(res.firefoxZip), 'x-post-screenshot-firefox-v' + release + '.zip');
     assert.ok(fs.existsSync(res.chromeZip));
     assert.ok(fs.existsSync(res.chromeCrx));
     assert.ok(fs.existsSync(res.firefoxZip));

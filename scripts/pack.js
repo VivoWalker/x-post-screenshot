@@ -205,7 +205,15 @@ function collectFiles(dir, base = dir) {
 
 function packAll(outDir = distDir, { keyPath = null, writeFiles = !checkOnly } = {}) {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
-  const version = manifest.version;
+  const version = require("../package.json").version;
+  // Reserve 1.0.0 for the stable update. Only explicitly mapped RCs may diverge.
+  const numeric = version === "1.0.0-rc.1" ? "0.9.8" : version;
+  if (!/^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){0,3}$/.test(numeric) ||
+      numeric.split(".").some(part => Number(part) > 65535) ||
+      !numeric.split(".").some(Number) || manifest.version !== numeric ||
+      manifest.version_name !== (numeric === version ? undefined : version)) {
+    throw new Error("package.json 与 Chrome 清单版本不匹配或版本无效");
+  }
   const chromeDir = path.join(outDir, "chrome");
   const firefoxDir = path.join(outDir, "firefox");
 
@@ -224,6 +232,15 @@ function packAll(outDir = distDir, { keyPath = null, writeFiles = !checkOnly } =
 
   const chromeEntries = collectFiles(chromeDir);
   const firefoxEntries = collectFiles(firefoxDir);
+  const firefox = JSON.parse(fs.readFileSync(path.join(firefoxDir, "manifest.json"), "utf8"));
+  if (firefox.version !== numeric || "version_name" in firefox) {
+    throw new Error("Firefox 清单版本不匹配");
+  }
+  for (const { name, data } of [...chromeEntries, ...firefoxEntries]) {
+    if (/\.(pem|key|p12|pfx|p8)$/i.test(name) || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(data.toString("latin1"))) {
+      throw new Error("发行包中检测到私钥或密钥文件");
+    }
+  }
   const chromeZipBuf = createZipBuffer(chromeEntries);
   const firefoxZipBuf = createZipBuffer(firefoxEntries);
 
