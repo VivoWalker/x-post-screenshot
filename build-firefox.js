@@ -48,7 +48,7 @@ const firefoxManifest = {
   browser_specific_settings: {
     gecko: {
       id: "x-post-screenshot@vivowalker.github.io",
-      strict_min_version: "121.0",
+      strict_min_version: "126.0",
       data_collection_permissions: { required: ["none"] }
     }
   }

@@ -4,18 +4,20 @@
 
 ## Chrome 安装
 
-先从 GitHub 仓库点击 **Code → Download ZIP** 并解压（或执行 `npm run pack` 生成不含测试文件的干净发行目录 `dist/chrome`、ZIP 包及 CRX3 安装包）；Chrome 需要加载解压后的扩展目录或拖入 `.crx` 安装包。
+需要 Chrome 116 或更新版本，MP4 还需要浏览器支持带音轨的 MP4 编码。[Chrome 116 开始支持跨后台组件传递标签页录制流](https://developer.chrome.com/docs/extensions/reference/api/tabCapture#stream-ids)。
+
+从所需版本下载 Chrome ZIP 并解压，或在源码目录运行 `npm run pack` 生成 `dist/chrome`。Windows 和 macOS 的普通用户请使用下方的解压加载方式，[本地 CRX 安装受 Chrome 分发策略限制](https://developer.chrome.com/docs/extensions/how-to/distribute/install-extensions)。
 
 1. 打开 `chrome://extensions`。
 2. 开启右上角的“开发者模式”。
-3. 点击“加载已解压的扩展程序”，选择本目录。
+3. 点击“加载已解压的扩展程序”，选择包含 Chrome 版 `manifest.json` 的解压目录。
 4. 打开 X，按 `Alt+Shift+S`（macOS 为 `Command+Shift+S`）。
 
 也可以点击浏览器工具栏中的扩展图标展开弹出菜单，直接点击“选择帖子截图”或调整全部设置。快捷键可在 `chrome://extensions/shortcuts` 修改。
 
 ## Firefox 安装与使用
 
-Firefox 版目前提供可临时加载的开发包。电脑需要安装 Node.js；在解压后的仓库目录执行 `node build-firefox.js`，生成 `dist/firefox` 文件夹。然后在 Firefox 地址栏打开 `about:debugging`，选择“此 Firefox”→“临时载入附加组件”，选择 `dist/firefox/manifest.json`。临时附加组件在浏览器重启后会失效；若要在正式版 Firefox 中长期安装，需要将扩展提交 Mozilla 签名，目前仓库不提供已签名的 XPI。
+Firefox 126 起可用 `activeTab` 执行[原样截图](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/captureVisibleTab)，因此最低版本为 126。Firefox 版目前提供可临时加载的开发包。电脑需要安装 Node.js；在解压后的仓库目录执行 `node build-firefox.js`，生成 `dist/firefox` 文件夹。然后在 Firefox 地址栏打开 `about:debugging`，选择“此 Firefox”→“临时载入附加组件”，选择 `dist/firefox/manifest.json`。临时附加组件在浏览器重启后会失效；若要在正式版 Firefox 中长期安装，需要将扩展提交 Mozilla 签名，目前仓库不提供已签名的 XPI。
 
 Firefox 版的快捷键、选帖操作、**后台生成 PNG**、Worker 异步编码与外貌/输出选项均与 Chrome 相同（同样支持单帖、多帖、长图、引用和下游/上游回复）。视频帖会截取静态画面，不会生成 MP4。Firefox 会优先使用扩展的 PNG 剪贴板 API 与可选 `downloads` 权限（写入 `X-Post-Screenshot` 子目录），未授权时回退到页面直接下载至默认下载目录。
 
@@ -25,7 +27,7 @@ Firefox 版的快捷键、选帖操作、**后台生成 PNG**、Worker 异步编
 
 设置面板支持以下配置（下一次进入选帖模式时生效）：
 
-- **截图输出方式**：支持 `仅复制到剪贴板`、`复制并下载图片`、`仅下载图片`。授权下载权限后保存至下载目录的 `X-Post-Screenshot` 文件夹；未授权时页面回退保存至默认下载目录。
+- **截图输出方式**：支持 `仅复制到剪贴板`、`复制并下载图片`、`仅下载图片`。授权下载权限后保存至下载目录的 `X-Post-Screenshot` 文件夹；未授权时由网页发起下载，扩展无法确认下载是否完成，请查看浏览器下载记录。
 - **下载图片格式**：支持 `PNG 无损`、`WebP 轻量`、`JPEG 轻量`（仅影响下载文件，剪贴板复制始终使用 PNG）。
 - **下载文件名带时间戳**：开启后在下载文件名前添加本地时间前缀（`YYYYMMDD-HHMMSS`），方便按时间排序。
 - **后台生成 PNG**：默认开启。关闭后回退至当前标签页的“原样截图”。
@@ -37,7 +39,7 @@ Firefox 版的快捷键、选帖操作、**后台生成 PNG**、Worker 异步编
 
 ## 后台截图
 
-Chrome 与 Firefox 版均默认使用“后台 PNG”，选帖操作栏会高亮显示 `后台 PNG`。点击帖子或确认多选后，扩展会记录当时帖子的完整 DOM 与计算样式，并在后台离屏渲染为保留原推特样式的图片，期间你可以继续滚动、切换标签页、继续连选下一条帖子自动进入后台队列，或按 `Esc` 取消当前及排队中的后台任务。Chrome 在纯图片场景会短时复用空闲 Offscreen 文档与编码线程以保留字体内存缓存，空闲后自动关闭。若后台截图失败，错误提示会附带“原样截图重试”按钮一键回退。
+Chrome 与 Firefox 版均默认使用“后台 PNG”，选帖操作栏会高亮显示 `后台 PNG`。点击帖子或确认多选后，扩展会记录当时帖子的完整 DOM 与计算样式，并在后台离屏渲染为保留原推特样式的图片，期间你可以继续滚动、切换标签页、继续连选下一条帖子自动进入后台队列，或按 `Esc` 取消当前及排队中的后台任务。Chrome 在纯图片场景会短时复用空闲 Offscreen 文档与编码线程以保留字体内存缓存，空闲后自动关闭。如果自动复制失败，可在两分钟内点击「点此复制」重试。每个标签页仅暂存最近一张待复制的图片。若后台截图失败，错误提示会附带“原样截图重试”按钮一键回退。
 
 后台 PNG 保留原帖的主题背景（浅色 / 暗蓝 / 纯黑）、字体排版、正文链接与高亮颜色、认证徽章、Emoji、翻译内容、链接卡片、投票、多图排版、视频静态画面及引用嵌套样式，并对网页字体做了会话内存与 Cache Storage 复用缓存。当前页面缺少可识别的正文、图库或上游回复时，扩展会在同一登录状态的临时后台标签页并行补齐（最多 2 路），结束后自动关闭工作页。
 

@@ -157,7 +157,7 @@ test("Firefox package is self-contained, includes worker & shared DOM scripts, a
     } = firefox;
     assert.deepEqual(common, Object.fromEntries(Object.keys(common).map((key) => [key, chrome[key]])));
     assert.deepEqual(chrome.optional_permissions, ["downloads", "tabCapture"]);
-    assert.equal(chrome.minimum_chrome_version, "114");
+    assert.equal(chrome.minimum_chrome_version, "116");
     assert.ok(!("content_scripts" in chrome));
     assert.ok(!("content_scripts" in firefox));
     assert.deepEqual(optional_permissions, ["downloads"]);
@@ -170,7 +170,7 @@ test("Firefox package is self-contained, includes worker & shared DOM scripts, a
     assert.deepEqual(host_permissions, ["https://x.com/*", "https://twitter.com/*", "https://*.twimg.com/*"]);
     assert.match(description, /PNG/);
     assert.equal(browser_specific_settings.gecko.id, "x-post-screenshot@vivowalker.github.io");
-    assert.equal(browser_specific_settings.gecko.strict_min_version, "121.0");
+    assert.equal(browser_specific_settings.gecko.strict_min_version, "126.0");
     assert.deepEqual(browser_specific_settings.gecko.data_collection_permissions.required, ["none"]);
     const iconSizes = ["16", "32", "48", "128"];
     const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
