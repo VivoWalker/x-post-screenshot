@@ -908,6 +908,7 @@ test("post-render faithful mode scopes CSS, rasterizes *.twimg.com SVG emoji, lo
   };
 
   const result = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+  await new Promise(setImmediate);
   assert.equal(result.ok, true);
   assert.deepEqual([result.width, result.height], [598, 320]);
   assert.ok(!requests.some((u) => u.includes("evil.test")));
@@ -2138,4 +2139,193 @@ test("offscreen stale heartbeat callback never closes or revokes a completed or 
   await new Promise(setImmediate);
   assert.equal(closed, 0);
   assert.deepEqual(revoked, []);
+});
+
+test("authorTimeLayout preserves timestamps and keeps nested siblings shrinkable in classic X and XDS headers", () => {
+  const mkSnapshot = (useXds) => {
+    const { doc, getComputedStyle } = createFakeDom("https://x.com/author/status/42");
+    doc.body._computed = { "background-color": "rgb(255, 255, 255)" };
+    const article = doc.createElement("article");
+    article.setAttribute("data-testid", "tweet");
+    article._rect = { width: 240, height: 120, left: 0, top: 0, right: 240, bottom: 120 };
+    article._computed = { display: "flex", "flex-direction": "column", width: "240px", height: "120px" };
+
+    const header = doc.createElement("header");
+    if (useXds) header.setAttribute("class", "x-middot-group");
+    else header.setAttribute("data-testid", "User-Name");
+    header._rect = { width: 240, height: 24 };
+    header._computed = { display: "flex", "flex-direction": "row", width: "240px", height: "24px", "min-width": "0px" };
+
+    const nameBox = doc.createElement("div");
+    const nameInner = doc.createElement("div");
+    const nameLink = doc.createElement("a");
+    const nameSpan = doc.createElement("span");
+    nameSpan.textContent = "Very Long Display Name";
+    for (const el of [nameBox, nameInner, nameLink, nameSpan]) {
+      el._computed = { display: "flex", "min-width": "0px", "overflow-x": "clip", "white-space-collapse": "preserve", "text-wrap-mode": "nowrap" };
+    }
+    nameLink.append(nameSpan);
+    nameInner.append(nameLink);
+    nameBox.append(nameInner);
+
+    const meta = doc.createElement("div");
+    const metaInner = doc.createElement("div");
+    const handle = doc.createElement("a");
+    const handleSpan = doc.createElement("span");
+    handleSpan.textContent = "@very_long_handle";
+    const dot = doc.createElement("span");
+    dot.textContent = "·";
+    const dateWrap = doc.createElement("div");
+    const dateLink = doc.createElement("a");
+    dateLink.setAttribute("href", "/author/status/42");
+    const time = doc.createElement("time");
+    time.textContent = "12小时";
+    for (const el of [meta, metaInner, handle, handleSpan, dot, dateWrap, dateLink, time]) {
+      el._computed = { display: "flex", "min-width": "0px", "max-width": el === meta ? "143px" : el === dateWrap ? "39px" : "none", "font-weight": el === time ? "400" : "700" };
+    }
+    handle.append(handleSpan);
+    dateLink.append(time);
+    dateWrap.append(dateLink);
+    metaInner.append(handle, dot, dateWrap);
+    meta.append(metaInner);
+
+    const body = doc.createElement("div");
+    body.setAttribute("data-testid", "tweetText");
+    body.textContent = "Body";
+    header.append(nameBox, meta);
+    article.append(header, body);
+    doc.body.append(article);
+
+    const ctx = vm.createContext({
+      document: doc,
+      location: { href: "https://x.com/author/status/42" },
+      Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 },
+      URL,
+      getComputedStyle,
+      performance
+    });
+    vm.runInContext(readSource("post-snapshot.js"), ctx);
+    return ctx.xShotReadPost(article);
+  };
+
+  for (const useXds of [false, true]) {
+    const post = mkSnapshot(useXds);
+    const styles = post.render.styles;
+    const findNode = (node, pred) => {
+      if (!node || typeof node !== "object") return null;
+      if (pred(node)) return node;
+      for (const child of node.c || []) {
+        const hit = findNode(child, pred);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const styleOf = (pred) => {
+      const node = findNode(post.render.root, pred);
+      assert.ok(node, `node not found for useXds=${useXds}`);
+      return styles[node.s] || "";
+    };
+    const timeStyle = styleOf((n) => n.t === "time");
+    assert.ok(timeStyle.includes("min-width:max-content"));
+    assert.ok(timeStyle.includes("max-width:none"));
+    assert.ok(timeStyle.includes("flex-shrink:0"));
+
+    const metaStyle = styleOf((n) => n.t === "div" && (styles[n.s] || "").includes("max-width:143px"));
+    assert.ok(metaStyle.includes("max-width:100%"));
+    assert.ok(metaStyle.includes("flex-shrink:0"));
+
+    // Nested display-name link wrapper and handle span both keep min-width:0
+    const nameSpanStyle = styleOf((n) => n.t === "span" && n.c?.[0] === "Very Long Display Name");
+    assert.ok(nameSpanStyle.includes("min-width:0"));
+    const handleSpanStyle = styleOf((n) => n.t === "span" && n.c?.[0] === "@very_long_handle");
+    assert.ok(handleSpanStyle.includes("min-width:0"));
+  }
+});
+
+test("xShotRenderPostSnapshot reports timings, starts DOM images before fonts, and tracks cached fonts", async () => {
+  const { doc } = createFakeDom("https://x.com/home");
+  const woff2Bytes = Buffer.concat([Buffer.from("wOF2"), Buffer.from([0, 1, 2, 3])]);
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === "canvas") {
+      el.width = 0;
+      el.height = 0;
+      el.getContext = () => ({ fillStyle: "", fillRect() {}, drawImage() {} });
+      el.toBlob = (cb) => cb(new Blob([pngBytes], { type: "image/png" }));
+    }
+    if (tag === "main") el.getBoundingClientRect = () => ({ width: 500, height: 200 });
+    return el;
+  };
+  function ser(node) {
+    if (node.nodeType === 3) return node.nodeValue;
+    const attrs = Array.from(node.attributesMap, ([k, v]) => ` ${k}="${v}"`).join("");
+    return `<${node.tagName}${attrs}>${node.childNodes.map(ser).join("")}</${node.tagName}>`;
+  }
+  class FakeFileReader {
+    readAsDataURL(blob) {
+      blob.arrayBuffer().then((buf) => {
+        this.result = `data:${blob.type};base64,${Buffer.from(buf).toString("base64")}`;
+        this.onload?.();
+        this.onloadend?.();
+      });
+    }
+  }
+  const fetchCalls = [];
+  const ctx = vm.createContext({
+    document: doc,
+    Image: class {
+      set src(v) {
+        this.naturalWidth = 100;
+        this.naturalHeight = 80;
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    createImageBitmap: async () => ({ width: 100, height: 80, close() {} }),
+    XMLSerializer: class { serializeToString(n) { return ser(n); } },
+    FileReader: FakeFileReader,
+    fetch: async (url, init = {}) => {
+      fetchCalls.push({ url, cache: init.cache });
+      if (url.endsWith(".woff2")) return { ok: true, blob: async () => new Blob([woff2Bytes]) };
+      return { ok: true, blob: async () => new Blob([pngBytes]) };
+    },
+    AbortController, DOMException, URL, Blob, Uint8Array, setTimeout, clearTimeout
+  });
+  vm.runInContext(readSource("post-render.js"), ctx);
+
+  const snapshot = {
+    theme: "light",
+    dpr: 1,
+    posts: [{
+      id: "1",
+      render: {
+        width: 500,
+        background: "rgb(255,255,255)",
+        styles: ["width:500px"],
+        pseudos: [],
+        defs: [],
+        fonts: [{ family: "TwitterChirp", src: "https://abs-0.twimg.com/fonts/order.woff2", weight: "400", style: "normal" }],
+        root: { t: "article", s: 0, c: [{ t: "img", m: 1, a: { src: "https://pbs.twimg.com/media/order.png" } }] }
+      }
+    }]
+  };
+
+  const first = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+  assert.equal(fetchCalls[0].url, "https://pbs.twimg.com/media/order.png");
+  assert.equal(fetchCalls[1].url, "https://abs-0.twimg.com/fonts/order.woff2");
+  assert.equal(fetchCalls[1].cache, "force-cache");
+  assert.equal(first.timings.imageCount, 1);
+  assert.equal(first.timings.fontCount, 1);
+  assert.equal(first.timings.fontCached, 0);
+  for (const key of ["assetsMs", "fontsMs", "measureMs", "svgMs", "encodeMs", "totalMs"]) {
+    assert.equal(typeof first.timings[key], "number");
+    assert.ok(first.timings[key] >= 0);
+  }
+
+  const callsBeforeSecond = fetchCalls.length;
+  const second = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
+  assert.equal(second.timings.fontCount, 1);
+  assert.equal(second.timings.fontCached, 1);
+  assert.ok(!fetchCalls.slice(callsBeforeSecond).some((c) => c.url.endsWith(".woff2")));
 });

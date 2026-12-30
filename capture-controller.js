@@ -23,6 +23,8 @@ const pendingBackgroundJobs = [];
 const CAPTURE_WINDOW_MS = 1100;
 const captureCallTimes = [];
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const nowMs = () => (typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+const roundMs = (ms) => Math.round(Math.max(0, ms) * 10) / 10;
 
 function captureRateLimit() {
   const reported = extensionApi.tabs?.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
@@ -226,7 +228,10 @@ function installCaptureController(run, cleanup, selectionOptions) {
       return true;
     }
     captureSelection(sender.tab, message, run, cleanup)
-      .then(() => respond({ ok: true }), (error) => respond({ ok: false, error: readableError(error) }));
+      .then(
+        (timings) => respond({ ok: true, ...(timings ? { timings } : {}) }),
+        (error) => respond({ ok: false, error: readableError(error) })
+      );
     return true;
   });
 }
@@ -236,7 +241,10 @@ function drainBackgroundQueue() {
   const next = pendingBackgroundJobs.shift();
   void notify(next.tab.id, "progress", "正在后台生成截图…");
   captureSelection(next.tab, next.message, next.run, next.cleanup)
-    .then(() => next.respond({ ok: true }), (error) => next.respond({ ok: false, error: readableError(error) }));
+    .then(
+      (timings) => next.respond({ ok: true, ...(timings ? { timings } : {}) }),
+      (error) => next.respond({ ok: false, error: readableError(error) })
+    );
 }
 
 function cancelCapture(reason = "标签页或窗口已变化，截图已取消") {
@@ -270,6 +278,7 @@ async function captureSelection(tab, message, run, cleanup) {
     }
     await run(job, message.selection, message.snapshot);
     job.succeeded = true;
+    return job.timings;
   } finally {
     controller.abort(new Error("截图任务已结束"));
     try {

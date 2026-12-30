@@ -966,6 +966,31 @@
     }
   }
 
+  function authorTimeLayout(cardBox) {
+    const layout = new Map();
+    const markSubtreeSibling = (node) => {
+      if (!node || layout.has(node)) return;
+      layout.set(node, "sibling");
+      for (const child of node.children || []) markSubtreeSibling(child);
+    };
+    for (const time of cardBox.querySelectorAll("time")) {
+      const author = time.closest?.(AUTHOR) || time.closest?.(".x-middot-group");
+      const label = time.textContent?.trim();
+      if (!author || !label || label.length > 16 || time.closest?.(HIDDEN)) continue;
+      // The link, its wrapper and nested handle rows all clip independently
+      // on X. Recompute intrinsic widths in the output font up to the author row.
+      for (let el = time; el && el !== author; el = el.parentElement) {
+        layout.set(el, el.textContent.trim() === label ? "time" : "metadata");
+        // min-width:0 often matches the detached style probe but differs from
+        // the automatic min-content width of a flex item in the final PNG.
+        for (const sibling of el.parentElement?.children || []) {
+          if (sibling !== el) markSubtreeSibling(sibling);
+        }
+      }
+    }
+    return layout;
+  }
+
   function measureAuthorHeaderHeights(cardBox) {
     const heights = new Map();
     for (const body of cardBox.querySelectorAll(BODY)) {
@@ -995,7 +1020,7 @@
 
   function buildElementCss({
     el, computed, parentValues, parentMeta, defaultReader, isRoot, isSvg, wrapperBorderBottom,
-    usedFamilies, referencedIds, headerMinHeight, reflowHeight
+    usedFamilies, referencedIds, headerMinHeight, reflowHeight, timeLayout
   }) {
     const tag = isSvg ? el.localName : el.tagName.toLowerCase();
     const def = defaultReader.getDefault(tag, isSvg);
@@ -1165,11 +1190,15 @@
 
     if (headerMinHeight) decls.push(`min-height:${headerMinHeight}px`);
 
-    // A fallback font can make localized time labels wider in the detached renderer.
-    // Keep the permalink intact and let the neighbouring handle shrink instead.
-    if ((el.localName === "time" || (el.localName === "a" && el.querySelector?.("time"))) &&
-        el.closest?.(AUTHOR) && (el.textContent || "").trim().length <= 16) {
-      decls.push("white-space:nowrap", "width:max-content", "min-width:max-content", "max-width:none", "flex-shrink:0");
+    if (timeLayout === "sibling") {
+      if (values["min-width"] === "0px") decls.push("min-width:0");
+    } else if (timeLayout) {
+      // Keep the timestamp intact. Cap the handle group so a very narrow card
+      // can still elide the handle without expanding the post or hiding actions.
+      decls.push("white-space:nowrap", "width:max-content", "flex-shrink:0");
+      if (timeLayout === "time") decls.push("min-width:max-content", "max-width:none");
+      else decls.push("min-width:0", "max-width:100%");
+      if (values["font-weight"]) decls.push("font-weight:" + values["font-weight"]);
     }
 
     const parentContentWidth = Math.max(0, getRect().width -
@@ -1438,6 +1467,7 @@
     const wrapperBorderBottom = resolveWrapperBorderBottom(cardBox);
     const cardRect = cardBox.getBoundingClientRect();
     const headerHeights = measureAuthorHeaderHeights(cardBox);
+    const timeLayout = authorTimeLayout(cardBox);
     const engagementBars = options.hideMetrics && typeof xShotEngagementBars === "function"
       ? new Set(xShotEngagementBars(article)) : null;
     if (options.galleryLayout !== "original") {
@@ -1512,7 +1542,7 @@
         const { cssText, values, meta } = buildElementCss({
           el: node, computed, parentValues, parentMeta, defaultReader,
           isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
-          usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node),
+          usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node), timeLayout: timeLayout.get(node),
           // Drop the source height of excluded ancestors so the copy can shrink.
           reflowHeight: reflowAncestors.has(node)
         });

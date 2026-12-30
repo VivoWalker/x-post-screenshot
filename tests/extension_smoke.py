@@ -199,6 +199,33 @@ class ExtensionSmoke(unittest.TestCase):
               return false;
             }""")
             self.assertTrue(idle, "capture did not release its job")
+            worker_timings = worker.evaluate("() => globalThis.__xShotLastTimings")
+            page_timings = page.evaluate("() => globalThis.__xShotLastTimings")
+            self.assertIsInstance(worker_timings, dict)
+            self.assertIsInstance(page_timings, dict)
+            for key in ("completeMs", "offscreenMs", "renderIpcMs", "blobMs", "deliverMs", "workerTotalMs"):
+                value = worker_timings.get(key)
+                self.assertTrue(isinstance(value, (int, float)) and not isinstance(value, bool), (key, value))
+                self.assertGreaterEqual(value, 0)
+            self.assertEqual(worker_timings.get("offscreenCold"), index in (0, 6))
+            render_timings = worker_timings.get("render")
+            self.assertIsInstance(render_timings, dict)
+            for key in ("assetsMs", "measureMs", "svgMs", "encodeMs", "totalMs"):
+                value = render_timings.get(key)
+                self.assertTrue(isinstance(value, (int, float)) and not isinstance(value, bool), (key, value))
+                self.assertGreaterEqual(value, 0)
+            for key in ("snapshotMs", "roundTripMs", "totalMs", "completeMs", "offscreenMs", "renderIpcMs", "blobMs", "deliverMs", "workerTotalMs"):
+                value = page_timings.get(key)
+                self.assertTrue(isinstance(value, (int, float)) and not isinstance(value, bool), (key, value))
+                self.assertGreaterEqual(value, 0)
+            print(
+                f"  timings total={page_timings['totalMs']}ms snap={page_timings['snapshotMs']}ms "
+                f"offscreen={worker_timings['offscreenMs']}ms(cold={worker_timings['offscreenCold']}) "
+                f"render={render_timings['totalMs']}ms(assets={render_timings['assetsMs']},fonts={render_timings.get('fontsMs')},"
+                f"measure={render_timings['measureMs']},svg={render_timings['svgMs']},encode={render_timings['encodeMs']}) "
+                f"deliver={worker_timings['deliverMs']}ms",
+                flush=True,
+            )
             self.assertEqual(worker.evaluate("""async () => (await chrome.runtime.getContexts({
                 contextTypes: ['OFFSCREEN_DOCUMENT']
             })).length"""), 1)

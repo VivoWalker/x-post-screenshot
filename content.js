@@ -721,6 +721,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     document.removeEventListener("keydown", onBackgroundKeyDown, true);
   }
 
+  const nowMs = () => (typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+  const roundMs = (ms) => Math.round(Math.max(0, ms) * 10) / 10;
+
   async function startBackgroundCapture(selection) {
     const articles = state.selectedArticles.slice();
     state.selectedArticles = [];
@@ -729,6 +732,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     state.backgroundJobs.set(job.id, job);
     bindBackgroundEscape();
     try {
+      const totalStart = nowMs();
       if (typeof xShotReadPosts !== "function") throw new Error("后台截图组件未加载，请刷新 X 页面后重试");
       // Only pre-arm clipboard write when this is the sole active background job
       // so queued captures never race concurrent navigator.clipboard.write calls.
@@ -748,6 +752,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       const scaleOption = Number(selection.exportScale);
       const dpr = [1, 2, 3].includes(scaleOption)
         ? scaleOption : Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+      const snapshotStart = nowMs();
       const snapshot = {
         theme: xShotReadPostTheme(),
         multi: Boolean(selection.multi),
@@ -757,10 +762,23 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         dpr,
         posts: snapshotPosts(articles, selection)
       };
+      const snapshotMs = roundMs(nowMs() - snapshotStart);
+      const roundTripStart = nowMs();
       const result = await runtime.sendMessage({
         type: "X_SHOT_SELECTION", jobId: job.id, selection, snapshot, copyInPage: Boolean(job.clipboard)
       });
+      const roundTripMs = roundMs(nowMs() - roundTripStart);
       if (!result?.ok && !job.cancelled) throw new Error(result?.error || "后台没有返回结果");
+      if (!job.cancelled) {
+        const timings = {
+          snapshotMs,
+          roundTripMs,
+          totalMs: roundMs(nowMs() - totalStart),
+          ...(result?.timings || {})
+        };
+        globalThis.__xShotLastTimings = timings;
+        console.debug?.("[x-shot] background png", timings);
+      }
     } catch (error) {
       if (!job.cancelled) {
         if (state.pendingClipboard?.jobId === job.id) {

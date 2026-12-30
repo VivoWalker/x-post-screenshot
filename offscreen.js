@@ -124,6 +124,7 @@ async function handleMessage(message) {
     const primarySpec = outputAction === "download" ? dlSpec : { mimeType: "image/png" };
     const extraSpec = outputAction === "both" && dlSpec.mimeType !== "image/png" ? dlSpec : null;
     try {
+      const workerCold = !encodeWorker;
       const { blob, downloadBlob, ...result } = await xShotRenderPostSnapshot(
         message.snapshot,
         signal,
@@ -131,6 +132,9 @@ async function handleMessage(message) {
         { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
       );
       signal.throwIfAborted();
+      if (result.timings && typeof result.timings === "object") {
+        result.timings = { ...result.timings, workerCold };
+      }
       renderedPostUrl = URL.createObjectURL(blob);
       if (downloadBlob) downloadPostUrl = URL.createObjectURL(downloadBlob);
       finishJobLifecycle();

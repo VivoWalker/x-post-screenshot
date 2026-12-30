@@ -1783,3 +1783,61 @@ test("offscreen render recovers once from an unresponsive document", async () =>
   assert.equal(result.ok, true);
   assert.equal(calls, 2);
 });
+
+test("background PNG selection returns staged timings and tracks cold vs warm offscreen reuse", async () => {
+  const f = fixture();
+  let renderCount = 0;
+  const send = f.chrome.runtime.sendMessage;
+  f.chrome.runtime.sendMessage = async (m) => {
+    if (m.type === "X_SHOT_RENDER_POSTS") {
+      renderCount += 1;
+      return {
+        ok: true,
+        blobUrl: `blob://timing-${renderCount}`,
+        width: 100,
+        height: 100,
+        timings: {
+          assetsMs: 12,
+          fontsMs: 3,
+          measureMs: 4,
+          svgMs: 5,
+          encodeMs: 6,
+          totalMs: 30,
+          fontCount: 1,
+          fontCached: renderCount === 1 ? 0 : 1,
+          imageCount: 1,
+          workerCold: renderCount === 1
+        }
+      };
+    }
+    return send(m);
+  };
+  Object.assign(f.context, {
+    navigator: { clipboard: { write: async () => {} } },
+    ClipboardItem: class {},
+    fetch: async () => ({ blob: async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" }) })
+  });
+  const runBg = (jobId) => f.send("X_SHOT_SELECTION", jobId, {
+    selection: { ids: ["1"] },
+    snapshot: { posts: [{ id: "1", text: "hi", needsLoad: false }] }
+  }, { tab: { id: 3, windowId: 8, url: "https://x.com/home" } });
+
+  const cold = await runBg("timings-1");
+  assert.equal(cold.ok, true);
+  assert.equal(cold.timings.offscreenCold, true);
+  assert.equal(cold.timings.needsWorkTab, false);
+  assert.equal(cold.timings.render.workerCold, true);
+  for (const key of ["completeMs", "offscreenMs", "renderIpcMs", "blobMs", "deliverMs", "workerTotalMs"]) {
+    assert.equal(typeof cold.timings[key], "number");
+    assert.ok(cold.timings[key] >= 0);
+  }
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(vm.runInContext("globalThis.__xShotLastTimings", f.context))),
+    JSON.parse(JSON.stringify(cold.timings))
+  );
+
+  const warm = await runBg("timings-2");
+  assert.equal(warm.ok, true);
+  assert.equal(warm.timings.offscreenCold, false);
+  assert.equal(warm.timings.render.fontCached, 1);
+});

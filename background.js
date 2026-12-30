@@ -23,12 +23,19 @@ installCaptureController(async (job, selection, snapshot) => {
   const downloadFormat = ["png", "webp", "jpeg"].includes(selection?.downloadFormat) ? selection.downloadFormat : "png";
 
   if (snapshot) {
+    const workerStart = nowMs();
+    const needsWorkTab = Boolean(snapshot.posts?.some((post) => post?.needsLoad));
+    const completeStart = nowMs();
     const complete = await completePostSnapshot(job, selection, snapshot);
+    const completeMs = roundMs(nowMs() - completeStart);
     const result = await startOffscreenRender(job, {
       snapshot: complete, outputAction: action, downloadFormat
     }, 90000);
+    const blobStart = nowMs();
     const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
     if (!blob.size) throw new Error("后台截图未生成有效的图片");
+    const blobMs = roundMs(nowMs() - blobStart);
+    const deliverStart = nowMs();
     await deliverPngOutput(job, {
       blob,
       blobUrl: result.blobUrl,
@@ -37,6 +44,20 @@ installCaptureController(async (job, selection, snapshot) => {
       selection,
       snapshot: complete
     });
+    const deliverMs = roundMs(nowMs() - deliverStart);
+    job.timings = {
+      completeMs,
+      needsWorkTab,
+      offscreenMs: result.offscreenMs,
+      offscreenCold: result.offscreenCold,
+      renderIpcMs: result.renderIpcMs,
+      render: result.timings || null,
+      blobMs,
+      deliverMs,
+      workerTotalMs: roundMs(nowMs() - workerStart)
+    };
+    globalThis.__xShotLastTimings = job.timings;
+    console.debug?.("[x-shot] background png", job.timings);
     return;
   }
 
@@ -319,29 +340,41 @@ async function startOffscreenRender(job, fields, ms) {
     if (!result) throw new Error("Offscreen message channel closed without a response");
     return requireSuccess(result);
   });
+  const ensureStart = nowMs();
   let { reused } = await ensureOffscreenDocument(job, ["BLOBS"]);
+  let offscreenMs = nowMs() - ensureStart;
+  let offscreenCold = !reused;
   const coldRetryDelays = [80, 200];
   let coldRetries = 0;
   let recreatedFromReuse = false;
   while (true) {
+    const renderIpcStart = nowMs();
     try {
-      return await sendRender();
+      const renderResult = await sendRender();
+      const renderIpcMs = roundMs(nowMs() - renderIpcStart);
+      return { ...renderResult, offscreenMs: roundMs(offscreenMs), offscreenCold, renderIpcMs };
     } catch (error) {
       job.controller.signal.throwIfAborted();
       const disconnected = isOffscreenDisconnectError(error);
       const message = error?.message || "";
       if (!recreatedFromReuse && ((reused && disconnected) || /截图任务冲突|任务等待超时/.test(message))) {
         recreatedFromReuse = true;
+        offscreenCold = true;
+        const recreateStart = nowMs();
         await closeOffscreenDocument();
         ({ reused } = await ensureOffscreenDocument(job, ["BLOBS"]));
+        offscreenMs += nowMs() - recreateStart;
         continue;
       }
       if (!reused && disconnected && coldRetries < coldRetryDelays.length) {
         const waitMs = coldRetryDelays[coldRetries++];
+        const retryStart = nowMs();
         await job.step(() => delay(waitMs));
         if (!(await job.step(() => hasOffscreenDocument()))) {
           ({ reused } = await ensureOffscreenDocument(job, ["BLOBS"]));
+          offscreenCold = true;
         }
+        offscreenMs += nowMs() - retryStart;
         continue;
       }
       throw error;

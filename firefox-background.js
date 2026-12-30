@@ -117,14 +117,23 @@ installCaptureController(async (job, selection, snapshot) => {
   const extraSpec = action === "both" && formatMeta.mimeType !== "image/png" ? formatMeta : null;
 
   if (snapshot) {
+    const getNow = () => (typeof nowMs === "function" ? nowMs() : typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+    const toRoundMs = (ms) => (typeof roundMs === "function" ? roundMs(ms) : Math.round(Math.max(0, ms) * 10) / 10);
+    const workerStart = getNow();
+    const needsWorkTab = Boolean(snapshot.posts?.some((post) => post?.needsLoad));
+    const completeStart = getNow();
     const complete = await completePostSnapshot(job, selection, snapshot);
+    const completeMs = toRoundMs(getNow() - completeStart);
+    const renderStart = getNow();
     const result = await job.step(() => xShotRenderPostSnapshot(
       complete,
       job.controller.signal,
       encodeImageInFirefoxWorker,
       { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
     ), 90000);
+    const renderMs = toRoundMs(getNow() - renderStart);
     if (!result?.blob?.size) throw new Error("后台截图未生成有效的图片");
+    const deliverStart = getNow();
     let dataUrl = null;
     const getDataUrl = async () => dataUrl ||= await job.step(() => blobToDataUrl(result.blob));
     let deferredCopy = false;
@@ -151,14 +160,26 @@ installCaptureController(async (job, selection, snapshot) => {
         formatMeta
       });
     }
-    if (deferredCopy && !wantsDownload) return;
-    await notifyPngReady(job.tabId, result, {
-      ...(deferredCopy ? { deferredJobId: job.id } : {}),
-      wantsCopy,
-      wantsDownload,
-      ...download,
-      formatLabel: formatMeta.label
-    });
+    if (!(deferredCopy && !wantsDownload)) {
+      await notifyPngReady(job.tabId, result, {
+        ...(deferredCopy ? { deferredJobId: job.id } : {}),
+        wantsCopy,
+        wantsDownload,
+        ...download,
+        formatLabel: formatMeta.label
+      });
+    }
+    const deliverMs = toRoundMs(getNow() - deliverStart);
+    job.timings = {
+      completeMs,
+      needsWorkTab,
+      renderMs,
+      render: result.timings || null,
+      deliverMs,
+      workerTotalMs: toRoundMs(getNow() - workerStart)
+    };
+    globalThis.__xShotLastTimings = job.timings;
+    console.debug?.("[x-shot] background png", job.timings);
     return;
   }
 

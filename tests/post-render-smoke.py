@@ -139,6 +139,47 @@ class PostRenderSmoke(unittest.TestCase):
             result = self.render([snapshot], scan_colors=[(17, 211, 52)], scan_x=0.98, dpr=scale)
             self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
 
+    def test_compact_timestamp_in_nested_x_author_row(self):
+        # X clips both the handle/time group and its nested flex wrappers.
+        # The renderer may use a wider fallback font than the live timeline.
+        cases = [
+            (320, """<style>
+              article {width:320px;font:16px/24px sans-serif}
+              header,header div,header a {display:flex;min-width:0;overflow:clip visible;white-space:nowrap}
+              .name {flex:1 1 auto}
+              .meta {max-width:143px}
+              .date {flex:none;max-width:39px}
+              time span {display:inline-block;padding-right:16px;background:rgb(17,211,52);color:rgb(17,211,52)}
+            </style><article data-testid="tweet"><header data-testid="User-Name">
+              <a class="name" href="/launch">A long author name that must yield space for the timestamp</a>
+              <div class="meta"><div><a href="/launch">@launch_team</a><span>·</span>
+                <div class="date"><a href="/launch/status/42"><time>12小<span>时</span></time></a></div>
+              </div></div>
+            </header><div data-testid="tweetText">Body</div></article>"""),
+            (240, """<style>
+              article {width:240px;font:16px/24px sans-serif}
+              header,header div,header a {display:flex;min-width:0;overflow:clip visible;white-space:nowrap}
+              .name {flex:1 1 auto}
+              .meta {max-width:143px}
+              .date {flex:none;max-width:39px}
+              time span {display:inline-block;padding-right:16px;background:rgb(17,211,52);color:rgb(17,211,52)}
+            </style><article data-testid="tweet"><header data-testid="User-Name">
+              <div class="name"><div><a href="/launch"><span>A very long author display name that must yield space</span></a></div></div>
+              <div class="meta"><div><a href="/launch"><span>@very_long_launch_team_handle</span></a><span>·</span>
+                <div class="date"><a href="/launch/status/42"><time>12小<span>时</span></time></a></div>
+              </div></div>
+            </header><div data-testid="tweetText">Body</div></article>""")
+        ]
+        for width, html in cases:
+            with self.subTest(width=width):
+                self.page.set_content(html)
+                self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+                snapshot = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+                for scale in (1, 2):
+                    result = self.render([snapshot], scan_colors=[(17, 211, 52)], scan_x=0.98, dpr=scale)
+                    self.assertEqual(result["width"], width * scale)
+                    self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
+
     def test_cold_photo_starts_before_decorations(self):
         calls = self.page.evaluate("""async ({photo, data}) => {
           const original = window.fetch;
