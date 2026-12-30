@@ -1601,6 +1601,41 @@ test("readPostInWorkTab retries early-skeleton needsLoad replies and returns aft
   assert.equal(stuck[0].needsLoad, true);
 });
 
+test("stalled scans stop early, hydration progress earns another read, missing photos never succeed", async () => {
+  const f = fixture();
+  let clock = 0;
+  f.context.performance = { now: () => clock };
+  f.context.setTimeout = fn => setImmediate(fn);
+  f.chrome.tabs.create = async () => ({ id: 42 });
+  let closed = 0;
+  f.chrome.tabs.remove = async () => closed++;
+  const job = { tabId: 3, windowId: 8, step: fn => fn() };
+  const source = { id: "42", needsLoad: true, text: "hello", expectedPhotos: 2 };
+  const complete = () => f.context.completePostSnapshot(job, {}, { posts: [source] });
+  let reads = 0;
+  let response;
+  f.chrome.tabs.sendMessage = async (_, msg) => {
+    if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
+    clock += 1800;
+    return { ok: true, posts: [{ id: "42", ...response(++reads) }] };
+  };
+  for (const [issue, error] of [["text", /正文/], ["carousel", /横向图库/], ["media", /配图/]]) {
+    reads = 0;
+    response = () => ({ needsLoad: true, loadIssue: issue });
+    await assert.rejects(complete(), error);
+    assert.equal(reads, 3);
+  }
+  reads = 0;
+  response = () => ({ text: "hello", images: [], needsLoad: false });
+  await assert.rejects(complete(), /配图/);
+  reads = 0;
+  const photos = ["a", "b"].map(name => ({ src: "https://pbs.twimg.com/media/" + name }));
+  response = n => ({ text: "hello", images: photos.slice(0, Math.floor(n / 2)), needsLoad: false });
+  assert.equal((await complete()).posts[0].images.length, 2);
+  assert.equal(reads, 4);
+  assert.equal(closed, 5);
+});
+
 test("only completed downloads claim success, including when clipboard access is deferred", async () => {
   const { context, trace } = fixture();
   for (const downloadConfirmed of [false, true]) {

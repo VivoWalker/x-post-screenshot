@@ -418,12 +418,15 @@
     });
   }
 
-  function moreControl(own, body) {
+  function moreControl(own, body, postId) {
     const buttons = own(MORE).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     if (buttons.length || !body) return buttons[0];
     return own('button, a, [role="button"]').find((node) => {
       const adjacent = body.contains(node) || body.nextElementSibling === node || node.parentElement?.previousElementSibling === body;
-      return adjacent && !node.closest(HIDDEN) && node.getClientRects().length && MORE_LABEL.test(compactText(node));
+      if (!adjacent || node.closest(HIDDEN) || !node.getClientRects().length || !MORE_LABEL.test(compactText(node))) return false;
+      // Ignore adjacent navigation links (e.g. a recommendation's "Show more").
+      const href = node.closest("a[href]")?.getAttribute("href");
+      return !href || href.startsWith("#") || Boolean(postId && statusIdFromHref(href) === postId);
     });
   }
 
@@ -1692,7 +1695,7 @@
     const permalink = statusLinks[0]?.getAttribute("href") || framePermalink(frame) || postLinkWrapper(root)?.getAttribute("data-href");
     const timestamp = own("time")[0];
     const time = compactText(timestamp) || timestamp?.getAttribute("datetime") || compactText(statusLinks.find((link) => !link.closest(HIDDEN)));
-    const more = moreControl(own, body);
+    const more = moreControl(own, body, id);
     const text = readText(body, more);
     const entries = readMedia(own, root, id, ownDeep);
     const sources = entries.some(entry => !entry.src && !entry.videoMedia)
@@ -1719,9 +1722,17 @@
       (!hasPostContent(post, hasLinkPreview) && !entries.some((entry) => entry.hasVisualFrame)) ||
       entries.some((entry) => (!entry.src && !entry.hasVisualFrame) || entry.scroller)
     );
+    if (post.needsLoad) {
+      // A work tab can briefly expose the body before any of the photo nodes.
+      post.expectedPhotos = entries.filter(entry => !entry.videoMedia).length;
+    }
     const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id, ownDeep, sources) };
     if (!frame && withRender) {
-      post.render = captureCardRender(article || root, embedded, composer, options, mountedGalleryReplacements(card));
+      const replacements = mountedGalleryReplacements(card);
+      // Incomplete work-tab trees are discarded and re-read by xShotLoadPost.
+      if (!options.workPostId || !post.needsLoad) {
+        post.render = captureCardRender(article || root, embedded, composer, options, replacements);
+      }
     }
     return card;
   }
@@ -2202,16 +2213,16 @@
   async function completeMedia(card, initial, deadline, signal, expansions) {
     const entries = [];
     const visited = new Set();
-    let incomplete = Boolean(card.more || !card.root.isConnected);
+    let issue = card.more ? "text" : !card.root.isConnected ? "pending" : null;
     for (const entry of card.entries) {
       if (!entry.scroller) {
         entries.push(entry);
-        incomplete ||= !entry.src;
+        if (!entry.src && !entry.hasVisualFrame) issue ||= "media";
       } else if (!visited.has(entry.scroller)) {
         visited.add(entry.scroller);
         const scan = await scanCarousel(card, entry.scroller, deadline, signal);
         entries.push(...scan.entries);
-        incomplete ||= scan.incomplete;
+        if (scan.incomplete) issue ||= "carousel";
         const validItems = scan.entries.filter((item) => item.src);
         if (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video"))) {
           expansions.push({ root: card.root, scroller: entry.scroller, items: validItems });
@@ -2223,7 +2234,9 @@
     const quote = card.quote ? await completeMedia(card.quote, initial?.quote, deadline, signal, expansions) : initial?.post.quote || null;
     signal.throwIfAborted();
     const post = { ...card.post, images, quote };
-    post.needsLoad = incomplete || !hasPostContent(post, card.hasLinkPreview);
+    if (!hasPostContent(post, card.hasLinkPreview) && !entries.some(entry => entry.hasVisualFrame)) issue ||= "pending";
+    post.needsLoad = Boolean(issue);
+    if (issue) post.loadIssue = issue;
     return post;
   }
 
@@ -2256,19 +2269,20 @@
       }
       for (let depth = 0; cardAtDepth(card, depth) && performance.now() < deadline; depth++) {
         const current = cardAtDepth(card, depth);
-        const missing = current.entries.find((entry) => !entry.src && !entry.scroller);
+        const missing = current.entries.find((entry) => !entry.src && !entry.hasVisualFrame && !entry.scroller);
         if (!missing && hasPostContent(current.post, current.hasLinkPreview)) continue;
         (missing?.node || current.root).scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
         await waitForMediaChange(current.root, () => {
           card = refresh();
           const next = cardAtDepth(card, depth);
           return Boolean(next && hasPostContent(next.post, next.hasLinkPreview) &&
-            !next.entries.some((entry) => !entry.src && !entry.scroller));
+            !next.entries.some((entry) => !entry.src && !entry.hasVisualFrame && !entry.scroller));
         }, Math.min(900, Math.max(0, deadline - performance.now())), signal);
         card = refresh();
       }
       const expansions = [];
       const post = await completeMedia(card, initial, deadline, signal, expansions);
+      if (options.workPostId && post.needsLoad) return post;
       for (const { root, scroller, items } of expansions) {
         if (!scroller.isConnected || !card.root.contains(root)) continue;
         const mediaBlock = xShotCarouselMediaBlock(scroller, root);

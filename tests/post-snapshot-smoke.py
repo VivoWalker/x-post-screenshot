@@ -86,9 +86,9 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual(post['translation'], '翻译\n第二行')
         self.assertEqual(post['metrics'], [{'label': 'reply', 'value': '5'}, {'label': 'like', 'value': '1.2K'},
                                            {'label': 'view', 'value': '2,360'}])
-        self.assertEqual(post['images'], [{'src': PHOTO + 'main?format=jpg&name=small', 'alt': 'photo'}])
+        self.assertEqual(post['images'], [{'src': PHOTO + 'main?format=jpg&name=small', 'alt': 'photo', 'slot': 'photo/1'}])
         self.assertEqual([post['quote'][k] for k in ('id', 'name', 'text', 'images')],
-                         ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo'}]])
+                         ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo', 'slot': 'photo/1'}]])
         self.assertFalse(post['needsLoad'])
 
     def test_reads_redesigned_post_and_keeps_quote_load_status_local(self):
@@ -195,11 +195,20 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER, PHOTO + 'slide-3'])
         self.assertFalse(post['needsLoad'])
 
+    def test_adjacent_navigation_is_not_an_expansion_button(self):
+        self.page.set_content("""<article id="post"><a href="/author/status/42"><time>now</time></a>
+          <div data-testid="tweetText">Complete text</div><a href="/explore">Show more</a></article>""")
+        self.assertFalse(self.snapshot()["needsLoad"])
+        self.page.locator("#post a:last-child").evaluate("el => el.href='/author/status/42'")
+        self.assertTrue(self.snapshot()["needsLoad"])
+        self.assertEqual(self.load()["loadIssue"], "text")
+
     def test_retains_known_slides_when_one_never_loads(self):
         self.prepare_carousel(missing_last=True)
         post = self.load()
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
         self.assertTrue(post['needsLoad'])
+        self.assertEqual(post["loadIssue"], "carousel")
 
     def test_flags_an_unmounted_final_slide_without_a_placeholder(self):
         self.prepare_carousel(missing_last=True)

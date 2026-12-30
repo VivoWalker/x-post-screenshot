@@ -595,7 +595,14 @@ async function completePostSnapshot(job, selection, snapshot) {
     let post = original;
     if (post.needsLoad) {
       const [loaded] = await readPostInWorkTab(job, post.id, false, selection, post);
-      if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
+      if (loaded.needsLoad) {
+        const reason = {
+          text: "帖子正文未能展开",
+          media: "帖子配图未加载完整",
+          carousel: "横向图库未加载完整"
+        }[loaded.loadIssue] || "帖子内容尚未加载完整";
+        throw new Error(reason + "，请重试或使用原样截图");
+      }
       post = mergePostSnapshot(original, loaded);
     }
     if (!post.quote) return post;
@@ -656,6 +663,9 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
     const MAX_INCOMPLETE_RETRIES = 4;
     let lastIncompletePosts = null;
     let incompleteRetries = 0;
+    let lastProgress = "";
+    let progressAt = 0;
+    let unchanged = 0;
     const deadline = performance.now() + 20000;
     do {
       let { disconnected, result } = await sendRead();
@@ -678,8 +688,19 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
       if (result) {
         requireSuccess(result);
         if (result.posts?.length && result.posts.at(-1).id === postId) {
-          if (includeParents || !result.posts.at(-1).needsLoad) return result.posts;
-          if (!lastIncompletePosts && job.page) {
+          const focal = result.posts.at(-1);
+          if (!focal.needsLoad && source?.needsLoad) {
+            const photos = (focal.images || []).filter(item => !item.slot?.startsWith("video/"));
+            if (source.expectedPhotos > photos.length) {
+              focal.needsLoad = true;
+              focal.loadIssue = "media";
+            } else if (source.text && !focal.text) {
+              focal.needsLoad = true;
+              focal.loadIssue = "text";
+            }
+          }
+          if (includeParents || !focal.needsLoad) return result.posts;
+          if (!lastIncompletePosts && job.page && focal.loadIssue !== "text") {
             // The user may have navigated away. This optional read must not
             // redirect, focus, inject into or wait indefinitely on that page.
             const latest = await job.page("X_SHOT_READ_PHOTO_SOURCES", { postId }, 500).catch(() => null);
@@ -688,7 +709,19 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
           }
           lastIncompletePosts = result.posts;
           incompleteRetries += 1;
-          if (incompleteRetries > MAX_INCOMPLETE_RETRIES) return lastIncompletePosts;
+          // Each full media scan can itself take seconds. Don't repeat an
+          // identical stalled scan five times, but allow slow hydration to progress.
+          const progress = JSON.stringify([focal.loadIssue, focal.text?.length,
+            focal.images?.map(image => image.slot || image.src), Object.keys(photoSources)]);
+          if (progress !== lastProgress) {
+            lastProgress = progress;
+            progressAt = performance.now();
+            unchanged = 0;
+          } else {
+            unchanged++;
+          }
+          const stalled = unchanged >= 2 && performance.now() - progressAt >= 2500;
+          if (incompleteRetries > MAX_INCOMPLETE_RETRIES || stalled) return lastIncompletePosts;
         }
       }
       await job.step(() => delay(350));
