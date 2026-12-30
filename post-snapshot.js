@@ -343,9 +343,11 @@
   function imageUrl(image) {
     if (!image) return "";
     const src = assetUrl(image.getAttribute("data-src")) || assetUrl(image.currentSrc) || assetUrl(image.getAttribute("src"));
-    if (src) return src;
-    const srcset = image.getAttribute("srcset") || image.closest("picture")?.querySelector("source[srcset]")?.getAttribute("srcset");
-    return bestSrcsetUrl(srcset);
+    if (src && !src.startsWith("data:")) return src;
+    const srcset = image.getAttribute("data-srcset") || image.getAttribute("srcset") ||
+      image.closest("picture")?.querySelector("source[srcset]")?.getAttribute("srcset");
+    const candidate = bestSrcsetUrl(srcset);
+    return !src || MEDIA_PATH.test(candidate) ? candidate : src;
   }
 
   function quoteFrame(root) {
@@ -489,6 +491,19 @@
     return "";
   }
 
+  // A mounted slide can expose its CDN URL before X inserts the actual img.
+  // Never treat a status link or an arbitrary data attribute as a raster URL.
+  function lazyPhotoUrl(node) {
+    const holder = deepQuery(node, "[data-src], [data-image-url], [data-srcset]");
+    for (const el of [node, holder]) {
+      if (!el) continue;
+      const src = assetUrl(el.getAttribute("data-src")) || assetUrl(el.getAttribute("data-image-url")) ||
+        bestSrcsetUrl(el.getAttribute("data-srcset"));
+      if (MEDIA_PATH.test(src)) return src;
+    }
+    return "";
+  }
+
   function readMedia(own, root, id, ownDeep = own) {
     const seen = new Set();
     const entries = [];
@@ -529,10 +544,11 @@
       if (!permalink && !kind && !videoMedia && !MEDIA_PATH.test(imageSrc)) continue;
       if (composedClosest(node, BODY)) continue;
       seen.add(node);
-      const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || imageSrc || backgroundImage(node);
+      const lazySrc = !videoMedia && (!imageSrc || imageSrc.startsWith("data:")) ? lazyPhotoUrl(node) : "";
+      const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || lazySrc || imageSrc || backgroundImage(node);
       const hasVisualFrame = Boolean(video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0);
       const alt = image?.alt?.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
-      entries.push({ node, src, alt, width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root), hasVisualFrame });
+      entries.push({ node, src, alt, replacePlaceholder: Boolean(lazySrc && lazySrc !== imageSrc), width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root), hasVisualFrame });
     }
     return entries;
   }
@@ -1887,9 +1903,13 @@
       const permalink = mediaPermalink(link);
       const container = mediaContainerForLink(link, scroller);
       const { image } = mediaElementIn(container);
-      const src = imageUrl(image);
+      const declared = imageUrl(image);
+      const lazy = !declared || declared.startsWith("data:") ? lazyPhotoUrl(container) : "";
+      const src = lazy || declared;
       const loadedSrc = assetUrl(image?.currentSrc || image?.getAttribute("src"));
-      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src || src !== loadedSrc) return null;
+      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src) return null;
+      if (src !== loadedSrc && (!MEDIA_PATH.test(src) ||
+          (MEDIA_PATH.test(loadedSrc) && assetKey(src) !== assetKey(loadedSrc)))) return null;
       const key = assetKey(src);
       if (seen.has(key)) return null;
       seen.add(key);
@@ -1899,7 +1919,7 @@
       if (Math.abs(start - end) > gap || rect.width <= 0) return null;
       let width;
       let height;
-      if (image.complete && image.naturalWidth && image.naturalHeight) {
+      if (src === loadedSrc && image?.complete && image.naturalWidth && image.naturalHeight) {
         width = image.naturalWidth;
         height = image.naturalHeight;
       } else if (MEDIA_PATH.test(src) && rect.height > 0) {
@@ -1909,7 +1929,7 @@
         return null;
       }
       end = start + rect.width;
-      items.push({ node: slide, src, alt: image.alt?.trim() || "帖子图片", width, height });
+      items.push({ node: slide, src, alt: image?.alt?.trim() || "帖子图片", width, height });
     }
     const endMatches = Math.abs(end + padEnd - scroller.scrollWidth) <= gap ||
       (padEnd > 0 && Math.abs(end - scroller.scrollWidth) <= gap);
@@ -1975,6 +1995,9 @@
   function mountedGalleryReplacements(card) {
     const replacements = new Map();
     for (let current = card; current; current = current.quote) {
+      for (const entry of current.entries) {
+        if (!entry.scroller && entry.replacePlaceholder) replacements.set(entry.node, [entry]);
+      }
       if (!current.post.needsLoad || current.more || current.entries.some((entry) => !entry.src)) continue;
       const counts = new Map();
       for (const { scroller } of current.entries) {
@@ -2188,7 +2211,7 @@
       }
       signal.throwIfAborted();
       if (options.hideMetrics) post.metrics = [];
-      const galleries = new Map();
+      const galleries = mountedGalleryReplacements(card);
       if (options.galleryLayout !== "original") {
         for (const { gallery, items } of expandedTemporarily) {
           if (items.length >= 2) galleries.set(gallery, xShotMeasuredGalleryItems(gallery, items));

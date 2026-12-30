@@ -273,6 +273,21 @@ class PostRenderSmoke(unittest.TestCase):
                     self.assertGreater(span["first"], previous)
                     previous = span["last"]
 
+    def test_declared_photo_is_fetched_and_drawn_without_mounting_an_image(self):
+        self.page.set_content(f"""<article style="width:220px">
+          <a href="https://x.com/alice/status/42"><time>Today</time></a>
+          <a href="https://x.com/alice/status/42/photo/1">
+            <div data-testid="tweetPhoto" data-src="{PHOTO}"></div>
+          </a></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual(self.page.locator("article img").count(), 0)
+        result = self.render([post], scan_colors=[(17, 211, 52), (24, 79, 236)])
+        self.assertEqual(self.requests, [PHOTO])
+        for span in result["spans"]:
+            self.assertGreater(span["size"], 20)
+
     def test_background_png_preserves_four_photo_grid_with_padding(self):
         tiles = [(217, 51, 75), (37, 153, 87), (28, 122, 210), (233, 157, 35)]
         photos = "".join(

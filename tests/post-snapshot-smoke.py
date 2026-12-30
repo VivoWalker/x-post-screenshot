@@ -211,6 +211,30 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
         self.assertTrue(post['needsLoad'])
 
+    def test_lazy_track_uses_declared_urls_without_scrolling_or_loading_a_work_tab(self):
+        self.page.set_content(f"""<style>
+          .gallery {{display:flex;width:120px;overflow-x:auto}}
+          .gallery a {{flex:0 0 120px;height:60px}}
+        </style><article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div class="gallery">
+            <a href="/author/status/42/photo/1"><img loading="lazy" data-src="{PHOTO}a"></a>
+            <a href="/author/status/42/photo/2"><div data-image-url="{PHOTO}b"></div></a>
+            <a href="/author/status/42/photo/3"><img data-srcset="{PHOTO}small 1x, {PHOTO}c 2x"></a>
+          </div></article>""")
+        track = self.page.locator(".gallery")
+        track.evaluate("el => el.scrollLeft = 80")
+        before = self.page.content()
+        post = self.snapshot()
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([im["src"] for im in post["images"]], [PHOTO + x for x in "abc"])
+        for name in "abc":
+            self.assertIn(PHOTO + name, str(post["render"]["root"]))
+        self.assertEqual(track.evaluate("el => el.scrollLeft"), 80)
+        self.assertEqual(self.page.content(), before)
+        for bad in ["https://outside.test/media/b", "https://pbs.twimg.com/profile_images/b"]:
+            track.locator("div").evaluate("(el,url) => el.dataset.imageUrl=url", bad)
+            self.assertTrue(self.snapshot()["needsLoad"])
+
     def test_loaded_photos_do_not_hide_an_unmounted_tail(self):
         self.page.set_content('''<style>
           .gallery {display:flex; width:120px; overflow-x:auto}
