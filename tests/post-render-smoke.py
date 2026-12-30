@@ -121,6 +121,43 @@ class PostRenderSmoke(unittest.TestCase):
             "scanColors": scan_colors, "scanX": scan_x,
         })
 
+    def test_compact_timestamp_survives_narrow_author_link(self):
+        self.page.set_content("""<style>
+          article {width:300px;font:16px/24px sans-serif}
+          header {display:flex;overflow:hidden}
+          .name {flex:1;min-width:0;overflow:hidden;white-space:nowrap}
+          .date {display:flex;overflow:hidden;max-width:27px;white-space:nowrap}
+          time {display:block;overflow:hidden}
+          time span {display:inline-block;padding-right:16px;background:rgb(17,211,52);color:rgb(17,211,52)}
+        </style><article data-testid="tweet"><header data-testid="User-Name">
+          <a class="name" href="/launch">Launch team with a long name and handle @launch</a>
+          <a class="date" href="/launch/status/42"><time>4小<span>时</span></time></a>
+        </header><div data-testid="tweetText">Body</div></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        snapshot = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+        for scale in (1, 2):
+            result = self.render([snapshot], scan_colors=[(17, 211, 52)], scan_x=0.98, dpr=scale)
+            self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
+
+    def test_cold_photo_starts_before_decorations(self):
+        calls = self.page.evaluate("""async ({photo, data}) => {
+          const original = window.fetch;
+          const calls = [];
+          window.fetch = (url, init) => {
+            calls.push([url, init.cache || "default"]);
+            return original(data);
+          };
+          try {
+            const styles = Array.from({length:4}, (_, i) =>
+              'background-image:url("' + photo + '?icon=' + i + '")');
+            const root = {t:"article", c:[{t:"img", m:1, a:{src:photo}}]};
+            await xShotRenderPostSnapshot({posts:[{render:{width:100, styles, root}}]});
+            return calls;
+          } finally { window.fetch = original; }
+        }""", {"photo": PHOTO, "data": image_data(100, [(20, (185, 50, 81))])})
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0], [PHOTO, "force-cache"])
+
     def test_parallel_card_assets_are_deduplicated_and_keep_order(self):
         colors = [(185, 50, 81), (55, 61, 185), (120, 155, 26), (14, 183, 148), (220, 110, 72)]
         # Hold the first requests until their peers start. Resolve in reverse order.

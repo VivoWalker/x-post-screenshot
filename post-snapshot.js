@@ -1165,6 +1165,13 @@
 
     if (headerMinHeight) decls.push(`min-height:${headerMinHeight}px`);
 
+    // A fallback font can make localized time labels wider in the detached renderer.
+    // Keep the permalink intact and let the neighbouring handle shrink instead.
+    if ((el.localName === "time" || (el.localName === "a" && el.querySelector?.("time"))) &&
+        el.closest?.(AUTHOR) && (el.textContent || "").trim().length <= 16) {
+      decls.push("white-space:nowrap", "width:max-content", "min-width:max-content", "max-width:none", "flex-shrink:0");
+    }
+
     const parentContentWidth = Math.max(0, getRect().width -
       parseFloat(values["padding-left"] || 0) - parseFloat(values["padding-right"] || 0) -
       parseFloat(values["border-left-width"] || 0) - parseFloat(values["border-right-width"] || 0));

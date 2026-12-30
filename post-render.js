@@ -331,6 +331,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
   async function fetchRasterBlob(url, allowSvg, signal, { forceFresh = false } = {}) {
     const parsed = new URL(url);
     const isAllowed = isAllowedHost(parsed.hostname);
+    const reusable = parsed.hostname === "pbs.twimg.com" && /^\/(media|profile_images)\//.test(parsed.pathname);
     let currentUrl = forceFresh ? (downgradeTwimgSize(url, 1) || url) : url;
     let credentials = "omit";
     let triedCredentials = false;
@@ -362,7 +363,8 @@ globalThis.xShotRenderPostSnapshot = (() => {
               referrerPolicy: "no-referrer",
               redirect: "manual",
               signal: request.signal,
-              ...((forceFresh || transientRetries > 0) ? { cache: "no-store" } : {})
+              cache: forceFresh || transientRetries > 0 || triedCredentials ? "no-store" :
+                reusable ? "force-cache" : "default"
             };
             const response = await fetch(currentUrl, fetchInit);
             if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
@@ -819,11 +821,11 @@ globalThis.xShotRenderPostSnapshot = (() => {
       return context.fontJobs.get(key);
     });
 
-    // CSS images, SVG definitions, fonts and normal images are independent.
-    const [rewrittenStyles, defs, rootEl] = await Promise.all([
+    // Start visible images before CSS decorations can occupy every request slot.
+    const [rootEl, rewrittenStyles, defs] = await Promise.all([
+      buildDomTree(render.root, prefix, context, { post, extraClasses }, true),
       Promise.all((render.styles || []).map((css) => rewriteCssText(css, context.load, context.signal, prefix))),
       Promise.all((render.defs || []).map((spec) => buildDomTree(spec, prefix, context, null))),
-      buildDomTree(render.root, prefix, context, { post, extraClasses }, true),
       Promise.all(fonts)
     ]);
     context.defs.push(...defs.filter(Boolean));

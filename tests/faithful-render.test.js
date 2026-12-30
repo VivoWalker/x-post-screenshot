@@ -2077,7 +2077,7 @@ test("post-render retries empty body and truncated decode with cache no-store an
   const okRes = await ctx.xShotRenderPostSnapshot(snapshot, new AbortController().signal);
   assert.equal(okRes.ok, true);
   assert.equal(calls.length, 3);
-  assert.equal(calls[0].cache, undefined);
+  assert.equal(calls[0].cache, "force-cache");
   assert.equal(calls[1].cache, "no-store");
   assert.equal(calls[2].cache, "no-store");
   assert.ok(calls[2].url.includes("name=medium"));
