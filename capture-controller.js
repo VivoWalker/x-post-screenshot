@@ -553,10 +553,19 @@ function notifyPngReady(tabId, result, {
 
 function mergePostSnapshot(original, loaded) {
   const images = new Map();
-  for (const image of [...(loaded.images || []), ...(original.images || [])]) {
-    const url = new URL(image.src);
-    if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
-    if (!images.has(url.href)) images.set(url.href, image);
+  for (const list of [loaded.images, original.images]) {
+    const occurrences = new Map();
+    for (const image of list || []) {
+      let key = image.slot;
+      if (!key) {
+        const url = new URL(image.src);
+        if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
+        const index = occurrences.get(url.href) || 0;
+        occurrences.set(url.href, index + 1);
+        key = index + ":" + url.href;
+      }
+      if (!images.has(key)) images.set(key, image);
+    }
   }
   const keepOriginalRender = !original.needsLoad && Boolean(original.render);
   const extraTranslation = !keepOriginalRender && original.translation && !loaded.translation
@@ -661,6 +670,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
       }
     };
     const MAX_INCOMPLETE_RETRIES = 4;
+    let expectedPhotos = source?.expectedPhotos || 0;
     let lastIncompletePosts = null;
     let incompleteRetries = 0;
     let lastProgress = "";
@@ -689,12 +699,13 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
         requireSuccess(result);
         if (result.posts?.length && result.posts.at(-1).id === postId) {
           const focal = result.posts.at(-1);
-          if (!focal.needsLoad && source?.needsLoad) {
+          expectedPhotos = Math.max(expectedPhotos, focal.expectedPhotos || 0);
+          if (!focal.needsLoad && (source?.needsLoad || expectedPhotos)) {
             const photos = (focal.images || []).filter(item => !item.slot?.startsWith("video/"));
-            if (source.expectedPhotos > photos.length) {
+            if (expectedPhotos > photos.length) {
               focal.needsLoad = true;
               focal.loadIssue = "media";
-            } else if (source.text && !focal.text) {
+            } else if (source?.text && !focal.text) {
               focal.needsLoad = true;
               focal.loadIssue = "text";
             }

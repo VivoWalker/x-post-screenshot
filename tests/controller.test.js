@@ -438,6 +438,27 @@ test("missing photos reuse only same-job indexed CDN hints without activating a 
   assert.deepEqual(session, {});
 });
 
+test("work tab counts duplicate URLs by slot and remembers missing slots across retries", async () => {
+  const f = fixture();
+  const image = { src: "https://pbs.twimg.com/media/repeat", slot: "photo/1" };
+  const images = [image, { ...image, slot: "photo/2" }];
+  const job = { tabId: 3, windowId: 8, step: fn => fn() };
+  const source = { id: "42", needsLoad: true, images: [image] };
+  let reads = 0;
+  f.chrome.tabs.create = async () => ({ id: 17 });
+  f.chrome.tabs.remove = async () => {};
+  f.chrome.tabs.sendMessage = async id => {
+    if (id !== 17) return { ok: true };
+    reads++;
+    const post = reads === 1 ? { needsLoad: true, expectedPhotos: 2, images: [] } :
+      { needsLoad: false, images: reads === 2 ? [image] : images };
+    return { ok: true, posts: [{ id: "42", ...post }] };
+  };
+  const { posts } = await f.context.completePostSnapshot(job, {}, { posts: [source] });
+  assert.equal(reads, 3);
+  assert.deepEqual(Array.from(posts[0].images, item => item.slot), ["photo/1", "photo/2"]);
+});
+
 test("worker restart removes recorded work tabs still on the expected X post", async () => {
   const session = { "backgroundWorkTab:9": "12", "backgroundWorkTab:10": "13", elsewhere: true };
   const f = fixture({}, session);

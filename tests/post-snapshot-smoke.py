@@ -257,6 +257,34 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertFalse(post["needsLoad"])
         self.assertEqual([img["src"] for img in post["images"]], [PHOTO + "a", PHOTO + "b"])
 
+    def test_expansion_can_mount_an_empty_replacement_for_a_known_slot(self):
+        self.page.set_content(f"""<article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Body</div>
+          <button data-testid="tweetTextShowMore"
+            onclick="document.querySelector('#pic').replaceChildren(); this.remove()">Show more</button>
+          <a id="pic" href="/author/status/42/photo/1"><img src="{PHOTO}original"></a></article>""")
+        post = self.page.locator("#post").evaluate("""el => xShotLoadPost(el,
+          new AbortController().signal, {workPostId:"42"})""")
+        self.assertFalse(post["needsLoad"])
+        self.assertIn(PHOTO + "original", str(post["render"]["root"]))
+
+    def test_transparent_placeholders_require_real_sources_in_both_slots(self):
+        pixel = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        self.page.set_content(f"""<article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Text</div>
+          <a href="/author/status/42/photo/1"><img src="{pixel}"></a>
+          <a href="/author/status/42/photo/2"><img src="{pixel}"></a></article>""")
+        pending = self.snapshot()
+        self.assertTrue(pending["needsLoad"])
+        self.assertEqual(pending["expectedPhotos"], 2)
+        self.assertFalse(pending["images"])
+        post = self.page.locator("#post").evaluate("""(el,src) => xShotReadPost(el,
+          {workPostId:"42", photoSources:{"photo/1":src,"photo/2":src}})""", PHOTO + "same")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([im["slot"] for im in post["images"]], ["photo/1", "photo/2"])
+        self.assertEqual(str(post["render"]["root"]).count(PHOTO + "same"), 2)
+        self.assertNotIn(pixel, str(post["render"]["root"]))
+
     def test_lazy_track_uses_declared_urls_without_scrolling_or_loading_a_work_tab(self):
         self.page.set_content(f"""<style>
           .gallery {{display:flex;width:120px;overflow-x:auto}}
@@ -277,6 +305,10 @@ class PostSnapshotSmoke(unittest.TestCase):
             self.assertIn(PHOTO + name, str(post["render"]["root"]))
         self.assertEqual(track.evaluate("el => el.scrollLeft"), 80)
         self.assertEqual(self.page.content(), before)
+        track.locator("div").evaluate("(el,url) => el.dataset.imageUrl=url", PHOTO + "a")
+        repeated = self.snapshot()
+        self.assertFalse(repeated["needsLoad"])
+        self.assertEqual([im["src"] for im in repeated["images"]], [PHOTO + x for x in "aac"])
         for bad in ["https://outside.test/media/b", "https://pbs.twimg.com/profile_images/b"]:
             track.locator("div").evaluate("(el,url) => el.dataset.imageUrl=url", bad)
             self.assertTrue(self.snapshot()["needsLoad"])
