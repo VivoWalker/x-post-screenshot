@@ -132,8 +132,18 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       sendResponse({ ok: true });
       return;
     }
+    if (message?.type === "X_SHOT_READ_PHOTO_SOURCES") {
+      const background = state.backgroundJobs.get(message.jobId);
+      const images = background && !background.cancelled
+        ? xShotReadPhotoSources(background.articles, message.postId) : [];
+      sendResponse({ ok: true, images });
+      return;
+    }
     if (message?.type === "X_SHOT_READ_WORK_POST") {
-      readWorkPosts(message.postId, message.includeParents, { hideMetrics: Boolean(message.hideMetrics), galleryLayout: message.galleryLayout }).then(
+      readWorkPosts(message.postId, message.includeParents, {
+        workPostId: message.postId, photoSources: message.photoSources,
+        hideMetrics: Boolean(message.hideMetrics), galleryLayout: message.galleryLayout
+      }).then(
         (posts) => sendResponse({ ok: true, posts }),
         (error) => sendResponse({ ok: false, error: error.message }));
       return true;
@@ -715,7 +725,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const articles = state.selectedArticles.slice();
     state.selectedArticles = [];
     exitSelection();
-    const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false };
+    const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false, articles };
     state.backgroundJobs.set(job.id, job);
     bindBackgroundEscape();
     try {
@@ -915,12 +925,23 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   async function readWorkPosts(postId, includeParents, options = {}) {
     if (xShotStatusId(location.href) !== postId) return null;
-    const signal = AbortSignal.timeout(30000);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stop = () => controller.abort(new Error("后台标签页已被接管，截图已取消"));
+    const checkPage = () => {
+      if (!document.hidden || xShotStatusId(location.href) !== postId) stop();
+    };
     const posts = [];
     let anchor = postId;
     const batch = typeof xShotCreateSnapshotBatch === "function" ? xShotCreateSnapshotBatch() : null;
     const sharedOptions = batch ? { ...options, batch } : options;
+    const timer = setTimeout(() => controller.abort(new Error("后台读取帖子超时，请重试")), 30000);
+    document.addEventListener("visibilitychange", checkPage, { signal });
+    window.addEventListener("pagehide", stop, { signal });
+    window.addEventListener("popstate", checkPage, { signal });
+    window.navigation?.addEventListener("currententrychange", checkPage, { signal });
     try {
+      checkPage();
       for (let attempt = 0; attempt < 14; attempt++) {
         signal.throwIfAborted();
         const articles = selectablePosts(postColumn());
@@ -929,14 +950,17 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         if (index >= 0) {
           const items = includeParents ? articles.slice(0, index + (posts.length ? 0 : 1)) : [articles[index]];
           const resolved = [];
-          // Image readiness is read-only. Expansion and scrolling must stay sequential.
+          // Only the temporary tab may promote lazy images. Never modify the timeline.
           if (typeof xShotWaitForCardImages === "function") {
-            await Promise.all(items.map((article) => xShotWaitForCardImages(article, signal, 1500)));
+            await Promise.all(items.map((article) => xShotWaitForCardImages(article, signal, 1500, true)));
           }
           for (const article of items) {
+            checkPage();
+            signal.throwIfAborted();
             const post = xShotReadPost(article, sharedOptions);
             resolved.push(post.needsLoad ? await xShotLoadPost(article, signal, sharedOptions) : post);
           }
+          signal.throwIfAborted();
           posts.unshift(...resolved);
           if (!includeParents || (posts.length >= 2 && !posts[0].reply)) return posts;
           anchor = posts[0].id;
@@ -950,6 +974,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       }
       throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
     } finally {
+      clearTimeout(timer);
+      controller.abort();
       batch?.dispose();
     }
   }

@@ -36,6 +36,7 @@ const chromeManifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json
 const {
   optional_permissions: _optionalPermissions,
   minimum_chrome_version: _minChromeVersion,
+  version_name: _versionName,
   ...baseChrome
 } = chromeManifest;
 const firefoxManifest = {

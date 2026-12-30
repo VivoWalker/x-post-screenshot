@@ -553,10 +553,19 @@ function notifyPngReady(tabId, result, {
 
 function mergePostSnapshot(original, loaded) {
   const images = new Map();
-  for (const image of [...(loaded.images || []), ...(original.images || [])]) {
-    const url = new URL(image.src);
-    if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
-    if (!images.has(url.href)) images.set(url.href, image);
+  for (const list of [loaded.images, original.images]) {
+    const occurrences = new Map();
+    for (const image of list || []) {
+      let key = image.slot;
+      if (!key) {
+        const url = new URL(image.src);
+        if (url.hostname === "pbs.twimg.com") url.searchParams.delete("name");
+        const index = occurrences.get(url.href) || 0;
+        occurrences.set(url.href, index + 1);
+        key = index + ":" + url.href;
+      }
+      if (!images.has(key)) images.set(key, image);
+    }
   }
   const keepOriginalRender = !original.needsLoad && Boolean(original.render);
   const extraTranslation = !keepOriginalRender && original.translation && !loaded.translation
@@ -586,7 +595,7 @@ async function completePostSnapshot(job, selection, snapshot) {
   const posts = [...snapshot.posts];
   if (!posts.length) throw new Error("没有读到所选帖子，请重新选择");
   if (!selection.multi && posts[0].reply) {
-    const ancestors = await readPostInWorkTab(job, posts[0].id, true, selection);
+    const ancestors = await readPostInWorkTab(job, posts[0].id, true, selection, posts[0]);
     if (ancestors.length < 2) throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
     posts.splice(0, 1, ...ancestors.slice(0, -1), mergePostSnapshot(posts[0], ancestors.at(-1)));
   }
@@ -594,8 +603,15 @@ async function completePostSnapshot(job, selection, snapshot) {
   async function complete(original) {
     let post = original;
     if (post.needsLoad) {
-      const [loaded] = await readPostInWorkTab(job, post.id, false, selection);
-      if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
+      const [loaded] = await readPostInWorkTab(job, post.id, false, selection, post);
+      if (loaded.needsLoad) {
+        const reason = {
+          text: "帖子正文未能展开",
+          media: "帖子配图未加载完整",
+          carousel: "横向图库未加载完整"
+        }[loaded.loadIssue] || "帖子内容尚未加载完整";
+        throw new Error(reason + "，请重试或使用原样截图");
+      }
       post = mergePostSnapshot(original, loaded);
     }
     if (!post.quote) return post;
@@ -618,23 +634,72 @@ async function completePostSnapshot(job, selection, snapshot) {
   return { ...snapshot, posts: completed };
 }
 
-async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}) {
+function workPostUrl(url, postId) {
+  return isSupportedUrl(url) && new URL(url).pathname.match(/^\/(?:i\/web|[^/]+)\/status\/(\d+)\/?$/)?.[1] === postId;
+}
+
+function ownsWorkTab(tab, postId) {
+  return tab && !tab.active && workPostUrl(tab.pendingUrl || tab.url, postId);
+}
+
+async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}, source) {
   if (!/^\d+$/.test(postId || "")) throw new Error("找不到未加载帖子的链接，请打开帖子详情后重试");
+  // Supply only the selected post's indexed CDN photos. A detail page may still
+  // have placeholders for images which were already visible on the timeline.
+  const photoSources = {};
+  function rememberPhotos(images) {
+    for (const { slot, src } of images || []) {
+      if (/^photo\/[1-9]\d*$/.test(slot) && /^https:\/\/pbs\.twimg\.com\/media\//.test(src)) {
+        photoSources[slot] ||= src;
+      }
+    }
+  }
+  rememberPhotos(source?.images);
   await job.step(() => staleWorkTabCleanup);
   await notify(job.tabId, "progress", "正在后台加载帖子内容…");
   const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
-  const opening = extensionApi.tabs.create({ url: `${origin}/i/web/status/${postId}`, active: false, windowId: job.windowId });
+  const tabs = extensionApi.tabs;
+  let workId;
+  let taken = false;
+  const takeover = new Error("后台标签页已被接管或离开原帖，截图已取消");
+  function release(id) {
+    if (id !== workId || taken) return;
+    taken = true;
+    job.controller?.abort(takeover);
+  }
+  const activated = ({ tabId }) => release(tabId);
+  const updated = (id, change) => {
+    if (id === workId && change.url && !workPostUrl(change.url, postId)) release(id);
+  };
+  const opening = tabs.create({ url: `${origin}/i/web/status/${postId}`, active: false, windowId: job.windowId });
   try {
     const { id } = await job.step(() => opening);
+    workId = id;
+    // Once handed to the user, a tab never becomes ours again even if they
+    // immediately switch back to the timeline or return to the same URL.
+    tabs.onActivated.addListener(activated);
+    tabs.onUpdated.addListener(updated);
+    tabs.onDetached.addListener(release);
+    async function checkTab() {
+      const tab = await job.step(() => tabs.get(id).catch(() => null), 3000);
+      if (taken || !tab || tab.active || (tab.pendingUrl && !workPostUrl(tab.pendingUrl, postId)) ||
+          (tab.url && tab.url !== "about:blank" && !workPostUrl(tab.url, postId))) {
+        taken = true;
+        throw takeover;
+      }
+      // The URL may be unavailable until the initial navigation commits.
+      return workPostUrl(tab.url, postId);
+    }
     if (extensionApi.storage?.session?.set) {
       await job.step(() => extensionApi.storage.session.set({ [WORK_TAB_PREFIX + id]: postId }));
     }
     const sendRead = async () => {
+      if (!await checkTab()) return { disconnected: false, result: null };
       try {
         return {
           disconnected: false,
           result: await job.step(() => extensionApi.tabs.sendMessage(id, {
-            type: "X_SHOT_READ_WORK_POST", postId, includeParents, galleryLayout, hideMetrics: Boolean(hideMetrics)
+            type: "X_SHOT_READ_WORK_POST", postId, includeParents, photoSources, galleryLayout, hideMetrics: Boolean(hideMetrics)
           }), 45000)
         };
       } catch (error) {
@@ -643,18 +708,18 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
       }
     };
     const MAX_INCOMPLETE_RETRIES = 4;
+    let expectedPhotos = source?.expectedPhotos || 0;
     let lastIncompletePosts = null;
     let incompleteRetries = 0;
+    let lastProgress = "";
+    let progressAt = 0;
+    let unchanged = 0;
     const deadline = performance.now() + 20000;
     do {
       let { disconnected, result } = await sendRead();
       if (disconnected && typeof extensionApi.scripting?.executeScript === "function") {
         // Re-inject whenever the tab has no receiver (including after /i/web/status/<id> redirects).
-        const tab = typeof extensionApi.tabs?.get === "function"
-          ? await job.step(() => extensionApi.tabs.get(id).catch(() => null), 3000)
-          : null;
-        const canInject = !tab?.url || isSupportedUrl(tab.url);
-        if (canInject) {
+        if (await checkTab()) {
           const ok = await job.step(
             () => ensureContentInjected(id, { css: false }).then(() => true, () => false),
             5000
@@ -664,13 +729,45 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
           }
         }
       }
+      if (taken) throw takeover;
       if (result) {
         requireSuccess(result);
         if (result.posts?.length && result.posts.at(-1).id === postId) {
-          if (includeParents || !result.posts.at(-1).needsLoad) return result.posts;
+          const focal = result.posts.at(-1);
+          expectedPhotos = Math.max(expectedPhotos, focal.expectedPhotos || 0);
+          if (!focal.needsLoad && (source?.needsLoad || expectedPhotos)) {
+            const photos = (focal.images || []).filter(item => !item.slot?.startsWith("video/"));
+            if (expectedPhotos > photos.length) {
+              focal.needsLoad = true;
+              focal.loadIssue = "media";
+            } else if (source?.text && !focal.text) {
+              focal.needsLoad = true;
+              focal.loadIssue = "text";
+            }
+          }
+          if (includeParents || !focal.needsLoad) return result.posts;
+          if (!lastIncompletePosts && job.page && focal.loadIssue !== "text") {
+            // The user may have navigated away. This optional read must not
+            // redirect, focus, inject into or wait indefinitely on that page.
+            const latest = await job.page("X_SHOT_READ_PHOTO_SOURCES", { postId }, 500).catch(() => null);
+            job.controller?.signal?.throwIfAborted?.();
+            rememberPhotos(latest?.images);
+          }
           lastIncompletePosts = result.posts;
           incompleteRetries += 1;
-          if (incompleteRetries > MAX_INCOMPLETE_RETRIES) return lastIncompletePosts;
+          // Each full media scan can itself take seconds. Don't repeat an
+          // identical stalled scan five times, but allow slow hydration to progress.
+          const progress = JSON.stringify([focal.loadIssue, focal.text?.length,
+            focal.images?.map(image => image.slot || image.src), Object.keys(photoSources)]);
+          if (progress !== lastProgress) {
+            lastProgress = progress;
+            progressAt = performance.now();
+            unchanged = 0;
+          } else {
+            unchanged++;
+          }
+          const stalled = unchanged >= 2 && performance.now() - progressAt >= 2500;
+          if (incompleteRetries > MAX_INCOMPLETE_RETRIES || stalled) return lastIncompletePosts;
         }
       }
       await job.step(() => delay(350));
@@ -679,11 +776,16 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
     throw new Error("X 未能在后台加载所选帖子，请打开帖子详情后重试");
   } finally {
     await bounded(opening.then(async ({ id }) => {
-      try { await extensionApi.tabs.remove(id); }
-      finally {
+      try {
+        const tab = await tabs.get(id).catch(() => null);
+        if (!taken && ownsWorkTab(tab, postId)) await tabs.remove(id);
+      } finally {
         if (extensionApi.storage?.session?.remove) await extensionApi.storage.session.remove(WORK_TAB_PREFIX + id);
       }
     }), 3000).catch(() => {});
+    tabs.onActivated.removeListener?.(activated);
+    tabs.onUpdated.removeListener?.(updated);
+    tabs.onDetached.removeListener?.(release);
   }
 }
 
@@ -694,8 +796,7 @@ async function removeInterruptedWorkTabs() {
   await Promise.all(workTabs.map(async ([key, postId]) => {
     const id = Number(key.slice(WORK_TAB_PREFIX.length));
     const tab = await extensionApi.tabs.get(id).catch(() => null);
-    const url = tab?.pendingUrl || tab?.url;
-    if (isSupportedUrl(url) && new URL(url).pathname.match(/\/status\/(\d+)\/?$/)?.[1] === postId) {
+    if (ownsWorkTab(tab, postId)) {
       await extensionApi.tabs.remove(id).catch(() => {});
     }
     await extensionApi.storage.session.remove(key);

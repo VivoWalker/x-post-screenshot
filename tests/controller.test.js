@@ -370,6 +370,7 @@ test("background PNG opens an inactive work tab only for missing content and clo
   const f = fixture({}, session);
   const opened = [];
   const closed = [];
+  f.chrome.tabs.get = async () => ({ url: opened[0].url });
   f.chrome.tabs.create = async (fields) => { opened.push(fields); return { id: 9 }; };
   f.chrome.tabs.remove = async (id) => closed.push(id);
   const page = f.chrome.tabs.sendMessage;
@@ -406,12 +407,109 @@ test("background PNG opens an inactive work tab only for missing content and clo
   assert.equal(copies.length, 1);
 });
 
+test("missing photos reuse only same-job indexed CDN hints without activating a tab", async () => {
+  const session = {};
+  const f = fixture({}, session);
+  const cdn = "https://pbs.twimg.com/media/";
+  const seen = [];
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/42" });
+  f.chrome.tabs.create = async options => { assert.equal(options.active, false); return { id: 17 }; };
+  const closed = [];
+  f.chrome.tabs.remove = async id => closed.push(id);
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (id !== 17) return { ok: true };
+    seen.push({ ...message.photoSources });
+    return { ok: true, posts: [{ id: "42", needsLoad: seen.length === 1,
+      images: Object.entries(message.photoSources).map(([slot, src]) => ({ slot, src })) }] };
+  };
+  const job = {
+    tabId: 3, windowId: 8, step: fn => fn(),
+    async page(type, args) {
+      assert.equal(type, "X_SHOT_READ_PHOTO_SOURCES");
+      assert.equal(args.postId, "42");
+      return { images: [{ slot: "photo/2", src: cdn + "b" }, { slot: "photo/3", src: "https://other.test/3" }] };
+    }
+  };
+  const source = { id: "42", needsLoad: true, images: [
+    { slot: "photo/1", src: cdn + "a" }, { slot: "video/2", src: cdn + "poster" }
+  ] };
+  const result = await f.context.completePostSnapshot(job, {}, { posts: [source] });
+  assert.deepEqual(seen, [{ "photo/1": cdn + "a" }, { "photo/1": cdn + "a", "photo/2": cdn + "b" }]);
+  assert.deepEqual(Array.from(result.posts[0].images, item => item.src), [cdn + "a", cdn + "b", cdn + "poster"]);
+  assert.deepEqual(closed, [17]);
+  assert.deepEqual(session, {});
+});
+
+test("work tab counts duplicate URLs by slot and remembers missing slots across retries", async () => {
+  const f = fixture();
+  const image = { src: "https://pbs.twimg.com/media/repeat", slot: "photo/1" };
+  const images = [image, { ...image, slot: "photo/2" }];
+  const job = { tabId: 3, windowId: 8, step: fn => fn() };
+  const source = { id: "42", needsLoad: true, images: [image] };
+  let reads = 0;
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/42" });
+  f.chrome.tabs.create = async () => ({ id: 17 });
+  f.chrome.tabs.remove = async () => {};
+  f.chrome.tabs.sendMessage = async id => {
+    if (id !== 17) return { ok: true };
+    reads++;
+    const post = reads === 1 ? { needsLoad: true, expectedPhotos: 2, images: [] } :
+      { needsLoad: false, images: reads === 2 ? [image] : images };
+    return { ok: true, posts: [{ id: "42", ...post }] };
+  };
+  const { posts } = await f.context.completePostSnapshot(job, {}, { posts: [source] });
+  assert.equal(reads, 3);
+  assert.deepEqual(Array.from(posts[0].images, item => item.slot), ["photo/1", "photo/2"]);
+});
+
+test("work tab takeover stops reads and injection, preserves the tab and releases listeners", async () => {
+  for (const mode of ["active", "pending", "switch-back", "navigate-back", "moved", "during-cleanup"]) {
+    const session = {};
+    const f = fixture({}, session);
+    const tabs = f.chrome.tabs;
+    const events = [tabs.onActivated, tabs.onUpdated, tabs.onDetached];
+    const counts = events.map(event => event.listeners.size);
+    const tab = { id: 78, active: mode === "active", url: "https://x.com/owner/status/77" };
+    if (mode === "pending") tab.pendingUrl = "https://x.com/other/status/777";
+    tabs.create = async () => tab;
+    tabs.get = async () => tab;
+    const actions = [];
+    tabs.remove = async () => actions.push("close");
+    f.chrome.scripting = { executeScript: async () => actions.push("inject") };
+    tabs.sendMessage = async id => {
+      if (id !== tab.id) return { ok: true };
+      actions.push("read");
+      if (mode === "switch-back") {
+        tabs.onActivated.fire({ tabId: tab.id, windowId: 8 });
+        tabs.onActivated.fire({ tabId: 3, windowId: 8 });
+      }
+      if (mode === "navigate-back") {
+        tabs.onUpdated.fire(tab.id, { url: "https://x.com/home" });
+        tabs.onUpdated.fire(tab.id, { url: tab.url });
+      }
+      if (mode === "moved") tabs.onDetached.fire(tab.id);
+      if (mode === "during-cleanup") tab.active = true;
+      return { ok: true, posts: [{ id: "77", text: "ready" }] };
+    };
+    const job = { tabId: 3, windowId: 8, step: fn => fn(), controller: new AbortController() };
+    const result = f.context.readPostInWorkTab(job, "77");
+    if (mode === "during-cleanup") await result;
+    else await assert.rejects(result, /标签页/, mode);
+    assert.deepEqual(actions, ["active", "pending"].includes(mode) ? [] : ["read"], mode);
+    assert.deepEqual(session, {});
+    assert.deepEqual(events.map(event => event.listeners.size), counts);
+  }
+});
+
 test("worker restart removes recorded work tabs still on the expected X post", async () => {
-  const session = { "backgroundWorkTab:9": "12", "backgroundWorkTab:10": "13", elsewhere: true };
+  const session = { "backgroundWorkTab:9": "12", "backgroundWorkTab:10": "13",
+    "backgroundWorkTab:11": "12", "backgroundWorkTab:12": "12", elsewhere: true };
   const f = fixture({}, session);
   const closed = [];
   f.chrome.tabs.get = async (id) => ({
-    url: id === 9 ? "https://x.com/owner/status/12" : "https://example.org/"
+    active: id === 11,
+    pendingUrl: id === 12 ? "https://x.com/other/status/123" : undefined,
+    url: id === 10 ? "https://example.org/" : "https://x.com/owner/status/12"
   });
   f.chrome.tabs.remove = async (id) => closed.push(id);
   await vm.runInContext("staleWorkTabCleanup", f.context);
@@ -1230,6 +1328,7 @@ test("on-demand content script injection covers both selection mode and backgrou
     executeScript: async ({ target, files }) => { executed.push({ tabId: target.tabId, files }); injectedTabs.add(target.tabId); },
     insertCSS: async ({ target, files }) => { insertedCss.push({ tabId: target.tabId, files }); }
   };
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/777" });
   f.chrome.tabs.create = async () => ({ id: 19 });
   f.chrome.tabs.remove = async () => {};
   f.chrome.tabs.sendMessage = async (id, msg) => {
@@ -1543,6 +1642,7 @@ test("startOffscreenRender recovers from cold-start disconnect, stale reused off
 test("readPostInWorkTab retries early-skeleton needsLoad replies and returns after limit", async () => {
   const f = fixture();
   let reads = 0;
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/888" });
   f.chrome.tabs.create = async () => ({ id: 41 });
   f.chrome.tabs.remove = async () => {};
   f.chrome.tabs.sendMessage = async (_id, msg) => {
@@ -1558,6 +1658,7 @@ test("readPostInWorkTab retries early-skeleton needsLoad replies and returns aft
   assert.equal(posts[0].needsLoad, false);
 
   // If every attempt stays incomplete, stop after MAX_INCOMPLETE_RETRIES (4 retries = 5 reads).
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/889" });
   let stuckReads = 0;
   f.chrome.tabs.sendMessage = async (_id, msg) => {
     if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
@@ -1567,6 +1668,42 @@ test("readPostInWorkTab retries early-skeleton needsLoad replies and returns aft
   const stuck = await f.context.readPostInWorkTab({ ...workJob, id: "w-stuck" }, "889", false, {});
   assert.equal(stuckReads, 5);
   assert.equal(stuck[0].needsLoad, true);
+});
+
+test("stalled scans stop early, hydration progress earns another read, missing photos never succeed", async () => {
+  const f = fixture();
+  let clock = 0;
+  f.context.performance = { now: () => clock };
+  f.context.setTimeout = fn => setImmediate(fn);
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/42" });
+  f.chrome.tabs.create = async () => ({ id: 42 });
+  let closed = 0;
+  f.chrome.tabs.remove = async () => closed++;
+  const job = { tabId: 3, windowId: 8, step: fn => fn() };
+  const source = { id: "42", needsLoad: true, text: "hello", expectedPhotos: 2 };
+  const complete = () => f.context.completePostSnapshot(job, {}, { posts: [source] });
+  let reads = 0;
+  let response;
+  f.chrome.tabs.sendMessage = async (_, msg) => {
+    if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
+    clock += 1800;
+    return { ok: true, posts: [{ id: "42", ...response(++reads) }] };
+  };
+  for (const [issue, error] of [["text", /正文/], ["carousel", /横向图库/], ["media", /配图/]]) {
+    reads = 0;
+    response = () => ({ needsLoad: true, loadIssue: issue });
+    await assert.rejects(complete(), error);
+    assert.equal(reads, 3);
+  }
+  reads = 0;
+  response = () => ({ text: "hello", images: [], needsLoad: false });
+  await assert.rejects(complete(), /配图/);
+  reads = 0;
+  const photos = ["a", "b"].map(name => ({ src: "https://pbs.twimg.com/media/" + name }));
+  response = n => ({ text: "hello", images: photos.slice(0, Math.floor(n / 2)), needsLoad: false });
+  assert.equal((await complete()).posts[0].images.length, 2);
+  assert.equal(reads, 4);
+  assert.equal(closed, 5);
 });
 
 test("only completed downloads claim success, including when clipboard access is deferred", async () => {

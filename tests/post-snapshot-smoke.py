@@ -86,9 +86,9 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual(post['translation'], '翻译\n第二行')
         self.assertEqual(post['metrics'], [{'label': 'reply', 'value': '5'}, {'label': 'like', 'value': '1.2K'},
                                            {'label': 'view', 'value': '2,360'}])
-        self.assertEqual(post['images'], [{'src': PHOTO + 'main?format=jpg&name=small', 'alt': 'photo'}])
+        self.assertEqual(post['images'], [{'src': PHOTO + 'main?format=jpg&name=small', 'alt': 'photo', 'slot': 'photo/1'}])
         self.assertEqual([post['quote'][k] for k in ('id', 'name', 'text', 'images')],
-                         ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo'}]])
+                         ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo', 'slot': 'photo/1'}]])
         self.assertFalse(post['needsLoad'])
 
     def test_reads_redesigned_post_and_keeps_quote_load_status_local(self):
@@ -195,11 +195,20 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER, PHOTO + 'slide-3'])
         self.assertFalse(post['needsLoad'])
 
+    def test_adjacent_navigation_is_not_an_expansion_button(self):
+        self.page.set_content("""<article id="post"><a href="/author/status/42"><time>now</time></a>
+          <div data-testid="tweetText">Complete text</div><a href="/explore">Show more</a></article>""")
+        self.assertFalse(self.snapshot()["needsLoad"])
+        self.page.locator("#post a:last-child").evaluate("el => el.href='/author/status/42'")
+        self.assertTrue(self.snapshot()["needsLoad"])
+        self.assertEqual(self.load()["loadIssue"], "text")
+
     def test_retains_known_slides_when_one_never_loads(self):
         self.prepare_carousel(missing_last=True)
         post = self.load()
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
         self.assertTrue(post['needsLoad'])
+        self.assertEqual(post["loadIssue"], "carousel")
 
     def test_flags_an_unmounted_final_slide_without_a_placeholder(self):
         self.prepare_carousel(missing_last=True)
@@ -210,6 +219,99 @@ class PostSnapshotSmoke(unittest.TestCase):
         post = self.load()
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
         self.assertTrue(post['needsLoad'])
+
+    def test_work_page_recovers_only_matching_photo_slots_without_animation_frames(self):
+        self.page.set_content(f"""<meta property="og:url" content="{URL}">
+          <meta property="og:image" content="{PHOTO}first">
+          <script type="application/ld+json">invalid</script>
+          <script type="application/ld+json">
+            {{"@type":"SocialMediaPosting","url":"{URL}","image":[null,{{"contentUrl":"{PHOTO}second"}}]}}
+          </script>
+          <article id="post"><a href="/author/status/42"><time>today</time></a>
+            <div data-testid="tweetText">Body</div>
+            <a href="/author/status/42/photo/1"><div data-testid="tweetPhoto"></div></a>
+            <a href="/author/status/42/photo/2"><div data-testid="tweetPhoto"></div></a>
+            <div data-testid="quoteTweet" data-href="/other/status/43">
+              <a href="/other/status/43/photo/1"><div data-testid="tweetPhoto"></div></a>
+            </div>
+          </article>""")
+        self.assertTrue(self.snapshot()["needsLoad"])
+        self.page.evaluate("""() => {
+          window.requestAnimationFrame = () => { throw Error("background frame"); };
+          window.readWork = (photoSources = {}) => xShotReadPost(document.querySelector("#post"),
+            {workPostId:"42", photoSources});
+        }""")
+        post = self.page.evaluate("readWork()")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([img["src"] for img in post["images"]], [PHOTO + "first", PHOTO + "second"])
+        self.assertTrue(post["quote"]["needsLoad"])
+        for item in post["images"]:
+            self.assertIn(item["src"], str(post["render"]["root"]))
+        self.page.evaluate("""() => {
+          document.querySelector("meta[property='og:url']").content = "/author/status/41";
+          document.querySelectorAll("script[type]").forEach(el => el.remove());
+        }""")
+        self.assertTrue(self.page.evaluate("readWork().needsLoad"))
+        self.assertTrue(self.page.evaluate("readWork({'photo/1':'https://outside.test/img'}).needsLoad"))
+        post = self.page.evaluate("src => readWork({'photo/2':src+'b', 'photo/1':src+'a'})", PHOTO)
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([img["src"] for img in post["images"]], [PHOTO + "a", PHOTO + "b"])
+
+    def test_expansion_can_mount_an_empty_replacement_for_a_known_slot(self):
+        self.page.set_content(f"""<article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Body</div>
+          <button data-testid="tweetTextShowMore"
+            onclick="document.querySelector('#pic').replaceChildren(); this.remove()">Show more</button>
+          <a id="pic" href="/author/status/42/photo/1"><img src="{PHOTO}original"></a></article>""")
+        post = self.page.locator("#post").evaluate("""el => xShotLoadPost(el,
+          new AbortController().signal, {workPostId:"42"})""")
+        self.assertFalse(post["needsLoad"])
+        self.assertIn(PHOTO + "original", str(post["render"]["root"]))
+
+    def test_transparent_placeholders_require_real_sources_in_both_slots(self):
+        pixel = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        self.page.set_content(f"""<article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Text</div>
+          <a href="/author/status/42/photo/1"><img src="{pixel}"></a>
+          <a href="/author/status/42/photo/2"><img src="{pixel}"></a></article>""")
+        pending = self.snapshot()
+        self.assertTrue(pending["needsLoad"])
+        self.assertEqual(pending["expectedPhotos"], 2)
+        self.assertFalse(pending["images"])
+        post = self.page.locator("#post").evaluate("""(el,src) => xShotReadPost(el,
+          {workPostId:"42", photoSources:{"photo/1":src,"photo/2":src}})""", PHOTO + "same")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([im["slot"] for im in post["images"]], ["photo/1", "photo/2"])
+        self.assertEqual(str(post["render"]["root"]).count(PHOTO + "same"), 2)
+        self.assertNotIn(pixel, str(post["render"]["root"]))
+
+    def test_lazy_track_uses_declared_urls_without_scrolling_or_loading_a_work_tab(self):
+        self.page.set_content(f"""<style>
+          .gallery {{display:flex;width:120px;overflow-x:auto}}
+          .gallery a {{flex:0 0 120px;height:60px}}
+        </style><article id="post"><a href="/author/status/42"><time>today</time></a>
+          <div class="gallery">
+            <a href="/author/status/42/photo/1"><img loading="lazy" data-src="{PHOTO}a"></a>
+            <a href="/author/status/42/photo/2"><div data-image-url="{PHOTO}b"></div></a>
+            <a href="/author/status/42/photo/3"><img data-srcset="{PHOTO}small 1x, {PHOTO}c 2x"></a>
+          </div></article>""")
+        track = self.page.locator(".gallery")
+        track.evaluate("el => el.scrollLeft = 80")
+        before = self.page.content()
+        post = self.snapshot()
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([im["src"] for im in post["images"]], [PHOTO + x for x in "abc"])
+        for name in "abc":
+            self.assertIn(PHOTO + name, str(post["render"]["root"]))
+        self.assertEqual(track.evaluate("el => el.scrollLeft"), 80)
+        self.assertEqual(self.page.content(), before)
+        track.locator("div").evaluate("(el,url) => el.dataset.imageUrl=url", PHOTO + "a")
+        repeated = self.snapshot()
+        self.assertFalse(repeated["needsLoad"])
+        self.assertEqual([im["src"] for im in repeated["images"]], [PHOTO + x for x in "aac"])
+        for bad in ["https://outside.test/media/b", "https://pbs.twimg.com/profile_images/b"]:
+            track.locator("div").evaluate("(el,url) => el.dataset.imageUrl=url", bad)
+            self.assertTrue(self.snapshot()["needsLoad"])
 
     def test_loaded_photos_do_not_hide_an_unmounted_tail(self):
         self.page.set_content('''<style>

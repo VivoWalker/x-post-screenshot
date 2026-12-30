@@ -343,9 +343,15 @@
   function imageUrl(image) {
     if (!image) return "";
     const src = assetUrl(image.getAttribute("data-src")) || assetUrl(image.currentSrc) || assetUrl(image.getAttribute("src"));
-    if (src) return src;
-    const srcset = image.getAttribute("srcset") || image.closest("picture")?.querySelector("source[srcset]")?.getAttribute("srcset");
-    return bestSrcsetUrl(srcset);
+    if (src && !src.startsWith("data:")) return src;
+    const srcset = image.getAttribute("data-srcset") || image.getAttribute("srcset") ||
+      image.closest("picture")?.querySelector("source[srcset]")?.getAttribute("srcset");
+    const candidate = bestSrcsetUrl(srcset);
+    if (!src || MEDIA_PATH.test(candidate)) return candidate;
+    // A lazy loader may install a tracking pixel before decoding the real photo.
+    if ((image.naturalWidth === 1 && image.naturalHeight === 1 && image.currentSrc === src) ||
+        /^data:image\/(?:gif;base64,R0lGOD[ld]hAQABAA|png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB)/i.test(src)) return "";
+    return src;
   }
 
   function quoteFrame(root) {
@@ -416,12 +422,15 @@
     });
   }
 
-  function moreControl(own, body) {
+  function moreControl(own, body, postId) {
     const buttons = own(MORE).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     if (buttons.length || !body) return buttons[0];
     return own('button, a, [role="button"]').find((node) => {
       const adjacent = body.contains(node) || body.nextElementSibling === node || node.parentElement?.previousElementSibling === body;
-      return adjacent && !node.closest(HIDDEN) && node.getClientRects().length && MORE_LABEL.test(compactText(node));
+      if (!adjacent || node.closest(HIDDEN) || !node.getClientRects().length || !MORE_LABEL.test(compactText(node))) return false;
+      // Ignore adjacent navigation links (e.g. a recommendation's "Show more").
+      const href = node.closest("a[href]")?.getAttribute("href");
+      return !href || href.startsWith("#") || Boolean(postId && statusIdFromHref(href) === postId);
     });
   }
 
@@ -489,7 +498,50 @@
     return "";
   }
 
-  function readMedia(own, root, id, ownDeep = own) {
+  // A mounted slide can expose its CDN URL before X inserts the actual img.
+  // Never treat a status link or an arbitrary data attribute as a raster URL.
+  function lazyPhotoUrl(node) {
+    const holder = deepQuery(node, "[data-src], [data-image-url], [data-srcset]");
+    for (const el of [node, holder]) {
+      if (!el) continue;
+      const src = assetUrl(el.getAttribute("data-src")) || assetUrl(el.getAttribute("data-image-url")) ||
+        bestSrcsetUrl(el.getAttribute("data-srcset"));
+      if (MEDIA_PATH.test(src)) return src;
+    }
+    return "";
+  }
+
+  // Use only the detail page's own metadata, never a neighbouring post or quote.
+  function detailPhotoSources(id, options) {
+    if (!id || id !== options.workPostId || statusIdFromHref(location.href) !== id) return null;
+    const photos = { ...options.photoSources };
+    // A hidden page may not run the observer that mounts the photo. Read
+    // structured data only for the exact status, preserving image indexes.
+    for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+      if (script.textContent.length > 256000) continue;
+      let data;
+      try { data = JSON.parse(script.textContent); } catch { continue; }
+      const records = Array.isArray(data?.["@graph"]) ? data["@graph"] : [data];
+      for (const record of records) {
+        if (record?.["@type"] !== "SocialMediaPosting") continue;
+        const url = record.url || record.mainEntityOfPage?.["@id"] || record["@id"];
+        if (statusIdFromHref(url) !== id) continue;
+        const images = Array.isArray(record.image) ? record.image : [record.image];
+        images.forEach((item, i) => {
+          const src = typeof item === "string" ? item : item?.contentUrl || item?.url;
+          if (typeof src === "string" && MEDIA_PATH.test(src)) photos["photo/" + (i + 1)] ||= src;
+        });
+      }
+    }
+    const canonical = document.querySelector('meta[property="og:url"]')?.content;
+    if (!photos["photo/1"] && statusIdFromHref(canonical) === id) {
+      const src = document.querySelector('meta[property="og:image"]')?.content;
+      if (MEDIA_PATH.test(src)) photos["photo/1"] = src;
+    }
+    return photos;
+  }
+
+  function readMedia(own, root, id, ownDeep = own, sources = null) {
     const seen = new Set();
     const entries = [];
     const linkMap = new Map();
@@ -529,12 +581,35 @@
       if (!permalink && !kind && !videoMedia && !MEDIA_PATH.test(imageSrc)) continue;
       if (composedClosest(node, BODY)) continue;
       seen.add(node);
-      const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || imageSrc || backgroundImage(node);
+      const lazySrc = !videoMedia && (!imageSrc || imageSrc.startsWith("data:")) ? lazyPhotoUrl(node) : "";
+      const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || lazySrc || imageSrc || backgroundImage(node);
+      // X sometimes pairs an invisible img with a visible CSS background.
+      // Replace the placeholder only when there is no actual painted photo.
+      const style = !videoMedia && image && MEDIA_PATH.test(src) && getComputedStyle(image);
+      const unpainted = style && style.display !== "none" &&
+        (style.opacity === "0" || style.visibility === "hidden") && !MEDIA_PATH.test(backgroundImage(node));
       const hasVisualFrame = Boolean(video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0);
       const alt = image?.alt?.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
-      entries.push({ node, src, alt, width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root), hasVisualFrame });
+      entries.push({
+        node, src, alt, videoMedia, hasVisualFrame, slot: permalink?.slot,
+        replacePlaceholder: Boolean(unpainted || (lazySrc && lazySrc !== imageSrc)),
+        width: image?.naturalWidth, height: image?.naturalHeight, scroller: horizontalScroller(node, root)
+      });
     }
+    if (sources) applyPhotoSources(entries, sources);
     return entries;
+  }
+
+  function applyPhotoSources(entries, sources) {
+    for (const entry of entries) {
+      if (entry.src || entry.videoMedia) continue;
+      const single = entries.length === 1 && !entry.scroller && Object.keys(sources).length === 1;
+      const slot = entry.slot || (single ? "photo/1" : null);
+      const src = slot && assetUrl(sources[slot]);
+      if (!src?.startsWith("https://pbs.twimg.com/media/")) continue;
+      entry.src = src;
+      entry.replacePlaceholder = true;
+    }
   }
 
   function assetKey(src) {
@@ -548,12 +623,11 @@
 
   function mediaImages(entries) {
     const seen = new Set();
-    return entries.flatMap(({ src, alt }) => {
-      if (!src) return [];
-      const key = assetKey(src);
-      if (seen.has(key)) return [];
-      seen.add(key);
-      return [{ src, alt }];
+    return entries.flatMap(({ src, alt, slot }) => {
+      // Different slide positions can legitimately reference the same CDN asset.
+      if (!src || (slot && seen.has(slot))) return [];
+      if (slot) seen.add(slot);
+      return [slot ? { src, alt, slot } : { src, alt }];
     });
   }
 
@@ -1629,10 +1703,15 @@
     const permalink = statusLinks[0]?.getAttribute("href") || framePermalink(frame) || postLinkWrapper(root)?.getAttribute("data-href");
     const timestamp = own("time")[0];
     const time = compactText(timestamp) || timestamp?.getAttribute("datetime") || compactText(statusLinks.find((link) => !link.closest(HIDDEN)));
-    const more = moreControl(own, body);
+    const more = moreControl(own, body, id);
     const text = readText(body, more);
     const entries = readMedia(own, root, id, ownDeep);
+    const sources = entries.some(entry => !entry.src && !entry.videoMedia)
+      ? detailPhotoSources(id, options) : null;
+    if (sources) applyPhotoSources(entries, sources);
     const images = mediaImages(entries);
+    if (entries.length === 1 && !entries[0].scroller && !entries[0].videoMedia &&
+        images[0]?.src.startsWith("https://pbs.twimg.com/media/")) images[0].slot ||= "photo/1";
     const quote = embedded && readCard(embedded.matches("article") ? embedded : embedded.querySelector("article") || embedded, embedded, false);
     const hasLinkPreview = !text && !images.length && !quote && own(RICH_CARD).some((node) =>
       node.getClientRects().length && !node.closest(`${HIDDEN}, [aria-busy="true"]`) &&
@@ -1651,15 +1730,35 @@
       (!hasPostContent(post, hasLinkPreview) && !entries.some((entry) => entry.hasVisualFrame)) ||
       entries.some((entry) => (!entry.src && !entry.hasVisualFrame) || entry.scroller)
     );
-    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id, ownDeep) };
+    if (post.needsLoad) {
+      // A work tab can briefly expose the body before any of the photo nodes.
+      post.expectedPhotos = photoCount(entries);
+    }
+    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id, ownDeep, sources) };
     if (!frame && withRender) {
-      post.render = captureCardRender(article || root, embedded, composer, options, mountedGalleryReplacements(card));
+      const replacements = mountedGalleryReplacements(card);
+      // Incomplete work-tab trees are discarded and re-read by xShotLoadPost.
+      if (!options.workPostId || !post.needsLoad) {
+        post.render = captureCardRender(article || root, embedded, composer, options, replacements);
+      }
     }
     return card;
   }
 
   function xShotReadPost(article, options = {}) {
     return readCard(article, undefined, true, options).post;
+  }
+
+  // A photo can mount on the original timeline while the detail tab is opening.
+  // Re-read only the selected DOM nodes, without rendering, expanding or scrolling.
+  function xShotReadPhotoSources(articles, postId) {
+    for (const article of articles) {
+      if (!article.isConnected) continue;
+      for (let card = readCard(article, undefined, false); card; card = card.quote) {
+        if (card.post.id === postId) return card.post.images.filter(item => item.slot && MEDIA_PATH.test(item.src));
+      }
+    }
+    return [];
   }
 
   function xShotCreateSnapshotBatch() {
@@ -1739,11 +1838,21 @@
     });
   }
 
-  function xShotWaitForCardImages(article, signal, timeout = 1500) {
+  function xShotWaitForCardImages(article, signal, timeout = 1500, workTab = false) {
     signal?.throwIfAborted();
     if (!article) return Promise.resolve();
     const pending = deepQueryAll(article, "img")
-      .filter((img) => img.getClientRects().length && !img.complete);
+      .filter((img) => {
+        if (img.complete || !img.getClientRects().length) return false;
+        if (workTab && img.loading === "lazy") img.loading = "eager";
+        // A sized media box can be serialized immediately. The PNG renderer
+        // fetches and validates its image independently of the hidden page.
+        if (workTab && MEDIA_PATH.test(imageUrl(img))) {
+          const rect = img.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) return false;
+        }
+        return true;
+      });
     if (!pending.length) return Promise.resolve();
     if (typeof xShotWaitForImageElements === "function") {
       return xShotWaitForImageElements(pending, timeout, signal, { requireLoaded: false });
@@ -1879,7 +1988,6 @@
     const viewportRight = viewportLeft + scroller.clientWidth;
     const scrollLeft = Math.abs(scroller.scrollLeft);
     const items = [];
-    const seen = new Set();
     let end = padStart;
 
     // Any hole in the track may be a slide X will mount only after scrolling.
@@ -1887,19 +1995,20 @@
       const permalink = mediaPermalink(link);
       const container = mediaContainerForLink(link, scroller);
       const { image } = mediaElementIn(container);
-      const src = imageUrl(image);
+      const declared = imageUrl(image);
+      const lazy = !declared || declared.startsWith("data:") ? lazyPhotoUrl(container) : "";
+      const src = lazy || declared;
       const loadedSrc = assetUrl(image?.currentSrc || image?.getAttribute("src"));
-      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src || src !== loadedSrc) return null;
-      const key = assetKey(src);
-      if (seen.has(key)) return null;
-      seen.add(key);
+      if (permalink?.id !== postId || permalink.slot !== `photo/${index + 1}` || !src) return null;
+      if (src !== loadedSrc && (!MEDIA_PATH.test(src) ||
+          (MEDIA_PATH.test(loadedSrc) && assetKey(src) !== assetKey(loadedSrc)))) return null;
       const slide = carouselSlideFor(container, scroller);
       const rect = slide.getBoundingClientRect();
       const start = scrollLeft + (rtl ? viewportRight - rect.right : rect.left - viewportLeft);
       if (Math.abs(start - end) > gap || rect.width <= 0) return null;
       let width;
       let height;
-      if (image.complete && image.naturalWidth && image.naturalHeight) {
+      if (src === loadedSrc && image?.complete && image.naturalWidth && image.naturalHeight) {
         width = image.naturalWidth;
         height = image.naturalHeight;
       } else if (MEDIA_PATH.test(src) && rect.height > 0) {
@@ -1909,7 +2018,7 @@
         return null;
       }
       end = start + rect.width;
-      items.push({ node: slide, src, alt: image.alt?.trim() || "帖子图片", width, height });
+      items.push({ node: slide, src, alt: image?.alt?.trim() || "帖子图片", width, height });
     }
     const endMatches = Math.abs(end + padEnd - scroller.scrollWidth) <= gap ||
       (padEnd > 0 && Math.abs(end - scroller.scrollWidth) <= gap);
@@ -1975,6 +2084,9 @@
   function mountedGalleryReplacements(card) {
     const replacements = new Map();
     for (let current = card; current; current = current.quote) {
+      for (const entry of current.entries) {
+        if (!entry.scroller && entry.replacePlaceholder) replacements.set(entry.node, [entry]);
+      }
       if (!current.post.needsLoad || current.more || current.entries.some((entry) => !entry.src)) continue;
       const counts = new Map();
       for (const { scroller } of current.entries) {
@@ -2065,7 +2177,8 @@
     ].join(";");
     return { t: "div", s: styleIndex(galleryStyle), c: items.map((item, index) => {
       const span = items.length === 3 && index === 0 ? ";grid-column:1 / -1" : "";
-      const rect = item.node?.getBoundingClientRect?.();
+      // A lazy wrapper can be only one line high. Let the fetched photo size itself.
+      const rect = !item.replacePlaceholder && item.node?.getBoundingClientRect?.();
       const aspect = rect?.width > 0 && rect?.height > 0 ? `;aspect-ratio:${rect.width} / ${rect.height}` : "";
       return {
         t: "div",
@@ -2102,46 +2215,66 @@
     return create(carouselGallerySpec(items, (css) => css, layout));
   }
 
+  function photoCount(entries) {
+    return new Set(entries.filter(item => !item.videoMedia).map(item => item.slot || item.node)).size;
+  }
+
   async function completeMedia(card, initial, deadline, signal, expansions) {
     const entries = [];
     const visited = new Set();
-    let incomplete = Boolean(card.more || !card.root.isConnected);
+    let issue = card.more ? "text" : !card.root.isConnected ? "pending" : null;
     for (const entry of card.entries) {
       if (!entry.scroller) {
         entries.push(entry);
-        incomplete ||= !entry.src;
+        if (!entry.src && !entry.hasVisualFrame) issue ||= "media";
       } else if (!visited.has(entry.scroller)) {
         visited.add(entry.scroller);
         const scan = await scanCarousel(card, entry.scroller, deadline, signal);
         entries.push(...scan.entries);
-        incomplete ||= scan.incomplete;
+        if (scan.incomplete) issue ||= "carousel";
         const validItems = scan.entries.filter((item) => item.src);
         if (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video"))) {
           expansions.push({ root: card.root, scroller: entry.scroller, items: validItems });
         }
       }
     }
-    const photos = mediaImages(entries);
-    const images = mediaImages([...photos, ...(initial?.post.images || [])]);
+    // The PNG is drawn from the current tree. Stale URLs from before an
+    // expansion cannot fill a hole where the corresponding node disappeared.
+    const images = mediaImages(entries);
+    const expectedPhotos = photoCount(initial?.entries || []);
+    if (photoCount(entries) < expectedPhotos) issue ||= "media";
     const quote = card.quote ? await completeMedia(card.quote, initial?.quote, deadline, signal, expansions) : initial?.post.quote || null;
     signal.throwIfAborted();
     const post = { ...card.post, images, quote };
-    post.needsLoad = incomplete || !hasPostContent(post, card.hasLinkPreview);
+    if (!hasPostContent(post, card.hasLinkPreview) && !entries.some(entry => entry.hasVisualFrame)) issue ||= "pending";
+    post.needsLoad = Boolean(issue);
+    if (issue) {
+      post.loadIssue = issue;
+      post.expectedPhotos = Math.max(expectedPhotos, photoCount(entries));
+    }
     return post;
   }
 
   async function xShotLoadPost(article, signal, options = {}) {
     signal.throwIfAborted();
     const deadline = performance.now() + WORK_TIMEOUT;
-    const initial = readCard(article, undefined, false);
+    const initial = readCard(article, undefined, false, options);
     let card = initial;
+    // Reuse an indexed source only if that exact post and photo slot remount.
+    if (initial.more && initial.post.id === options.workPostId) {
+      const photoSources = { ...options.photoSources };
+      for (const { slot, src } of initial.post.images) {
+        if (slot?.startsWith("photo/") && MEDIA_PATH.test(src)) photoSources[slot] ||= src;
+      }
+      options = { ...options, photoSources };
+    }
     function refresh() {
       if (!article.isConnected && initial.post.id) {
         const replacement = Array.from(document.querySelectorAll("article")).find((candidate) =>
           !candidate.parentElement?.closest("article, [data-slot=embedded-tweet-frame]") && readArticleId(candidate) === initial.post.id);
         if (replacement) article = replacement;
       }
-      return article.isConnected ? readCard(article, undefined, false) : card;
+      return article.isConnected ? readCard(article, undefined, false, options) : card;
     }
     const viewport = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
     const expandedTemporarily = [];
@@ -2159,19 +2292,21 @@
       }
       for (let depth = 0; cardAtDepth(card, depth) && performance.now() < deadline; depth++) {
         const current = cardAtDepth(card, depth);
-        const missing = current.entries.find((entry) => !entry.src && !entry.scroller);
-        if (!missing && hasPostContent(current.post, current.hasLinkPreview)) continue;
+        const missing = current.entries.find((entry) => !entry.src && !entry.hasVisualFrame && !entry.scroller);
+        const expected = photoCount(cardAtDepth(initial, depth)?.entries || []);
+        if (!missing && photoCount(current.entries) >= expected && hasPostContent(current.post, current.hasLinkPreview)) continue;
         (missing?.node || current.root).scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
         await waitForMediaChange(current.root, () => {
           card = refresh();
           const next = cardAtDepth(card, depth);
-          return Boolean(next && hasPostContent(next.post, next.hasLinkPreview) &&
-            !next.entries.some((entry) => !entry.src && !entry.scroller));
+          return Boolean(next && photoCount(next.entries) >= expected && hasPostContent(next.post, next.hasLinkPreview) &&
+            !next.entries.some((entry) => !entry.src && !entry.hasVisualFrame && !entry.scroller));
         }, Math.min(900, Math.max(0, deadline - performance.now())), signal);
         card = refresh();
       }
       const expansions = [];
       const post = await completeMedia(card, initial, deadline, signal, expansions);
+      if (options.workPostId && post.needsLoad) return post;
       for (const { root, scroller, items } of expansions) {
         if (!scroller.isConnected || !card.root.contains(root)) continue;
         const mediaBlock = xShotCarouselMediaBlock(scroller, root);
@@ -2184,11 +2319,17 @@
         expandedTemporarily.push({ mediaBlock, gallery, items, hadVideo, prevDisplay });
       }
       if (card.root.isConnected) {
-        await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())));
+        await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())), Boolean(options.workPostId));
       }
       signal.throwIfAborted();
+      if (!card.root.isConnected || card.entries.some(item => !item.scroller && !item.node.isConnected)) {
+        post.needsLoad = true;
+        post.loadIssue = "media";
+        post.expectedPhotos = photoCount(card.entries);
+        return post;
+      }
       if (options.hideMetrics) post.metrics = [];
-      const galleries = new Map();
+      const galleries = mountedGalleryReplacements(card);
       if (options.galleryLayout !== "original") {
         for (const { gallery, items } of expandedTemporarily) {
           if (items.length >= 2) galleries.set(gallery, xShotMeasuredGalleryItems(gallery, items));
@@ -2201,12 +2342,12 @@
         gallery.remove();
         if (!hadVideo) mediaBlock.style.display = prevDisplay;
       }
-      if (window.scrollY !== viewport.top || window.scrollX !== viewport.left) window.scrollTo(viewport);
+      if (!signal.aborted && (window.scrollY !== viewport.top || window.scrollX !== viewport.left)) window.scrollTo(viewport);
     }
   }
 
   Object.assign(globalThis, {
-    xShotReadPost, xShotReadPosts, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotReadPost, xShotReadPosts, xShotReadPhotoSources, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
     xShotMeasuredGalleryItems, xShotLargePhotoGridTarget: largePhotoGridTarget, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();

@@ -990,7 +990,8 @@ test("background mergePostSnapshot and completePostSnapshot preserve render, quo
         onRemoved: { addListener() {} },
         onDetached: { addListener() {} },
         onUpdated: { addListener() {} },
-        create: async () => ({ id: 77 }),
+        create: async ({ url }) => { ctx.workUrl = url; return { id: 77 }; },
+        get: async () => ({ url: ctx.workUrl }),
         remove: async () => {},
         sendMessage: async (_tabId, msg) => {
           if (msg.postId === "10" && msg.includeParents) {

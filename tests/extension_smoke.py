@@ -39,6 +39,7 @@ class ExtensionSmoke(unittest.TestCase):
                       f"--disable-extensions-except={package}", f"--load-extension={package}"])
             try:
                 self.check_capture(context)
+                self.check_work_tabs(context)
                 # Keep PNG verification independent of local ffprobe availability.
                 processor = context.new_page()
                 processor.goto(context.service_workers[0].url.rsplit("/", 1)[0] + "/offscreen.html")
@@ -46,6 +47,55 @@ class ExtensionSmoke(unittest.TestCase):
                     check_recording(self, processor)
             finally:
                 context.close()
+
+    def check_work_tabs(self, context):
+        worker = context.service_workers[0]
+        # Start at about:blank so Playwright can intercept the first X navigation.
+        # Headless Chromium emulates foreground visibility for every page. Only
+        # stub that DOM flag. Activation, messaging and cleanup use real tab APIs.
+        start = """async postId => {
+          const [origin] = await chrome.tabs.query({active:true, currentWindow:true});
+          const controller = new AbortController();
+          const job = {tabId:origin.id, windowId:origin.windowId, url:origin.url, controller,
+            step: (fn, ms=5000) => bounded(fn(), ms, controller.signal)};
+          const create = chrome.tabs.create.bind(chrome.tabs);
+          chrome.tabs.create = async options => {
+            chrome.tabs.create = create;
+            const ready = new Promise(resolve => self.pageReady = resolve);
+            const tab = await create({...options, url:"about:blank"});
+            await ready;
+            await chrome.scripting.executeScript({target:{tabId:tab.id},
+              func:() => { Object.defineProperty(document, "hidden", {value:true}); }});
+            return tab;
+          };
+          self.testRead = readPostInWorkTab(job, postId)
+            .then(posts => posts[0].text, error => error.message);
+        }"""
+        for post_id, body in [("42", PAGE), ("43", "<main>Still loading</main>")]:
+            url = "https://x.com/i/web/status/" + post_id
+            with context.expect_page() as opened:
+                worker.evaluate(start, post_id)
+            work = opened.value
+            work.route(url, lambda route: route.fulfill(content_type="text/html", body=body))
+            work.goto(url)
+            worker.evaluate("self.pageReady()")
+            if post_id == "42":
+                self.assertEqual(worker.evaluate("self.testRead"), "A green post")
+                self.assertFalse(worker.evaluate("url => chrome.tabs.query({url})", url))
+            else:
+                worker.evaluate("""async () => {
+                  for (let i = 0; i < 100; i++) {
+                    const entries = await chrome.storage.session.get();
+                    if (Object.entries(entries).some(([k,v]) => k.startsWith("backgroundWorkTab:") && v === "43")) return;
+                    await new Promise(resolve => setTimeout(resolve, 25));
+                  }
+                  throw Error("work tab was never registered");
+                }""")
+                work.bring_to_front()
+                self.assertIn("标签页", worker.evaluate("self.testRead"))
+                self.assertFalse(work.is_closed())
+                self.assertEqual(work.url, url)
+                work.close()
 
     def check_settings(self, context, worker):
         options = context.new_page()

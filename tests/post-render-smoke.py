@@ -273,6 +273,55 @@ class PostRenderSmoke(unittest.TestCase):
                     self.assertGreater(span["first"], previous)
                     previous = span["last"]
 
+    def test_declared_photo_is_fetched_and_drawn_without_mounting_an_image(self):
+        self.page.set_content(f"""<article style="width:220px">
+          <a href="https://x.com/alice/status/42"><time>Today</time></a>
+          <a href="https://x.com/alice/status/42/photo/1">
+            <div data-testid="tweetPhoto" data-src="{PHOTO}"></div>
+          </a></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual(self.page.locator("article img").count(), 0)
+        result = self.render([post], scan_colors=[(17, 211, 52), (24, 79, 236)])
+        self.assertEqual(self.requests, [PHOTO])
+        for span in result["spans"]:
+            self.assertGreater(span["size"], 20)
+
+    def test_invisible_photo_and_remounted_photo_reach_png_pixels(self):
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        for mode in ["opacity:0", "visibility:hidden", "remount", "removed"]:
+            with self.subTest(mode=mode):
+                self.page.set_content(f"""<article style="width:220px">
+                  <a href="https://x.com/alice/status/42"><time>Today</time></a>
+                  <div data-testid="tweetText">Body</div>
+                  <a href="https://x.com/alice/status/42/photo/1" id="pic">
+                    <img style="{mode}" src="{PHOTO}">
+                  </a></article>""")
+                post = self.page.locator("article").evaluate("""(el,mode) => {
+                  if (mode.includes(":")) return xShotReadPost(el);
+                  const more = document.createElement("button");
+                  more.dataset.testid = "tweetTextShowMore";
+                  more.textContent = "Show more";
+                  more.onclick = () => {
+                    more.remove();
+                    const old = el.querySelector("#pic");
+                    old.remove();
+                    if (mode === "remount") setTimeout(() => el.append(old.cloneNode(true)), 80);
+                  };
+                  el.append(more);
+                  return xShotLoadPost(el, new AbortController().signal, {workPostId:"42"});
+                }""", mode)
+                if mode == "removed":
+                    self.assertTrue(post["needsLoad"])
+                    self.assertEqual(post["loadIssue"], "media")
+                    self.assertFalse(post["images"])
+                    continue
+                self.assertFalse(post["needsLoad"])
+                result = self.render([post], scan_colors=[(17, 211, 52), (24, 79, 236)])
+                for span in result["spans"]:
+                    self.assertGreater(span["size"], 20)
+
     def test_background_png_preserves_four_photo_grid_with_padding(self):
         tiles = [(217, 51, 75), (37, 153, 87), (28, 122, 210), (233, 157, 35)]
         photos = "".join(
