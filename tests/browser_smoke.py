@@ -180,6 +180,32 @@ class BrowserSmoke(unittest.TestCase):
         }""")
         self.assertEqual(result, {"scroll": 500, "selected": "chosen reply", "locked": False, "capture": False})
 
+    def test_pending_work_tab_can_recover_late_timeline_media_without_interrupting_browsing(self):
+        self.page.evaluate("""() => {
+          document.querySelector("main").innerHTML = '<article id="item"><a href="/b/status/2"><time>2</time></a>' +
+              '<div data-testid="tweetText">body</div><a href="/b/status/2/photo/1"></a></article>' +
+              '<button style="margin-top:500px" onclick="window.clicked=true">Continue browsing</button>';
+        }""")
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#item").click()
+        self.assertTrue(self.page.evaluate("selection.snapshot.posts[0].needsLoad"))
+        self.page.mouse.wheel(0, 400)
+        self.page.wait_for_function("scrollY >= 350")
+        self.page.get_by_text("Continue browsing").click()
+        self.page.evaluate("""() => {
+          item.querySelector("a:last-child").innerHTML = '<img loading="lazy" data-src="https://pbs.twimg.com/media/late">';
+        }""")
+        before = self.page.evaluate("[scrollY, document.activeElement.tagName, item.outerHTML]")
+        result = self.page.evaluate("request('X_SHOT_READ_PHOTO_SOURCES',{postId:'2'})")
+        self.assertEqual(result["images"][0]["src"], "https://pbs.twimg.com/media/late")
+        self.assertTrue(self.page.evaluate("window.clicked"))
+        self.assertEqual(before, self.page.evaluate("[scrollY, document.activeElement.tagName, item.outerHTML]"))
+        self.page.evaluate("item.remove()")
+        self.assertEqual(self.page.evaluate("request('X_SHOT_READ_PHOTO_SOURCES',{postId:'2'})")["images"], [])
+        self.page.evaluate("complete({ok:true})")
+
     def test_background_transport_keeps_fallback_assets_only_when_needed(self):
         for needs_load in (False, True):
             with self.subTest(needs_load=needs_load):
@@ -205,6 +231,24 @@ class BrowserSmoke(unittest.TestCase):
                           post.images.some(image => image.src === src)];
                 }""")
                 self.assertEqual(result, [needs_load, True, needs_load])
+
+    def test_work_tab_promotes_lazy_media_but_timeline_snapshot_leaves_it_alone(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.route("https://pbs.twimg.com/**", lambda route: None)
+        self.page.evaluate("""() => {
+          window.scrollTo(0, 420);
+          reply.innerHTML = '<a href="/b/status/2"><time>today</time></a>' +
+            '<a href="/b/status/2/photo/1"><img loading="lazy" width="30" height="30" src="https://pbs.twimg.com/media/lazy"></a>';
+          xShotReadPost(reply);
+        }""")
+        image = self.page.locator("#reply img")
+        self.assertEqual(image.get_attribute("loading"), "lazy")
+        result = self.page.evaluate("respond({type:'X_SHOT_READ_WORK_POST',postId:'2'})")
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["posts"][0]["needsLoad"])
+        self.assertEqual(image.get_attribute("loading"), "eager")
+        self.assertEqual(self.page.evaluate("scrollY"), 420)
 
     def test_work_tab_reads_the_parent_chain_in_order(self):
         self.script("post-snapshot.js")

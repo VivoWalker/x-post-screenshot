@@ -406,6 +406,38 @@ test("background PNG opens an inactive work tab only for missing content and clo
   assert.equal(copies.length, 1);
 });
 
+test("missing photos reuse only same-job indexed CDN hints without activating a tab", async () => {
+  const session = {};
+  const f = fixture({}, session);
+  const cdn = "https://pbs.twimg.com/media/";
+  const seen = [];
+  f.chrome.tabs.create = async options => { assert.equal(options.active, false); return { id: 17 }; };
+  const closed = [];
+  f.chrome.tabs.remove = async id => closed.push(id);
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (id !== 17) return { ok: true };
+    seen.push({ ...message.photoSources });
+    return { ok: true, posts: [{ id: "42", needsLoad: seen.length === 1,
+      images: Object.entries(message.photoSources).map(([slot, src]) => ({ slot, src })) }] };
+  };
+  const job = {
+    tabId: 3, windowId: 8, step: fn => fn(),
+    async page(type, args) {
+      assert.equal(type, "X_SHOT_READ_PHOTO_SOURCES");
+      assert.equal(args.postId, "42");
+      return { images: [{ slot: "photo/2", src: cdn + "b" }, { slot: "photo/3", src: "https://other.test/3" }] };
+    }
+  };
+  const source = { id: "42", needsLoad: true, images: [
+    { slot: "photo/1", src: cdn + "a" }, { slot: "video/2", src: cdn + "poster" }
+  ] };
+  const result = await f.context.completePostSnapshot(job, {}, { posts: [source] });
+  assert.deepEqual(seen, [{ "photo/1": cdn + "a" }, { "photo/1": cdn + "a", "photo/2": cdn + "b" }]);
+  assert.deepEqual(Array.from(result.posts[0].images, item => item.src), [cdn + "a", cdn + "b", cdn + "poster"]);
+  assert.deepEqual(closed, [17]);
+  assert.deepEqual(session, {});
+});
+
 test("worker restart removes recorded work tabs still on the expected X post", async () => {
   const session = { "backgroundWorkTab:9": "12", "backgroundWorkTab:10": "13", elsewhere: true };
   const f = fixture({}, session);

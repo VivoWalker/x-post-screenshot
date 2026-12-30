@@ -211,6 +211,43 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertEqual([item['src'] for item in post['images']], [PHOTO + 'slide-1', POSTER])
         self.assertTrue(post['needsLoad'])
 
+    def test_work_page_recovers_only_matching_photo_slots_without_animation_frames(self):
+        self.page.set_content(f"""<meta property="og:url" content="{URL}">
+          <meta property="og:image" content="{PHOTO}first">
+          <script type="application/ld+json">invalid</script>
+          <script type="application/ld+json">
+            {{"@type":"SocialMediaPosting","url":"{URL}","image":[null,{{"contentUrl":"{PHOTO}second"}}]}}
+          </script>
+          <article id="post"><a href="/author/status/42"><time>today</time></a>
+            <div data-testid="tweetText">Body</div>
+            <a href="/author/status/42/photo/1"><div data-testid="tweetPhoto"></div></a>
+            <a href="/author/status/42/photo/2"><div data-testid="tweetPhoto"></div></a>
+            <div data-testid="quoteTweet" data-href="/other/status/43">
+              <a href="/other/status/43/photo/1"><div data-testid="tweetPhoto"></div></a>
+            </div>
+          </article>""")
+        self.assertTrue(self.snapshot()["needsLoad"])
+        self.page.evaluate("""() => {
+          window.requestAnimationFrame = () => { throw Error("background frame"); };
+          window.readWork = (photoSources = {}) => xShotReadPost(document.querySelector("#post"),
+            {workPostId:"42", photoSources});
+        }""")
+        post = self.page.evaluate("readWork()")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([img["src"] for img in post["images"]], [PHOTO + "first", PHOTO + "second"])
+        self.assertTrue(post["quote"]["needsLoad"])
+        for item in post["images"]:
+            self.assertIn(item["src"], str(post["render"]["root"]))
+        self.page.evaluate("""() => {
+          document.querySelector("meta[property='og:url']").content = "/author/status/41";
+          document.querySelectorAll("script[type]").forEach(el => el.remove());
+        }""")
+        self.assertTrue(self.page.evaluate("readWork().needsLoad"))
+        self.assertTrue(self.page.evaluate("readWork({'photo/1':'https://outside.test/img'}).needsLoad"))
+        post = self.page.evaluate("src => readWork({'photo/2':src+'b', 'photo/1':src+'a'})", PHOTO)
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual([img["src"] for img in post["images"]], [PHOTO + "a", PHOTO + "b"])
+
     def test_lazy_track_uses_declared_urls_without_scrolling_or_loading_a_work_tab(self):
         self.page.set_content(f"""<style>
           .gallery {{display:flex;width:120px;overflow-x:auto}}

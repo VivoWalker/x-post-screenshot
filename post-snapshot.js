@@ -504,7 +504,37 @@
     return "";
   }
 
-  function readMedia(own, root, id, ownDeep = own) {
+  // Use only the detail page's own metadata, never a neighbouring post or quote.
+  function detailPhotoSources(id, options) {
+    if (!id || id !== options.workPostId || statusIdFromHref(location.href) !== id) return null;
+    const photos = { ...options.photoSources };
+    // A hidden page may not run the observer that mounts the photo. Read
+    // structured data only for the exact status, preserving image indexes.
+    for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+      if (script.textContent.length > 256000) continue;
+      let data;
+      try { data = JSON.parse(script.textContent); } catch { continue; }
+      const records = Array.isArray(data?.["@graph"]) ? data["@graph"] : [data];
+      for (const record of records) {
+        if (record?.["@type"] !== "SocialMediaPosting") continue;
+        const url = record.url || record.mainEntityOfPage?.["@id"] || record["@id"];
+        if (statusIdFromHref(url) !== id) continue;
+        const images = Array.isArray(record.image) ? record.image : [record.image];
+        images.forEach((item, i) => {
+          const src = typeof item === "string" ? item : item?.contentUrl || item?.url;
+          if (typeof src === "string" && MEDIA_PATH.test(src)) photos["photo/" + (i + 1)] ||= src;
+        });
+      }
+    }
+    const canonical = document.querySelector('meta[property="og:url"]')?.content;
+    if (!photos["photo/1"] && statusIdFromHref(canonical) === id) {
+      const src = document.querySelector('meta[property="og:image"]')?.content;
+      if (MEDIA_PATH.test(src)) photos["photo/1"] = src;
+    }
+    return photos;
+  }
+
+  function readMedia(own, root, id, ownDeep = own, sources = null) {
     const seen = new Set();
     const entries = [];
     const linkMap = new Map();
@@ -548,9 +578,26 @@
       const src = (videoMedia && assetUrl(video?.getAttribute("poster"))) || lazySrc || imageSrc || backgroundImage(node);
       const hasVisualFrame = Boolean(video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0);
       const alt = image?.alt?.trim() || video?.getAttribute("aria-label") || (videoMedia ? "视频封面" : "帖子图片");
-      entries.push({ node, src, alt, replacePlaceholder: Boolean(lazySrc && lazySrc !== imageSrc), width: image?.naturalWidth, height: image?.naturalHeight, slot: permalink?.slot, scroller: horizontalScroller(node, root), hasVisualFrame });
+      entries.push({
+        node, src, alt, videoMedia, hasVisualFrame, slot: permalink?.slot,
+        replacePlaceholder: Boolean(lazySrc && lazySrc !== imageSrc),
+        width: image?.naturalWidth, height: image?.naturalHeight, scroller: horizontalScroller(node, root)
+      });
     }
+    if (sources) applyPhotoSources(entries, sources);
     return entries;
+  }
+
+  function applyPhotoSources(entries, sources) {
+    for (const entry of entries) {
+      if (entry.src || entry.videoMedia) continue;
+      const single = entries.length === 1 && !entry.scroller && Object.keys(sources).length === 1;
+      const slot = entry.slot || (single ? "photo/1" : null);
+      const src = slot && assetUrl(sources[slot]);
+      if (!src?.startsWith("https://pbs.twimg.com/media/")) continue;
+      entry.src = src;
+      entry.replacePlaceholder = true;
+    }
   }
 
   function assetKey(src) {
@@ -564,12 +611,12 @@
 
   function mediaImages(entries) {
     const seen = new Set();
-    return entries.flatMap(({ src, alt }) => {
+    return entries.flatMap(({ src, alt, slot }) => {
       if (!src) return [];
       const key = assetKey(src);
       if (seen.has(key)) return [];
       seen.add(key);
-      return [{ src, alt }];
+      return [slot ? { src, alt, slot } : { src, alt }];
     });
   }
 
@@ -1648,7 +1695,12 @@
     const more = moreControl(own, body);
     const text = readText(body, more);
     const entries = readMedia(own, root, id, ownDeep);
+    const sources = entries.some(entry => !entry.src && !entry.videoMedia)
+      ? detailPhotoSources(id, options) : null;
+    if (sources) applyPhotoSources(entries, sources);
     const images = mediaImages(entries);
+    if (entries.length === 1 && !entries[0].scroller && !entries[0].videoMedia &&
+        images[0]?.src.startsWith("https://pbs.twimg.com/media/")) images[0].slot ||= "photo/1";
     const quote = embedded && readCard(embedded.matches("article") ? embedded : embedded.querySelector("article") || embedded, embedded, false);
     const hasLinkPreview = !text && !images.length && !quote && own(RICH_CARD).some((node) =>
       node.getClientRects().length && !node.closest(`${HIDDEN}, [aria-busy="true"]`) &&
@@ -1667,7 +1719,7 @@
       (!hasPostContent(post, hasLinkPreview) && !entries.some((entry) => entry.hasVisualFrame)) ||
       entries.some((entry) => (!entry.src && !entry.hasVisualFrame) || entry.scroller)
     );
-    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id, ownDeep) };
+    const card = { root, embedded, post, more, quote, entries, hasLinkPreview, readEntries: () => readMedia(own, root, id, ownDeep, sources) };
     if (!frame && withRender) {
       post.render = captureCardRender(article || root, embedded, composer, options, mountedGalleryReplacements(card));
     }
@@ -1676,6 +1728,18 @@
 
   function xShotReadPost(article, options = {}) {
     return readCard(article, undefined, true, options).post;
+  }
+
+  // A photo can mount on the original timeline while the detail tab is opening.
+  // Re-read only the selected DOM nodes, without rendering, expanding or scrolling.
+  function xShotReadPhotoSources(articles, postId) {
+    for (const article of articles) {
+      if (!article.isConnected) continue;
+      for (let card = readCard(article, undefined, false); card; card = card.quote) {
+        if (card.post.id === postId) return card.post.images.filter(item => item.slot && MEDIA_PATH.test(item.src));
+      }
+    }
+    return [];
   }
 
   function xShotCreateSnapshotBatch() {
@@ -1755,11 +1819,21 @@
     });
   }
 
-  function xShotWaitForCardImages(article, signal, timeout = 1500) {
+  function xShotWaitForCardImages(article, signal, timeout = 1500, workTab = false) {
     signal?.throwIfAborted();
     if (!article) return Promise.resolve();
     const pending = deepQueryAll(article, "img")
-      .filter((img) => img.getClientRects().length && !img.complete);
+      .filter((img) => {
+        if (img.complete || !img.getClientRects().length) return false;
+        if (workTab && img.loading === "lazy") img.loading = "eager";
+        // A sized media box can be serialized immediately. The PNG renderer
+        // fetches and validates its image independently of the hidden page.
+        if (workTab && MEDIA_PATH.test(imageUrl(img))) {
+          const rect = img.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) return false;
+        }
+        return true;
+      });
     if (!pending.length) return Promise.resolve();
     if (typeof xShotWaitForImageElements === "function") {
       return xShotWaitForImageElements(pending, timeout, signal, { requireLoaded: false });
@@ -2156,7 +2230,7 @@
   async function xShotLoadPost(article, signal, options = {}) {
     signal.throwIfAborted();
     const deadline = performance.now() + WORK_TIMEOUT;
-    const initial = readCard(article, undefined, false);
+    const initial = readCard(article, undefined, false, options);
     let card = initial;
     function refresh() {
       if (!article.isConnected && initial.post.id) {
@@ -2164,7 +2238,7 @@
           !candidate.parentElement?.closest("article, [data-slot=embedded-tweet-frame]") && readArticleId(candidate) === initial.post.id);
         if (replacement) article = replacement;
       }
-      return article.isConnected ? readCard(article, undefined, false) : card;
+      return article.isConnected ? readCard(article, undefined, false, options) : card;
     }
     const viewport = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
     const expandedTemporarily = [];
@@ -2207,7 +2281,7 @@
         expandedTemporarily.push({ mediaBlock, gallery, items, hadVideo, prevDisplay });
       }
       if (card.root.isConnected) {
-        await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())));
+        await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())), Boolean(options.workPostId));
       }
       signal.throwIfAborted();
       if (options.hideMetrics) post.metrics = [];
@@ -2229,7 +2303,7 @@
   }
 
   Object.assign(globalThis, {
-    xShotReadPost, xShotReadPosts, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotReadPost, xShotReadPosts, xShotReadPhotoSources, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
     xShotMeasuredGalleryItems, xShotLargePhotoGridTarget: largePhotoGridTarget, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();

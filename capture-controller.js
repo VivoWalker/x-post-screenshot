@@ -586,7 +586,7 @@ async function completePostSnapshot(job, selection, snapshot) {
   const posts = [...snapshot.posts];
   if (!posts.length) throw new Error("没有读到所选帖子，请重新选择");
   if (!selection.multi && posts[0].reply) {
-    const ancestors = await readPostInWorkTab(job, posts[0].id, true, selection);
+    const ancestors = await readPostInWorkTab(job, posts[0].id, true, selection, posts[0]);
     if (ancestors.length < 2) throw new Error("X 尚未加载完整的上游回复，请打开回复详情后重试");
     posts.splice(0, 1, ...ancestors.slice(0, -1), mergePostSnapshot(posts[0], ancestors.at(-1)));
   }
@@ -594,7 +594,7 @@ async function completePostSnapshot(job, selection, snapshot) {
   async function complete(original) {
     let post = original;
     if (post.needsLoad) {
-      const [loaded] = await readPostInWorkTab(job, post.id, false, selection);
+      const [loaded] = await readPostInWorkTab(job, post.id, false, selection, post);
       if (loaded.needsLoad) throw new Error("帖子正文或配图尚未加载完整，请重试或使用原样截图");
       post = mergePostSnapshot(original, loaded);
     }
@@ -618,8 +618,19 @@ async function completePostSnapshot(job, selection, snapshot) {
   return { ...snapshot, posts: completed };
 }
 
-async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}) {
+async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}, source) {
   if (!/^\d+$/.test(postId || "")) throw new Error("找不到未加载帖子的链接，请打开帖子详情后重试");
+  // Supply only the selected post's indexed CDN photos. A detail page may still
+  // have placeholders for images which were already visible on the timeline.
+  const photoSources = {};
+  function rememberPhotos(images) {
+    for (const { slot, src } of images || []) {
+      if (/^photo\/[1-9]\d*$/.test(slot) && /^https:\/\/pbs\.twimg\.com\/media\//.test(src)) {
+        photoSources[slot] ||= src;
+      }
+    }
+  }
+  rememberPhotos(source?.images);
   await job.step(() => staleWorkTabCleanup);
   await notify(job.tabId, "progress", "正在后台加载帖子内容…");
   const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
@@ -634,7 +645,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
         return {
           disconnected: false,
           result: await job.step(() => extensionApi.tabs.sendMessage(id, {
-            type: "X_SHOT_READ_WORK_POST", postId, includeParents, galleryLayout, hideMetrics: Boolean(hideMetrics)
+            type: "X_SHOT_READ_WORK_POST", postId, includeParents, photoSources, galleryLayout, hideMetrics: Boolean(hideMetrics)
           }), 45000)
         };
       } catch (error) {
@@ -668,6 +679,13 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
         requireSuccess(result);
         if (result.posts?.length && result.posts.at(-1).id === postId) {
           if (includeParents || !result.posts.at(-1).needsLoad) return result.posts;
+          if (!lastIncompletePosts && job.page) {
+            // The user may have navigated away. This optional read must not
+            // redirect, focus, inject into or wait indefinitely on that page.
+            const latest = await job.page("X_SHOT_READ_PHOTO_SOURCES", { postId }, 500).catch(() => null);
+            job.controller?.signal?.throwIfAborted?.();
+            rememberPhotos(latest?.images);
+          }
           lastIncompletePosts = result.posts;
           incompleteRetries += 1;
           if (incompleteRetries > MAX_INCOMPLETE_RETRIES) return lastIncompletePosts;

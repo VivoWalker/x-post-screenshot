@@ -132,8 +132,18 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       sendResponse({ ok: true });
       return;
     }
+    if (message?.type === "X_SHOT_READ_PHOTO_SOURCES") {
+      const background = state.backgroundJobs.get(message.jobId);
+      const images = background && !background.cancelled
+        ? xShotReadPhotoSources(background.articles, message.postId) : [];
+      sendResponse({ ok: true, images });
+      return;
+    }
     if (message?.type === "X_SHOT_READ_WORK_POST") {
-      readWorkPosts(message.postId, message.includeParents, { hideMetrics: Boolean(message.hideMetrics), galleryLayout: message.galleryLayout }).then(
+      readWorkPosts(message.postId, message.includeParents, {
+        workPostId: message.postId, photoSources: message.photoSources,
+        hideMetrics: Boolean(message.hideMetrics), galleryLayout: message.galleryLayout
+      }).then(
         (posts) => sendResponse({ ok: true, posts }),
         (error) => sendResponse({ ok: false, error: error.message }));
       return true;
@@ -715,7 +725,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const articles = state.selectedArticles.slice();
     state.selectedArticles = [];
     exitSelection();
-    const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false };
+    const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false, articles };
     state.backgroundJobs.set(job.id, job);
     bindBackgroundEscape();
     try {
@@ -929,9 +939,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         if (index >= 0) {
           const items = includeParents ? articles.slice(0, index + (posts.length ? 0 : 1)) : [articles[index]];
           const resolved = [];
-          // Image readiness is read-only. Expansion and scrolling must stay sequential.
+          // Only the temporary tab may promote lazy images. Never modify the timeline.
           if (typeof xShotWaitForCardImages === "function") {
-            await Promise.all(items.map((article) => xShotWaitForCardImages(article, signal, 1500)));
+            await Promise.all(items.map((article) => xShotWaitForCardImages(article, signal, 1500, true)));
           }
           for (const article of items) {
             const post = xShotReadPost(article, sharedOptions);
