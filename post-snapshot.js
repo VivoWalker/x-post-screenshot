@@ -2342,7 +2342,7 @@
         gallery.remove();
         if (!hadVideo) mediaBlock.style.display = prevDisplay;
       }
-      if (window.scrollY !== viewport.top || window.scrollX !== viewport.left) window.scrollTo(viewport);
+      if (!signal.aborted && (window.scrollY !== viewport.top || window.scrollX !== viewport.left)) window.scrollTo(viewport);
     }
   }
 

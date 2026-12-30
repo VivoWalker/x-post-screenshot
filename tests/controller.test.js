@@ -370,6 +370,7 @@ test("background PNG opens an inactive work tab only for missing content and clo
   const f = fixture({}, session);
   const opened = [];
   const closed = [];
+  f.chrome.tabs.get = async () => ({ url: opened[0].url });
   f.chrome.tabs.create = async (fields) => { opened.push(fields); return { id: 9 }; };
   f.chrome.tabs.remove = async (id) => closed.push(id);
   const page = f.chrome.tabs.sendMessage;
@@ -411,6 +412,7 @@ test("missing photos reuse only same-job indexed CDN hints without activating a 
   const f = fixture({}, session);
   const cdn = "https://pbs.twimg.com/media/";
   const seen = [];
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/42" });
   f.chrome.tabs.create = async options => { assert.equal(options.active, false); return { id: 17 }; };
   const closed = [];
   f.chrome.tabs.remove = async id => closed.push(id);
@@ -445,6 +447,7 @@ test("work tab counts duplicate URLs by slot and remembers missing slots across 
   const job = { tabId: 3, windowId: 8, step: fn => fn() };
   const source = { id: "42", needsLoad: true, images: [image] };
   let reads = 0;
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/42" });
   f.chrome.tabs.create = async () => ({ id: 17 });
   f.chrome.tabs.remove = async () => {};
   f.chrome.tabs.sendMessage = async id => {
@@ -459,12 +462,54 @@ test("work tab counts duplicate URLs by slot and remembers missing slots across 
   assert.deepEqual(Array.from(posts[0].images, item => item.slot), ["photo/1", "photo/2"]);
 });
 
+test("work tab takeover stops reads and injection, preserves the tab and releases listeners", async () => {
+  for (const mode of ["active", "pending", "switch-back", "navigate-back", "moved", "during-cleanup"]) {
+    const session = {};
+    const f = fixture({}, session);
+    const tabs = f.chrome.tabs;
+    const events = [tabs.onActivated, tabs.onUpdated, tabs.onDetached];
+    const counts = events.map(event => event.listeners.size);
+    const tab = { id: 78, active: mode === "active", url: "https://x.com/owner/status/77" };
+    if (mode === "pending") tab.pendingUrl = "https://x.com/other/status/777";
+    tabs.create = async () => tab;
+    tabs.get = async () => tab;
+    const actions = [];
+    tabs.remove = async () => actions.push("close");
+    f.chrome.scripting = { executeScript: async () => actions.push("inject") };
+    tabs.sendMessage = async id => {
+      if (id !== tab.id) return { ok: true };
+      actions.push("read");
+      if (mode === "switch-back") {
+        tabs.onActivated.fire({ tabId: tab.id, windowId: 8 });
+        tabs.onActivated.fire({ tabId: 3, windowId: 8 });
+      }
+      if (mode === "navigate-back") {
+        tabs.onUpdated.fire(tab.id, { url: "https://x.com/home" });
+        tabs.onUpdated.fire(tab.id, { url: tab.url });
+      }
+      if (mode === "moved") tabs.onDetached.fire(tab.id);
+      if (mode === "during-cleanup") tab.active = true;
+      return { ok: true, posts: [{ id: "77", text: "ready" }] };
+    };
+    const job = { tabId: 3, windowId: 8, step: fn => fn(), controller: new AbortController() };
+    const result = f.context.readPostInWorkTab(job, "77");
+    if (mode === "during-cleanup") await result;
+    else await assert.rejects(result, /标签页/, mode);
+    assert.deepEqual(actions, ["active", "pending"].includes(mode) ? [] : ["read"], mode);
+    assert.deepEqual(session, {});
+    assert.deepEqual(events.map(event => event.listeners.size), counts);
+  }
+});
+
 test("worker restart removes recorded work tabs still on the expected X post", async () => {
-  const session = { "backgroundWorkTab:9": "12", "backgroundWorkTab:10": "13", elsewhere: true };
+  const session = { "backgroundWorkTab:9": "12", "backgroundWorkTab:10": "13",
+    "backgroundWorkTab:11": "12", "backgroundWorkTab:12": "12", elsewhere: true };
   const f = fixture({}, session);
   const closed = [];
   f.chrome.tabs.get = async (id) => ({
-    url: id === 9 ? "https://x.com/owner/status/12" : "https://example.org/"
+    active: id === 11,
+    pendingUrl: id === 12 ? "https://x.com/other/status/123" : undefined,
+    url: id === 10 ? "https://example.org/" : "https://x.com/owner/status/12"
   });
   f.chrome.tabs.remove = async (id) => closed.push(id);
   await vm.runInContext("staleWorkTabCleanup", f.context);
@@ -1283,6 +1328,7 @@ test("on-demand content script injection covers both selection mode and backgrou
     executeScript: async ({ target, files }) => { executed.push({ tabId: target.tabId, files }); injectedTabs.add(target.tabId); },
     insertCSS: async ({ target, files }) => { insertedCss.push({ tabId: target.tabId, files }); }
   };
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/777" });
   f.chrome.tabs.create = async () => ({ id: 19 });
   f.chrome.tabs.remove = async () => {};
   f.chrome.tabs.sendMessage = async (id, msg) => {
@@ -1596,6 +1642,7 @@ test("startOffscreenRender recovers from cold-start disconnect, stale reused off
 test("readPostInWorkTab retries early-skeleton needsLoad replies and returns after limit", async () => {
   const f = fixture();
   let reads = 0;
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/888" });
   f.chrome.tabs.create = async () => ({ id: 41 });
   f.chrome.tabs.remove = async () => {};
   f.chrome.tabs.sendMessage = async (_id, msg) => {
@@ -1611,6 +1658,7 @@ test("readPostInWorkTab retries early-skeleton needsLoad replies and returns aft
   assert.equal(posts[0].needsLoad, false);
 
   // If every attempt stays incomplete, stop after MAX_INCOMPLETE_RETRIES (4 retries = 5 reads).
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/889" });
   let stuckReads = 0;
   f.chrome.tabs.sendMessage = async (_id, msg) => {
     if (msg.type !== "X_SHOT_READ_WORK_POST") return { ok: true };
@@ -1627,6 +1675,7 @@ test("stalled scans stop early, hydration progress earns another read, missing p
   let clock = 0;
   f.context.performance = { now: () => clock };
   f.context.setTimeout = fn => setImmediate(fn);
+  f.chrome.tabs.get = async () => ({ url: "https://x.com/owner/status/42" });
   f.chrome.tabs.create = async () => ({ id: 42 });
   let closed = 0;
   f.chrome.tabs.remove = async () => closed++;

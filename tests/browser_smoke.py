@@ -233,6 +233,7 @@ class BrowserSmoke(unittest.TestCase):
                 self.assertEqual(result, [needs_load, True, needs_load])
 
     def test_work_tab_promotes_lazy_media_but_timeline_snapshot_leaves_it_alone(self):
+        self.page.evaluate("Object.defineProperty(document, 'hidden', {value:true, configurable:true})")
         self.script("post-snapshot.js")
         self.script("content.js")
         self.page.route("https://pbs.twimg.com/**", lambda route: None)
@@ -250,7 +251,26 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(image.get_attribute("loading"), "eager")
         self.assertEqual(self.page.evaluate("scrollY"), 420)
 
+    def test_work_tab_stops_when_user_activates_it_during_image_wait(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        result = self.page.evaluate("""async () => {
+          let reads = 0, release;
+          Object.defineProperty(document, "hidden", {value:true, configurable:true});
+          window.xShotWaitForCardImages = () => new Promise(done => release = done);
+          window.xShotReadPost = () => { reads++; return {}; };
+          const pending = respond({type:"X_SHOT_READ_WORK_POST",postId:"2"});
+          Object.defineProperty(document, "hidden", {value:false, configurable:true});
+          document.dispatchEvent(new Event("visibilitychange"));
+          release();
+          return [await pending, reads];
+        }""")
+        self.assertFalse(result[0]["ok"])
+        self.assertIn("标签页", result[0]["error"])
+        self.assertEqual(result[1], 0)
+
     def test_work_tab_reads_the_parent_chain_in_order(self):
+        self.page.evaluate("Object.defineProperty(document, 'hidden', {value:true, configurable:true})")
         self.script("post-snapshot.js")
         self.script("content.js")
         result = self.page.evaluate("respond({type:'X_SHOT_READ_WORK_POST',postId:'2',includeParents:true})")
@@ -258,6 +278,7 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual([post["id"] for post in result["posts"]], ["1", "2"])
 
     def test_work_tab_waits_for_thread_images_together(self):
+        self.page.evaluate("Object.defineProperty(document, 'hidden', {value:true, configurable:true})")
         self.script("post-snapshot.js")
         self.script("content.js")
         self.page.evaluate("""() => {

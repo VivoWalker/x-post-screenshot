@@ -634,6 +634,14 @@ async function completePostSnapshot(job, selection, snapshot) {
   return { ...snapshot, posts: completed };
 }
 
+function workPostUrl(url, postId) {
+  return isSupportedUrl(url) && new URL(url).pathname.match(/^\/(?:i\/web|[^/]+)\/status\/(\d+)\/?$/)?.[1] === postId;
+}
+
+function ownsWorkTab(tab, postId) {
+  return tab && !tab.active && workPostUrl(tab.pendingUrl || tab.url, postId);
+}
+
 async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}, source) {
   if (!/^\d+$/.test(postId || "")) throw new Error("找不到未加载帖子的链接，请打开帖子详情后重试");
   // Supply only the selected post's indexed CDN photos. A detail page may still
@@ -650,13 +658,43 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
   await job.step(() => staleWorkTabCleanup);
   await notify(job.tabId, "progress", "正在后台加载帖子内容…");
   const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
-  const opening = extensionApi.tabs.create({ url: `${origin}/i/web/status/${postId}`, active: false, windowId: job.windowId });
+  const tabs = extensionApi.tabs;
+  let workId;
+  let taken = false;
+  const takeover = new Error("后台标签页已被接管或离开原帖，截图已取消");
+  function release(id) {
+    if (id !== workId || taken) return;
+    taken = true;
+    job.controller?.abort(takeover);
+  }
+  const activated = ({ tabId }) => release(tabId);
+  const updated = (id, change) => {
+    if (id === workId && change.url && !workPostUrl(change.url, postId)) release(id);
+  };
+  const opening = tabs.create({ url: `${origin}/i/web/status/${postId}`, active: false, windowId: job.windowId });
   try {
     const { id } = await job.step(() => opening);
+    workId = id;
+    // Once handed to the user, a tab never becomes ours again even if they
+    // immediately switch back to the timeline or return to the same URL.
+    tabs.onActivated.addListener(activated);
+    tabs.onUpdated.addListener(updated);
+    tabs.onDetached.addListener(release);
+    async function checkTab() {
+      const tab = await job.step(() => tabs.get(id).catch(() => null), 3000);
+      if (taken || !tab || tab.active || (tab.pendingUrl && !workPostUrl(tab.pendingUrl, postId)) ||
+          (tab.url && tab.url !== "about:blank" && !workPostUrl(tab.url, postId))) {
+        taken = true;
+        throw takeover;
+      }
+      // The URL may be unavailable until the initial navigation commits.
+      return workPostUrl(tab.url, postId);
+    }
     if (extensionApi.storage?.session?.set) {
       await job.step(() => extensionApi.storage.session.set({ [WORK_TAB_PREFIX + id]: postId }));
     }
     const sendRead = async () => {
+      if (!await checkTab()) return { disconnected: false, result: null };
       try {
         return {
           disconnected: false,
@@ -681,11 +719,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
       let { disconnected, result } = await sendRead();
       if (disconnected && typeof extensionApi.scripting?.executeScript === "function") {
         // Re-inject whenever the tab has no receiver (including after /i/web/status/<id> redirects).
-        const tab = typeof extensionApi.tabs?.get === "function"
-          ? await job.step(() => extensionApi.tabs.get(id).catch(() => null), 3000)
-          : null;
-        const canInject = !tab?.url || isSupportedUrl(tab.url);
-        if (canInject) {
+        if (await checkTab()) {
           const ok = await job.step(
             () => ensureContentInjected(id, { css: false }).then(() => true, () => false),
             5000
@@ -695,6 +729,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
           }
         }
       }
+      if (taken) throw takeover;
       if (result) {
         requireSuccess(result);
         if (result.posts?.length && result.posts.at(-1).id === postId) {
@@ -741,11 +776,16 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
     throw new Error("X 未能在后台加载所选帖子，请打开帖子详情后重试");
   } finally {
     await bounded(opening.then(async ({ id }) => {
-      try { await extensionApi.tabs.remove(id); }
-      finally {
+      try {
+        const tab = await tabs.get(id).catch(() => null);
+        if (!taken && ownsWorkTab(tab, postId)) await tabs.remove(id);
+      } finally {
         if (extensionApi.storage?.session?.remove) await extensionApi.storage.session.remove(WORK_TAB_PREFIX + id);
       }
     }), 3000).catch(() => {});
+    tabs.onActivated.removeListener?.(activated);
+    tabs.onUpdated.removeListener?.(updated);
+    tabs.onDetached.removeListener?.(release);
   }
 }
 
@@ -756,8 +796,7 @@ async function removeInterruptedWorkTabs() {
   await Promise.all(workTabs.map(async ([key, postId]) => {
     const id = Number(key.slice(WORK_TAB_PREFIX.length));
     const tab = await extensionApi.tabs.get(id).catch(() => null);
-    const url = tab?.pendingUrl || tab?.url;
-    if (isSupportedUrl(url) && new URL(url).pathname.match(/\/status\/(\d+)\/?$/)?.[1] === postId) {
+    if (ownsWorkTab(tab, postId)) {
       await extensionApi.tabs.remove(id).catch(() => {});
     }
     await extensionApi.storage.session.remove(key);
