@@ -1075,6 +1075,21 @@ globalThis.xShotRenderPostSnapshot = (() => {
       const images = new Map();
       let imageCount = 0;
       let slowestImageMs = 0;
+      let reusedImages = 0;
+      const readRaster = async (src, allowSvg, needDimensions) => {
+        const cached = snapshot.pageImages?.[src];
+        if (typeof cached === "string" && cached.startsWith("data:image/") &&
+            /^https:\/\/pbs\.twimg\.com\/(?:media|profile_images)\//.test(src)) {
+          try {
+            const raster = await loadRaster(cached, work.signal, false, needDimensions);
+            reusedImages++;
+            return raster;
+          } catch {
+            work.signal.throwIfAborted();
+          }
+        }
+        return loadRaster(src, work.signal, allowSvg, needDimensions);
+      };
       const load = (src, allowSvg = false, needDimensions = true) => {
         const key = `${allowSvg ? "1" : "0"}:${src}`;
         if (!images.has(key)) {
@@ -1084,7 +1099,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
           // Requests overlap. Track the longest wait (including retries and decode)
           // without retaining URLs or adding concurrent durations together.
           const started = now();
-          images.set(key, loadRaster(src, work.signal, allowSvg, needDimensions).finally(() => {
+          images.set(key, readRaster(src, allowSvg, needDimensions).finally(() => {
             slowestImageMs = Math.max(slowestImageMs, now() - started);
           }));
         }
@@ -1169,7 +1184,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         encodeMs,
         totalMs: roundMs(now() - renderStart),
         slowestImageMs: roundMs(slowestImageMs),
-        imageCount
+        imageCount, reusedImages
       };
       return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled: scale < baseScale, timings };
     } finally {

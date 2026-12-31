@@ -113,7 +113,9 @@ PNG 默认使用「智能布局」。横向轮播和可识别的五张以上纯�
 | 下载不在预期子目录 | 检查下载权限和浏览器下载记录。页面回退下载可能使用默认目录 |
 | Firefox 重启后扩展消失 | 未签名的临时加载只在本次浏览器会话有效，请重新加载 |
 
-排查时先看 `snapshotMs`（读取当前页面）、`queueMs`（任务排队）、`completeMs`（补齐帖子）、`render.totalMs`（渲染）和 `deliverMs`（输出及通知）。`workTabCount` 是实际打开的临时标签页数。若渲染慢，可对照 `render.slowestImageMs`（耗时最长的单张图片，含等待、重试和解码）、`render.fontsMs`（最慢的字体）、`render.svgMs`（绘制）和 `render.encodeMs`（编码）。图片与字体可能并行加载，耗时不能直接相加。页面端 `totalMs` 包含消息往返和清理，不等同于提示出现的时间。
+后台 PNG 单选时，指针在同一帖子停留 100 毫秒后，扩展会尝试复用已显示的头像和照片。能读取像素的小图直接复用，其余优先从浏览器缓存读取，缓存不匹配时可能需要联网。点击会接着使用已开始的请求。
+
+排查时先看 `snapshotMs`（读取当前页面）、`queueMs`（任务排队）、`completeMs`（补齐帖子）、`render.totalMs`（渲染）和 `deliverMs`（输出及通知）。`workTabCount` 是实际打开的临时标签页数。页面端的 `preloaded` 表示使用了悬停准备，`pageReadMs` 是点击后还需等待的时间，`directImages` 是直接读取像素的数量，`render.reusedImages` 是渲染器实际复用的图片数，包含提前请求的图片。若渲染慢，可对照 `render.slowestImageMs`（耗时最长的单张图片，含等待、重试和解码）、`render.fontsMs`（最慢的字体）、`render.svgMs`（绘制）和 `render.encodeMs`（编码）。图片与字体可能并行加载，耗时不能直接相加。页面端 `totalMs` 包含消息往返和清理，不等同于提示出现的时间。
 
 ## 当前边界
 

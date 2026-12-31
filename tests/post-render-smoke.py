@@ -276,6 +276,50 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertGreaterEqual(result["peak"], 3)
         self.assertLess(result["peak"], len(colors) + 1)
 
+    def test_page_image_reuse_and_recovery(self):
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        for cors in ("anonymous", None):
+            with self.subTest(cors=cors):
+                attr = 'crossorigin="anonymous"' if cors else ''
+                self.page.set_content(f'<article><img {attr} src="{PHOTO}"><img {attr} src="{PHOTO}"></article>')
+                self.page.evaluate("Promise.all([...document.images].map(img => img.decode()))")
+                self.requests.clear()
+                stats = self.page.evaluate("""async src => {
+                  const article = document.querySelector("article");
+                  const {images, direct} = await xShotPreparePageImages(article).ready;
+                  const img = {t:"img",m:1,a:{src}};
+                  const posts = [{render:{width:250,styles:[],root:{t:"article",c:[img,img]}}}];
+                  const {timings} = await xShotRenderPostSnapshot({posts,pageImages:images});
+                  return [direct,timings.reusedImages,timings.imageCount];
+                }""", PHOTO)
+                self.assertEqual(stats, [int(bool(cors)), 1, 1])
+                self.assertEqual(self.requests, [] if cors else [PHOTO])
+        self.requests.clear()
+        reused = self.page.evaluate("""async src => {
+          const posts = [{render:{width:250,styles:[],root:{t:"article",c:[{t:"img",m:1,a:{src}}]}}}];
+          const {timings} = await xShotRenderPostSnapshot({posts,pageImages:{[src]:"data:image/png;base64,YmFk"}});
+          return timings.reusedImages;
+        }""", PHOTO)
+        self.assertEqual(reused, 0)
+        self.assertEqual(self.requests, [PHOTO])
+
+    def test_page_image_abort_drops_pending_read(self):
+        self.page.set_content(f'<article><img src="{PHOTO}"></article>')
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.assertEqual(self.page.evaluate("""async () => {
+          await document.images[0].decode();
+          const original = window.fetch;
+          let aborted = false;
+          window.fetch = (_, init) => new Promise((_, reject) => {
+            init.signal.addEventListener("abort", () => {aborted = true; reject(init.signal.reason)});
+          });
+          try {
+            const read = xShotPreparePageImages(document.querySelector("article"));
+            read.controller.abort();
+            return [await read.ready, aborted];
+          } finally { window.fetch = original; }
+        }"""), [{"images": {}, "direct": 0}, True])
+
     def test_inline_png_avoids_fetch_and_spoofed_data_is_rejected(self):
         color = (43, 112, 189)
         self.page.evaluate("""() => {

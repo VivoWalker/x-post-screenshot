@@ -1819,6 +1819,68 @@
     };
   }
 
+  // One selection only. Keep the exact size variant and never alter the page's
+  // img.src/crossOrigin (doing that would reload the user's timeline).
+  function xShotPreparePageImages(article) {
+    const candidates = new Map();
+    const composer = findReplyComposer(article);
+    for (const img of article.querySelectorAll("img")) {
+      if (composer?.contains(img)) continue;
+      const src = img.currentSrc;
+      if (!img.complete || img.naturalWidth < 2 || img.naturalHeight < 2 ||
+          !/^https:\/\/pbs\.twimg\.com\/(?:media|profile_images)\//.test(src) ||
+          img.closest(HIDDEN) || !img.getClientRects().length) continue;
+      candidates.set(src, img);
+      if (candidates.size === 5) break;
+    }
+    if (!candidates.size) return null;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const images = {};
+    let direct = 0;
+    const ready = Promise.allSettled(Array.from(candidates, async ([src, img]) => {
+      // Only CORS-readable pixels can be exported. Avoid scaling, lossy
+      // recompression, and synchronous encoding of large bitmaps on the page.
+      if (img.crossOrigin != null && img.naturalWidth * img.naturalHeight <= 400000 &&
+          Math.max(img.naturalWidth, img.naturalHeight) <= 1600) {
+        const png = captureCanvasImage(img);
+        if (png && png.length <= 1400000) {
+          images[src] = png;
+          direct++;
+          return;
+        }
+      }
+      // Non-CORS images can have a separate Vary: Origin cache entry. Share
+      // one anonymous, cache-first request between hover and click.
+      const response = await fetch(src, {
+        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+        mode: "cors", cache: "force-cache", signal
+      });
+      const limit = 1024 * 1024;
+      if (!response.ok || Number(response.headers.get("content-length")) > limit) {
+        await response.body?.cancel();
+        return;
+      }
+      const blob = await response.blob();
+      if (!blob.size || blob.size > limit || !/^image\/(png|jpeg|webp|gif)$/.test(blob.type)) return;
+      signal.throwIfAborted();
+      const reader = new FileReader();
+      const abort = () => reader.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        await new Promise(resolve => {
+          reader.onloadend = resolve;
+          reader.readAsDataURL(blob);
+        });
+        if (!signal.aborted && reader.result) images[src] = reader.result;
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    })).then(() => ({ images, direct })).finally(() => clearTimeout(timer));
+    return { controller, ready };
+  }
+
   // Share UA style probes and stylesheet scans only within one synchronous selection.
   function xShotReadPosts(articles, options = {}) {
     if (articles.length < 2) return articles.map((article) => xShotReadPost(article, options));
@@ -2389,7 +2451,7 @@
   }
 
   Object.assign(globalThis, {
-    xShotReadPost, xShotReadPosts, xShotReadPhotoSources, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotPreparePageImages, xShotReadPost, xShotReadPosts, xShotReadPhotoSources, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
     xShotMeasuredGalleryItems, xShotLargePhotoGridTarget: largePhotoGridTarget, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();
