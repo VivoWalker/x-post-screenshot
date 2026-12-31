@@ -111,6 +111,16 @@ html.x-shot-selecting::after {
   line-height: 18px;
 }
 
+.x-shot-hud-notice {
+  flex-basis: 100%;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.x-shot-hud-notice button {
+  margin-inline-start: 6px;
+}
+
 .x-shot-hud-mode {
   font-weight: 700;
   padding: 0 4px;

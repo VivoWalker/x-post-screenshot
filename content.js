@@ -95,6 +95,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   ];
   const state = {
     selecting: false,
+    selectionNotice: null,
     captureOptions: null,
     backgroundJobs: new Map(),
     bgEscapeBound: false,
@@ -224,6 +225,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function exitSelection() {
     clearPageWarmup();
     state.selecting = false;
+    state.selectionNotice = null;
     state.selectionObserver.disconnect();
     cancelAnimationFrame(state.selectionFrame);
     state.selectionFrame = 0;
@@ -364,7 +366,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       }
     }));
 
-    showToast(hud, "selection");
+    if (state.selectionNotice) hud.appendChild(state.selectionNotice);
+    showToast(hud, "selection", { copyJob: state.selectionNotice?.dataset.copyJob });
   }
 
   function postColumn(article) {
@@ -2050,6 +2053,29 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function showToast(content, kind = "info", { action, persist = false, copyJob = "" } = {}) {
     const toast = ensureToast();
     toast.dataset.copyJob = copyJob;
+    // A previous capture can finish while the user is picking the next post.
+    // Update only the notice so a pointer-down on a HUD button survives.
+    const hud = state.selecting && kind !== "selection" && toast.querySelector(".x-shot-hud");
+    if (hud) {
+      if (!state.selectionNotice) {
+        state.selectionNotice = document.createElement("span");
+        state.selectionNotice.className = "x-shot-hud-notice";
+        hud.appendChild(state.selectionNotice);
+      }
+      const notice = state.selectionNotice;
+      notice.dataset.copyJob = copyJob;
+      notice.textContent = content;
+      if (action) {
+        notice.appendChild(makeHudChip(action.label, "", {
+          className: "x-shot-toast-action",
+          onClick: () => {
+            if (!copyJob) exitSelection();
+            action.onClick();
+          }
+        }));
+      }
+      return;
+    }
     const changedKind = toast.dataset.kind !== kind;
     toast.dataset.kind = kind;
 

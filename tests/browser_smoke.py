@@ -300,6 +300,65 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(self.page.evaluate("typeof selection === 'undefined'"))
         self.assertFalse(self.page.evaluate("document.documentElement.classList.contains('x-shot-selecting')"))
 
+    def test_background_queue_waits_for_page_images_and_respects_escape(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.sent = [];
+          chrome.runtime.sendMessage = async message => {
+            if (message.type === "X_SHOT_SELECTION") sent.push(message.selection.selectedId);
+            return {ok:true};
+          };
+          window.xShotPreparePageImages = () => {
+            const controller = new AbortController();
+            const ready = new Promise(resolve => {
+              window.finishImages = () => resolve({images:{}, direct:0});
+              controller.signal.addEventListener("abort", finishImages);
+            });
+            window.readSignal = controller.signal;
+            return {ready, controller};
+          };
+        }""")
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                for target in ("#parent", "#reply"):
+                    self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'download'})")
+                    self.page.locator(target).click()
+                self.assertEqual(self.page.evaluate("sent"), [])
+                if cancel:
+                    self.page.keyboard.press("Escape")
+                    self.assertTrue(self.page.evaluate("readSignal.aborted"))
+                    self.assertEqual(self.page.evaluate("sent"), [])
+                else:
+                    self.page.evaluate("finishImages()")
+                    self.assertEqual(self.page.evaluate("sent"), ["1", "2"])
+
+    def test_background_copy_notice_keeps_next_selection_interactive(self):
+        self.page.evaluate("""() => {
+          window.allowCopy = false;
+          navigator.clipboard.write = async () => {
+            if (!allowCopy) throw new Error('Focus lost');
+          };
+        }""")
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#reply").click()
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        result = self.page.evaluate("""request('X_SHOT_BACKGROUND_PNG_PART', {data:'AQID',last:true})""")
+        self.assertTrue(result["deferredCopy"])
+        hud = self.page.locator("#x-shot-toast[data-kind=selection]")
+        expect(hud).to_contain_text("点此复制")
+        self.page.keyboard.press("d")
+        expect(hud).to_contain_text("复制+下载")
+        self.page.evaluate("window.allowCopy = true")
+        hud.get_by_role("button", name="点此复制").click()
+        expect(hud).to_contain_text("已复制到剪贴板")
+        hud.get_by_role("button", name="隐藏互动").click()
+        self.page.locator("#parent").click()
+        self.assertTrue(self.page.evaluate("selection.selection.hideMetrics"))
+        self.assertEqual(self.page.evaluate("selection.selection.outputAction"), "both")
+
     def test_background_png_can_finish_copy_after_a_tab_switch(self):
         self.ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin="https://x.com")
         self.script("post-snapshot.js")
