@@ -796,6 +796,51 @@ class PostRenderSmoke(unittest.TestCase):
           }
         }""")
 
+    def test_timeline_avatar_column_shrinks_with_compact_gallery(self):
+        avatar, footer = (191, 20, 73), (31, 147, 121)
+        photos = [(90, 120), (160, 120), (160, 120)]
+        slides = ''.join(
+            f'<a href="https://x.com/example/status/42/photo/{i}">'
+            f'<img src="{image_data(w, [(h, (50, 75, i * 60))])}"></a>'
+            for i, (w, h) in enumerate(photos, 1))
+        self.page.set_content(f"""<style>
+          .px-horizontal {{width:566px;padding:12px 16px;border-bottom:1px solid #333}}
+          .row {{display:flex;gap:8px}}
+          .rail {{display:flex;flex-direction:column;align-self:stretch;width:40px;flex-shrink:0}}
+          [data-post-avatar] {{width:40px;height:40px;background:rgb{avatar}}}
+          .content {{display:flex;flex:1;min-width:0;flex-direction:column;gap:12px}}
+          header {{height:64px;line-height:32px}}
+          .track {{display:flex;overflow-x:auto;height:352px}}
+          .track a {{flex:none;width:264px}}
+          .track img {{width:100%;height:100%;object-fit:cover}}
+          footer {{height:20px;background:rgb{footer}}}
+        </style><div class="px-horizontal py-vertical"><article><div class="row">
+          <div class="rail"><div data-post-avatar></div></div>
+          <div class="content">
+            <header><a href="https://x.com/example/status/42"><time>6h</time></a>
+              <div data-testid="tweetText">Translated post</div></header>
+            <div class="track">{slides}</div>
+            <footer role="group" aria-label="380 likes"></footer>
+          </div>
+        </div></article></div>""")
+        self.page.add_script_tag(path=ROOT / "dom-shared.js")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.locator("article").evaluate("""async article => {
+          await Promise.all([...article.querySelectorAll('img')].map(img => img.decode()));
+          return xShotReadPost(article);
+        }""")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual(self.page.locator(".rail").evaluate("rail => rail.clientHeight"), 460)
+        for scale in (1, 2):
+            with self.subTest(dpr=scale):
+                result = self.render([post], scan_colors=[footer], dpr=scale)
+                bar = result["spans"][0]
+                self.assertEqual(result["width"], 598 * scale)
+                self.assertAlmostEqual(bar["size"], 20 * scale, delta=2)
+                self.assertAlmostEqual(result["height"] - bar["last"] - 1, 13 * scale, delta=2)
+                icon = self.render([post], scan_colors=[avatar], scan_x=0.06, dpr=scale)
+                self.assertAlmostEqual(icon["spans"][0]["size"], 40 * scale, delta=2)
+
     def test_mixed_video_carousel_replaces_entire_ratio_box_and_keeps_footer(self):
         colors = [(192, 30, 34), (30, 192, 42), (33, 42, 192), (194, 165, 45), (160, 40, 170)]
         sources = [image_data(90, [(120, color)]) for color in colors]

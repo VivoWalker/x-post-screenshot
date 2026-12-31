@@ -1151,7 +1151,13 @@
         const hasAspect = values["aspect-ratio"] && values["aspect-ratio"] !== "auto";
         const overflowY = values["overflow-y"];
         const w = computed.getPropertyValue("width");
-        const h = reflowHeight ? "auto" : computed.getPropertyValue("height");
+        // The timeline avatar rail stretches to the height of the adjacent post.
+        // Freezing its old height would hold the row open after a gallery shrinks.
+        const stretchRail = !reflowHeight && parentMeta?.reflowHeight && parentMeta.flexRow &&
+          (values["align-self"] === "stretch" || (values["align-self"] === "auto" &&
+            ["normal", "stretch"].includes(parentValues["align-items"]))) &&
+          el.querySelector(AVATAR);
+        const h = reflowHeight || stretchRail ? "auto" : computed.getPropertyValue("height");
         const rect = getRect();
         const isAbs = pos === "absolute" || pos === "fixed";
 
@@ -1227,6 +1233,7 @@
     const isFlex = display === "flex" || display === "inline-flex";
     const flexDir = values["flex-direction"];
     const meta = {
+      reflowHeight,
       contentWidth: parentContentWidth,
       flexRow: isFlex && (flexDir === "row" || flexDir === "row-reverse"),
       flexCol: isFlex && (flexDir === "column" || flexDir === "column-reverse"),
