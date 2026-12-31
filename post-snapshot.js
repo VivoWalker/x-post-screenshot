@@ -1886,8 +1886,27 @@
         await response.body?.cancel();
         return;
       }
-      const blob = await response.blob();
-      if (!blob.size || blob.size > limit || !/^image\/(png|jpeg|webp|gif)$/.test(blob.type)) return;
+      // Content-Length may be missing or describe compressed bytes.
+      if (!response.body) return;
+      const stream = response.body.getReader();
+      const chunks = [];
+      let size = 0;
+      try {
+        while (true) {
+          const { done, value } = await stream.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > limit) {
+            await stream.cancel();
+            return;
+          }
+          chunks.push(value);
+        }
+      } finally {
+        stream.releaseLock();
+      }
+      const blob = new Blob(chunks, { type: response.headers.get("content-type") || "" });
+      if (!blob.size || !/^image\/(png|jpeg|webp|gif)$/.test(blob.type)) return;
       signal.throwIfAborted();
       const reader = new FileReader();
       const abort = () => reader.abort();

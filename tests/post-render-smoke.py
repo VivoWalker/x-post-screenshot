@@ -303,6 +303,27 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertEqual(reused, 0)
         self.assertEqual(self.requests, [PHOTO])
 
+    def test_page_image_stops_oversized_stream_without_content_length(self):
+        self.page.set_content(f'<article><img src="{PHOTO}"></article>')
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.assertEqual(self.page.evaluate("""async () => {
+          await document.images[0].decode();
+          const original = window.fetch;
+          let cancelled = false;
+          window.fetch = async () => new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(1024 * 1024));
+              controller.enqueue(new Uint8Array(1));
+            },
+            pull(controller) { controller.close(); },
+            cancel() { cancelled = true; }
+          }, {highWaterMark: 0}), {headers: {"Content-Type": "image/png"}});
+          try {
+            const result = await xShotPreparePageImages(document.querySelector("article")).ready;
+            return [result, cancelled];
+          } finally { window.fetch = original; }
+        }"""), [{"images": {}, "direct": 0}, True])
+
     def test_page_image_abort_drops_pending_read(self):
         self.page.set_content(f'<article><img src="{PHOTO}"></article>')
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
