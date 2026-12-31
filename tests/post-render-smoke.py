@@ -796,6 +796,55 @@ class PostRenderSmoke(unittest.TestCase):
           }
         }""")
 
+    def test_mixed_video_carousel_replaces_entire_ratio_box_and_keeps_footer(self):
+        colors = [(192, 30, 34), (30, 192, 42), (33, 42, 192), (194, 165, 45), (160, 40, 170)]
+        sources = [image_data(90, [(120, color)]) for color in colors]
+        footer = (12, 128, 136)
+        slides = ''.join(
+            (f'<div><div class="player"><video poster="{src}"></video><div role="group"></div></div>'
+             + (f'<img src="{src}">' if i > 1 else '') + '</div>')
+            if i <= 3 else f'<div><a href="https://x.com/a/status/42/photo/{i}"><img src="{src}"></a></div>'
+            for i, src in enumerate(sources, 1))
+        self.page.set_content(f"""<style>
+          article {{width:320px;display:flex;flex-direction:column}}
+          .ratio {{position:relative;height:0;padding-bottom:80%}}
+          .absolute {{position:absolute;inset:0}}
+          .track {{overflow-x:auto;display:flex;gap:4px;height:100%}}
+          .track > div {{flex:0 0 180px;position:relative}}
+          img,video,.track a {{display:block;width:180px;height:240px}}
+          .player {{position:absolute;inset:0;overflow:hidden}}
+          .player [role=group] {{width:380px}}
+          footer {{height:30px;background:rgb{footer}}}
+        </style><article>
+          <div data-testid="tweetText">Before media</div>
+          <div class="ratio"><div class="absolute"><div class="track">{slides}</div></div></div>
+          <a href="https://x.com/a/status/42">21:05</a>
+          <footer role="group"><button data-engagement-action="like">42</button></footer>
+        </article>""")
+        self.page.add_script_tag(path=ROOT / "dom-shared.js")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.page.evaluate("Promise.all([...document.images].map(img => img.decode()))")
+        for loader in ("xShotReadPost", "xShotLoadPost"):
+            for layout in ("smart", "original"):
+                with self.subTest(loader=loader, layout=layout):
+                    post = self.page.locator("article").evaluate("""(article, [loader, galleryLayout]) => {
+                      const options = {galleryLayout};
+                      return loader === "xShotReadPost" ? xShotReadPost(article, options)
+                        : xShotLoadPost(article, new AbortController().signal, options);
+                    }""", [loader, layout])
+                    self.assertFalse(post["needsLoad"])
+                    self.assertEqual([item["src"] for item in post["images"]], sources)
+                    root = str(post["render"]["root"])
+                    self.assertIn('21:05', root)
+                    for src in sources:
+                        self.assertEqual(root.count(src), 1)
+                    result = self.render([post], scan_colors=[*colors, footer], scan_x=0.25, dpr=1)
+                    last = result["spans"][-1]
+                    self.assertGreater(last["size"], 20)
+                    self.assertGreater(last["first"], 280)
+                    self.assertGreater(result["height"], last["last"])
+                    self.assertEqual(self.page.locator("article video").count(), 3)
+
     def test_detail_carousel_png_keeps_author_above_photos(self):
         author = (205, 55, 95)
         photos = [(17, 211, 52), (24, 79, 236)]

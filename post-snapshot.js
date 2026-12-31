@@ -575,6 +575,23 @@
           (kind && composedContains(root, kind) && kind) || candidate;
       }
       if (seen.has(node) || composedClosest(node, HIDDEN)) continue;
+      let scroller = horizontalScroller(node, root);
+      // A narrow player clips its wide control bar. It is not a separate
+      // carousel when a surrounding track owns the actual slides.
+      if (scroller && getComputedStyle(scroller).overflowX === "hidden" &&
+          scroller.querySelectorAll("video").length === 1 && !scroller.querySelector(MEDIA_LINK)) {
+        scroller = horizontalScroller(scroller, root) || scroller;
+      }
+      // XDS mounts both a <video poster> and a separate thumbnail in the
+      // same slide. Group by slide, not URL (two slides may share a poster).
+      if (scroller && !permalink && (node.localName === "video" || kind ||
+          (node.localName === "img" && MEDIA_PATH.test(imageUrl(node))))) {
+        let slide = node;
+        while (slide.parentElement && slide.parentElement !== scroller) slide = slide.parentElement;
+        if (slide.parentElement === scroller && slide.querySelectorAll("video").length === 1 &&
+            !slide.querySelector(MEDIA_LINK)) node = slide;
+        if (seen.has(node)) continue;
+      }
       const { image, video } = mediaElementIn(node);
       const imageSrc = imageUrl(image);
       const videoMedia = Boolean(video || permalink?.video || node.matches(VIDEO) || deepQuery(node, VIDEO));
@@ -593,7 +610,7 @@
       entries.push({
         node, src, alt, videoMedia, hasVisualFrame, slot: permalink?.slot,
         replacePlaceholder: Boolean(unpainted || (lazySrc && lazySrc !== imageSrc)),
-        width: image?.naturalWidth, height: image?.naturalHeight, scroller: horizontalScroller(node, root)
+        width: image?.naturalWidth || video?.videoWidth, height: image?.naturalHeight || video?.videoHeight, scroller
       });
     }
     if (sources) applyPhotoSources(entries, sources);
@@ -2065,16 +2082,25 @@
     if (scroller === article || !article.contains(scroller) || matchesOrContains(scroller, POST_CONTENT)) return null;
 
     let block = scroller;
-    // A photo-only detail post can put its author and carousel in the same wrapper.
-    while (block.parentElement !== article && !matchesOrContains(block.parentElement, GALLERY_BOUNDARY)) {
-      block = block.parentElement;
+    // Player controls inside the track also use role=group. Only boundaries
+    // outside the track should stop us before the author, time or action bar.
+    while (block.parentElement !== article) {
+      const parent = block.parentElement;
+      if (parent.matches(GALLERY_BOUNDARY) || Array.from(parent.children).some(sibling =>
+          sibling !== block && matchesOrContains(sibling, GALLERY_BOUNDARY + ', a[href*="/status/"], video, img'))) break;
+      block = parent;
     }
     return block;
   }
 
-  function xShotReadMountedCarousel(scroller, postId) {
-    if (!postId || !scroller.clientWidth || deepQuery(scroller, `video, ${VIDEO}`)) return null;
-    const links = deepQueryAll(scroller, MEDIA_LINK);
+  function xShotReadMountedCarousel(scroller, postId, entries) {
+    if (!postId || !scroller.clientWidth) return null;
+    const mixed = Boolean(deepQuery(scroller, `video, ${VIDEO}`));
+    // Only the static renderer can replace a playable track with its posters.
+    if (mixed && !entries) return null;
+    const slides = mixed ? entries.filter(item => item.scroller === scroller) : null;
+    if (mixed && slides.length !== scroller.children.length) return null;
+    const links = mixed ? slides.map(item => item.node) : deepQueryAll(scroller, MEDIA_LINK);
     if (links.length < 2) return null;
 
     const bounds = scroller.getBoundingClientRect();
@@ -2096,8 +2122,19 @@
 
     // Any hole in the track may be a slide X will mount only after scrolling.
     for (const [index, link] of links.entries()) {
-      const permalink = mediaPermalink(link);
-      const container = mediaContainerForLink(link, scroller);
+      const entry = slides?.[index];
+      if (entry?.videoMedia) {
+        const slide = scroller.children[index];
+        if (!entry.src || !slide.contains(entry.node)) return null;
+        const rect = slide.getBoundingClientRect();
+        const start = scrollLeft + (rtl ? viewportRight - rect.right : rect.left - viewportLeft);
+        if (Math.abs(start - end) > gap || rect.width <= 0) return null;
+        end = start + rect.width;
+        items.push({ ...entry, width: entry.width || rect.width, height: entry.height || rect.height });
+        continue;
+      }
+      const permalink = mediaPermalink(entry && !link.matches(MEDIA_LINK) ? link.querySelector(MEDIA_LINK) : link);
+      const container = entry ? link : mediaContainerForLink(link, scroller);
       const { image } = mediaElementIn(container);
       const declared = imageUrl(image);
       const lazy = !declared || declared.startsWith("data:") ? lazyPhotoUrl(container) : "";
@@ -2200,7 +2237,7 @@
 
       const galleries = new Map();
       for (const [scroller, count] of counts) {
-        const items = xShotReadMountedCarousel(scroller, current.post.id);
+        const items = xShotReadMountedCarousel(scroller, current.post.id, current.entries);
         if (items?.length !== count) break;
         const block = xShotCarouselMediaBlock(scroller, current.root);
         if (!block || galleries.has(block)) break;
@@ -2337,7 +2374,7 @@
         entries.push(...scan.entries);
         if (scan.incomplete) issue ||= "carousel";
         const validItems = scan.entries.filter((item) => item.src);
-        if (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video"))) {
+        if (!scan.incomplete && (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video")))) {
           expansions.push({ root: card.root, scroller: entry.scroller, items: validItems });
         }
       }
@@ -2382,6 +2419,7 @@
     }
     const viewport = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
     const expandedTemporarily = [];
+    const posterGalleries = new Map();
     try {
       for (let depth = 0; cardAtDepth(card, depth) && performance.now() < deadline; depth++) {
         const control = cardAtDepth(card, depth).more;
@@ -2415,12 +2453,17 @@
         if (!scroller.isConnected || !card.root.contains(root)) continue;
         const mediaBlock = xShotCarouselMediaBlock(scroller, root);
         if (!mediaBlock) continue;
+        if (items.some(item => item.videoMedia) || mediaBlock.querySelector("video")) {
+          // Replace the entire aspect-ratio wrapper only in the serialized PNG.
+          // Inserting a second gallery beside a live player duplicates and clips it.
+          posterGalleries.set(mediaBlock, items);
+          continue;
+        }
         const gallery = buildTemporaryGallery(items, options.galleryLayout);
-        const hadVideo = Boolean(mediaBlock.querySelector("video"));
         const prevDisplay = mediaBlock.style.display;
-        if (!hadVideo) mediaBlock.style.display = "none";
+        mediaBlock.style.display = "none";
         mediaBlock.insertAdjacentElement("afterend", gallery);
-        expandedTemporarily.push({ mediaBlock, gallery, items, hadVideo, prevDisplay });
+        expandedTemporarily.push({ mediaBlock, gallery, items, prevDisplay });
       }
       if (card.root.isConnected) {
         await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())), Boolean(options.workPostId));
@@ -2434,6 +2477,7 @@
       }
       if (options.hideMetrics) post.metrics = [];
       const galleries = mountedGalleryReplacements(card);
+      for (const [block, items] of posterGalleries) galleries.set(block, items);
       if (options.galleryLayout !== "original") {
         for (const { gallery, items } of expandedTemporarily) {
           if (items.length >= 2) galleries.set(gallery, xShotMeasuredGalleryItems(gallery, items));
@@ -2442,9 +2486,9 @@
       post.render = card.root.isConnected ? captureCardRender(card.root, card.embedded, undefined, options, galleries) : null;
       return post;
     } finally {
-      for (const { mediaBlock, gallery, hadVideo, prevDisplay } of expandedTemporarily) {
+      for (const { mediaBlock, gallery, prevDisplay } of expandedTemporarily) {
         gallery.remove();
-        if (!hadVideo) mediaBlock.style.display = prevDisplay;
+        mediaBlock.style.display = prevDisplay;
       }
       if (!signal.aborted && (window.scrollY !== viewport.top || window.scrollX !== viewport.left)) window.scrollTo(viewport);
     }
