@@ -344,6 +344,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     let credentials = "omit";
     let triedCredentials = false;
     let transientRetries = 0;
+    let invalidCachedHeader = false;
 
     const advanceRetry = async () => {
       const waitMs = RETRY_DELAYS[transientRetries++];
@@ -371,7 +372,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
               referrerPolicy: "no-referrer",
               redirect: "manual",
               signal: request.signal,
-              cache: forceFresh || transientRetries > 0 || triedCredentials ? "no-store" :
+              cache: forceFresh || invalidCachedHeader || transientRetries > 0 || triedCredentials ? "no-store" :
                 reusable ? "force-cache" : "default"
             };
             const response = await fetch(currentUrl, fetchInit);
@@ -383,7 +384,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
               if (!blob.size) return { kind: "empty" };
               const svgAllowed = allowSvg && isTwimgHost(parsed.hostname);
               const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
-              const mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
+              let mime;
+              try {
+                mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
+              } catch (error) {
+                if (fetchInit.cache === "force-cache") return { kind: "invalidCachedHeader" };
+                throw error;
+              }
               return { kind: "ok", typedBlob: blob.slice(0, blob.size, mime), mime };
             }
             return { kind: "http", status: response.status };
@@ -401,6 +408,10 @@ globalThis.xShotRenderPostSnapshot = (() => {
 
         if (result.kind === "ok") {
           return { typedBlob: result.typedBlob, mime: result.mime };
+        }
+        if (result.kind === "invalidCachedHeader") {
+          invalidCachedHeader = true;
+          continue;
         }
         if (result.kind === "redirect") {
           throw new Error("已拒绝重定向");

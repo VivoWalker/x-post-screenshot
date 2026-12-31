@@ -1866,7 +1866,10 @@
     const ready = Promise.allSettled(Array.from(candidates, async ([src, img]) => {
       // Only CORS-readable pixels can be exported. Avoid scaling, lossy
       // recompression, and synchronous encoding of large bitmaps on the page.
-      if (img.crossOrigin != null && img.naturalWidth * img.naturalHeight <= 400000 &&
+      // Responsive images expose density-corrected CSS dimensions. Reuse
+      // the encoded file instead of shrinking a 2x source on the canvas.
+      if (img.crossOrigin != null && !img.srcset && !img.closest("picture") &&
+          img.naturalWidth * img.naturalHeight <= 400000 &&
           Math.max(img.naturalWidth, img.naturalHeight) <= 1600) {
         const png = captureCanvasImage(img);
         if (png && png.length <= 1400000) {

@@ -324,6 +324,37 @@ class PostRenderSmoke(unittest.TestCase):
           } finally { window.fetch = original; }
         }"""), [{"images": {}, "direct": 0}, True])
 
+    def test_page_image_preserves_srcset_resolution(self):
+        self.page.set_content(f'<article><img crossorigin="anonymous" srcset="{PHOTO} 2x"></article>')
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        size = self.page.evaluate("""async () => {
+          const img = document.images[0];
+          await img.decode();
+          const {images} = await xShotPreparePageImages(document.querySelector("article")).ready;
+          const copy = new Image();
+          copy.src = images[img.currentSrc];
+          await copy.decode();
+          return [copy.naturalWidth, copy.naturalHeight];
+        }""")
+        self.assertEqual(size, [220, 84])
+
+    def test_page_image_recovers_from_invalid_cached_header(self):
+        calls = self.page.evaluate("""async src => {
+          const original = window.fetch;
+          const calls = [];
+          window.fetch = (url, init) => {
+            calls.push([url, init.cache]);
+            if (init.cache === "force-cache") return Promise.resolve(new Response("bad header"));
+            return original(url, init);
+          };
+          try {
+            const root = {t:"article", c:[{t:"img", m:1, a:{src}}]};
+            await xShotRenderPostSnapshot({posts:[{render:{width:100, styles:[], root}}]});
+            return calls;
+          } finally { window.fetch = original; }
+        }""", PHOTO)
+        self.assertEqual(calls, [[PHOTO, "force-cache"], [PHOTO, "no-store"]])
+
     def test_page_image_abort_drops_pending_read(self):
         self.page.set_content(f'<article><img src="{PHOTO}"></article>')
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")
