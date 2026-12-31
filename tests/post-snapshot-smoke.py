@@ -91,6 +91,40 @@ class PostSnapshotSmoke(unittest.TestCase):
                          ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo', 'slot': 'photo/1'}]])
         self.assertFalse(post['needsLoad'])
 
+    def test_xds_repost_reads_inner_post_without_losing_social_row_or_expanding_quotes(self):
+        self.page.set_content(f'''<main><li><div role="article" data-href="/author/status/42">
+          <article id="post" role="none">
+            <div id="_r_1_-social"><a href="/other">Other reposted</a></div>
+            <article role="none">
+              <div class="x-middot-group"><a href="/author">Author</a><a href="/author">@author</a>
+                <a href="/author/status/42" id="_r_1_-time">4小时</a></div>
+              <div dir="auto" class="whitespace-pre-wrap"><span id="_r_1_-text">✨</span></div>
+              <a href="/author/status/42/photo/1"><img src="{PHOTO}main"></a>
+              <div role="group"><button data-engagement-action="like">1234</button></div>
+            </article>
+          </article></div></li></main>''')
+        post = self.snapshot()
+        self.assertFalse(post['needsLoad'])
+        self.assertEqual([post[k] for k in ('id', 'name', 'handle', 'time', 'text')],
+                         ['42', 'Author', '@author', '4小时', '✨'])
+        self.assertEqual([image['src'] for image in post['images']], [PHOTO + 'main'])
+        self.assertIn('Other reposted', str(post['render']))
+        self.assertEqual(post['metrics'], [{'label': 'like', 'value': '1234'}])
+        hidden = self.page.locator('#post').evaluate('el => xShotReadPost(el, {hideMetrics:true})')
+        self.assertNotIn('1234', str(hidden['render']))
+        self.page.locator('article article').evaluate('''el => el.insertAdjacentHTML('beforeend',
+          `<div data-slot="embedded-tweet-frame" data-href="/quoted/status/51">
+            <article role="none"><div dir="auto" class="whitespace-pre-wrap">Quote</div>
+            <button data-testid="tweet-text-show-more-link">Show more</button></article>
+          </div>`)''')
+        post = self.snapshot()
+        self.assertFalse(post['needsLoad'])
+        self.assertEqual(post['quote']['id'], '51')
+        self.assertTrue(post['quote']['needsLoad'])
+        self.page.locator('article article').first.evaluate('''el => el.insertAdjacentHTML('beforeend',
+          '<button data-testid="tweet-text-show-more-link">Show more</button>')''')
+        self.assertTrue(self.snapshot()['needsLoad'])
+
     def test_reads_redesigned_post_and_keeps_quote_load_status_local(self):
         self.page.set_content(f'''<main><div role="link" data-href="/author/status/42" class="px-horizontal py-vertical">
           <article id="post">

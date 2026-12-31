@@ -1726,12 +1726,14 @@
 
   function readCard(root, frame, withRender = !frame, options = {}) {
     const article = root.closest("article");
-    const embedded = quoteFrame(root);
+    const content = !frame && typeof xShotPostContent === "function" ? xShotPostContent(root) : root;
+    const owner = content.closest("article");
+    const embedded = quoteFrame(content);
     const composer = frame ? null : findReplyComposer(article);
-    const own = (selector) => Array.from(root.querySelectorAll(selector)).filter((node) =>
-      node.closest("article") === article && !embedded?.contains(node) && !composer?.contains(node));
-    const ownDeep = (selector) => deepQueryAll(root, selector).filter((node) =>
-      composedClosest(node, "article") === article && !composedContains(embedded, node) && !composedContains(composer, node));
+    const own = (selector) => Array.from(content.querySelectorAll(selector)).filter((node) =>
+      node.closest("article") === owner && !embedded?.contains(node) && !composer?.contains(node));
+    const ownDeep = (selector) => deepQueryAll(content, selector).filter((node) =>
+      composedClosest(node, "article") === owner && !composedContains(embedded, node) && !composedContains(composer, node));
     const bodies = own(BODY).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     const body = bodies.find((node) => !node.closest(TRANSLATION));
     const translation = own(TRANSLATION).find((node) => !node.closest(HIDDEN) && node.getClientRects().length);

@@ -180,12 +180,26 @@
     return composer ? nodes.filter((node) => !xShotComposedContains(composer, node)) : nodes;
   }
 
+  // XDS wraps a repost in a presentation-only article for the social row.
+  // Read its sibling as the post, but keep the outer box for rendering.
+  function xShotPostContent(article) {
+    if (!article?.matches?.('article[role="none"]')) return article;
+    const inner = article.querySelector(':scope > [id$="-social"] + article[role="none"]');
+    if (!inner || inner.matches(QUOTE_FRAME_SELECTOR)) return article;
+    const status = xShotPostLink(article);
+    const time = inner.querySelector('a[id$="-time"][href*="/status/"]');
+    return status && time?.closest("article") === inner &&
+      xShotStatusId(time.getAttribute("href")) === xShotStatusId(status.getAttribute("data-href"))
+      ? inner : article;
+  }
+
   function xShotEngagementBars(article) {
     if (!article) return [];
     const box = xShotPostBox(article);
     const composer = xShotReplyComposer(article, box);
+    const content = xShotPostContent(article);
     const isOwnOutsideContent = (node) =>
-      (node.closest("article") || article) === article &&
+      (node.closest("article") || article) === content &&
       !node.closest(`${QUOTE_FRAME_SELECTOR}, [role="dialog"]`) &&
       !node.closest(BODY_SELECTOR) &&
       (!composer || !composer.contains(node));
@@ -391,6 +405,7 @@
     xShotPostBox,
     xShotReplyComposer,
     xShotPostMediaElements,
+    xShotPostContent,
     xShotEngagementBars,
     getStatusId,
     xShotHorizontalScroller,
