@@ -1074,13 +1074,19 @@ globalThis.xShotRenderPostSnapshot = (() => {
     try {
       const images = new Map();
       let imageCount = 0;
+      let slowestImageMs = 0;
       const load = (src, allowSvg = false, needDimensions = true) => {
         const key = `${allowSvg ? "1" : "0"}:${src}`;
         if (!images.has(key)) {
           imageCount += 1;
           // Per-render deduplication must not retain an entire long thread.
           if (images.size >= MAX_IMAGE_CACHE_ENTRIES) images.delete(images.keys().next().value);
-          images.set(key, loadRaster(src, work.signal, allowSvg, needDimensions));
+          // Requests overlap. Track the longest wait (including retries and decode)
+          // without retaining URLs or adding concurrent durations together.
+          const started = now();
+          images.set(key, loadRaster(src, work.signal, allowSvg, needDimensions).finally(() => {
+            slowestImageMs = Math.max(slowestImageMs, now() - started);
+          }));
         }
         return images.get(key);
       };
@@ -1162,6 +1168,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
         svgMs,
         encodeMs,
         totalMs: roundMs(now() - renderStart),
+        slowestImageMs: roundMs(slowestImageMs),
         imageCount
       };
       return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled: scale < baseScale, timings };

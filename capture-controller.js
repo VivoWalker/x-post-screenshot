@@ -223,7 +223,7 @@ function installCaptureController(run, cleanup, selectionOptions) {
         return;
       }
       const ahead = pendingBackgroundJobs.length + 1;
-      pendingBackgroundJobs.push({ tab: sender.tab, message, run, cleanup, respond });
+      pendingBackgroundJobs.push({ tab: sender.tab, message, run, cleanup, respond, queuedAt: nowMs() });
       void notify(sender.tab.id, "progress", `已加入后台队列（前方还有 ${ahead} 条）…`);
       return true;
     }
@@ -240,7 +240,7 @@ function drainBackgroundQueue() {
   if (activeCapture || !pendingBackgroundJobs.length) return;
   const next = pendingBackgroundJobs.shift();
   void notify(next.tab.id, "progress", "正在后台生成截图…");
-  captureSelection(next.tab, next.message, next.run, next.cleanup)
+  captureSelection(next.tab, next.message, next.run, next.cleanup, next.queuedAt)
     .then(
       (timings) => next.respond({ ok: true, ...(timings ? { timings } : {}) }),
       (error) => next.respond({ ok: false, error: readableError(error) })
@@ -251,12 +251,14 @@ function cancelCapture(reason = "标签页或窗口已变化，截图已取消")
   if (activeCapture && !activeCapture.downloading) activeCapture.controller.abort(new Error(reason));
 }
 
-async function captureSelection(tab, message, run, cleanup) {
+async function captureSelection(tab, message, run, cleanup, queuedAt) {
   if (activeCapture) throw new Error("已有截取任务正在进行");
   const controller = new AbortController();
   const job = {
     id: message.jobId, tabId: tab.id, windowId: tab.windowId, url: tab.url, controller,
     independent: Boolean(message.snapshot),
+    queueMs: queuedAt == null ? 0 : roundMs(nowMs() - queuedAt),
+    workTabCount: 0,
     copyInPage: message.copyInPage === true,
     succeeded: false,
     usedMedia: false,
@@ -684,6 +686,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
   try {
     const { id } = await job.step(() => opening);
     workId = id;
+    job.workTabCount = (job.workTabCount || 0) + 1;
     // Once handed to the user, a tab never becomes ours again even if they
     // immediately switch back to the timeline or return to the same URL.
     tabs.onActivated.addListener(activated);

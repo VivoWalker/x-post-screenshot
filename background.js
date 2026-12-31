@@ -24,7 +24,6 @@ installCaptureController(async (job, selection, snapshot) => {
 
   if (snapshot) {
     const workerStart = nowMs();
-    const needsWorkTab = Boolean(snapshot.posts?.some((post) => post?.needsLoad));
     const completeStart = nowMs();
     const complete = await completePostSnapshot(job, selection, snapshot);
     const completeMs = roundMs(nowMs() - completeStart);
@@ -47,7 +46,9 @@ installCaptureController(async (job, selection, snapshot) => {
     const deliverMs = roundMs(nowMs() - deliverStart);
     job.timings = {
       completeMs,
-      needsWorkTab,
+      queueMs: job.queueMs || 0,
+      needsWorkTab: job.workTabCount > 0,
+      workTabCount: job.workTabCount || 0,
       offscreenMs: result.offscreenMs,
       offscreenCold: result.offscreenCold,
       renderIpcMs: result.renderIpcMs,

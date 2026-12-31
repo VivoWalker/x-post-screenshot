@@ -120,7 +120,6 @@ installCaptureController(async (job, selection, snapshot) => {
     const getNow = () => (typeof nowMs === "function" ? nowMs() : typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
     const toRoundMs = (ms) => (typeof roundMs === "function" ? roundMs(ms) : Math.round(Math.max(0, ms) * 10) / 10);
     const workerStart = getNow();
-    const needsWorkTab = Boolean(snapshot.posts?.some((post) => post?.needsLoad));
     const completeStart = getNow();
     const complete = await completePostSnapshot(job, selection, snapshot);
     const completeMs = toRoundMs(getNow() - completeStart);
@@ -172,7 +171,9 @@ installCaptureController(async (job, selection, snapshot) => {
     const deliverMs = toRoundMs(getNow() - deliverStart);
     job.timings = {
       completeMs,
-      needsWorkTab,
+      queueMs: job.queueMs || 0,
+      needsWorkTab: job.workTabCount > 0,
+      workTabCount: job.workTabCount || 0,
       renderMs,
       render: result.timings || null,
       deliverMs,

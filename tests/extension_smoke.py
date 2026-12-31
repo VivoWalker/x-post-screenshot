@@ -201,14 +201,14 @@ class ExtensionSmoke(unittest.TestCase):
             self.assertTrue(idle, "capture did not release its job")
             worker_timings = worker.evaluate("() => globalThis.__xShotLastTimings")
             self.assertIsInstance(worker_timings, dict)
-            for key in ("completeMs", "offscreenMs", "renderIpcMs", "blobMs", "deliverMs", "workerTotalMs"):
+            for key in ("queueMs", "workTabCount", "completeMs", "offscreenMs", "renderIpcMs", "blobMs", "deliverMs", "workerTotalMs"):
                 value = worker_timings.get(key)
                 self.assertTrue(isinstance(value, (int, float)) and not isinstance(value, bool), (key, value))
                 self.assertGreaterEqual(value, 0)
             self.assertEqual(worker_timings.get("offscreenCold"), index in (0, 6))
             render_timings = worker_timings.get("render")
             self.assertIsInstance(render_timings, dict)
-            for key in ("assetsMs", "measureMs", "svgMs", "encodeMs", "totalMs"):
+            for key in ("assetsMs", "slowestImageMs", "measureMs", "svgMs", "encodeMs", "totalMs"):
                 value = render_timings.get(key)
                 self.assertTrue(isinstance(value, (int, float)) and not isinstance(value, bool), (key, value))
                 self.assertGreaterEqual(value, 0)
@@ -216,7 +216,7 @@ class ExtensionSmoke(unittest.TestCase):
                 f"  timings workerTotal={worker_timings['workerTotalMs']}ms complete={worker_timings['completeMs']}ms "
                 f"offscreen={worker_timings['offscreenMs']}ms(cold={worker_timings['offscreenCold']}) "
                 f"render={render_timings['totalMs']}ms(workerCold={render_timings.get('workerCold')},"
-                f"assets={render_timings['assetsMs']},fonts={render_timings.get('fontsMs')},"
+                f"assets={render_timings['assetsMs']},slowestImage={render_timings['slowestImageMs']},fonts={render_timings.get('fontsMs')},"
                 f"measure={render_timings['measureMs']},svg={render_timings['svgMs']},encode={render_timings['encodeMs']}) "
                 f"deliver={worker_timings['deliverMs']}ms",
                 flush=True,

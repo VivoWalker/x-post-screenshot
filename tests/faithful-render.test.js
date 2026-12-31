@@ -2316,6 +2316,7 @@ test("xShotRenderPostSnapshot reports timings, starts DOM images before fonts, a
   assert.equal(fetchCalls[1].url, "https://abs-0.twimg.com/fonts/order.woff2");
   assert.equal(fetchCalls[1].cache, "force-cache");
   assert.equal(first.timings.imageCount, 1);
+  assert.ok(first.timings.slowestImageMs >= 0 && first.timings.slowestImageMs <= first.timings.totalMs);
   assert.equal(first.timings.fontCount, 1);
   assert.equal(first.timings.fontCached, 0);
   for (const key of ["assetsMs", "fontsMs", "measureMs", "svgMs", "encodeMs", "totalMs"]) {

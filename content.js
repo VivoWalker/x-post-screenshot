@@ -777,7 +777,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
           ...(result?.timings || {})
         };
         globalThis.__xShotLastTimings = timings;
-        console.debug?.("[x-shot] background png", timings);
+        console.debug?.("[x-shot] background png", JSON.stringify(timings));
       }
     } catch (error) {
       if (!job.cancelled) {

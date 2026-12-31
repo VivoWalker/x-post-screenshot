@@ -208,10 +208,13 @@ class PostRenderSmoke(unittest.TestCase):
           const original = window.fetch;
           let peak = 0;
           let active = 0;
+          let longestHold = 0;
           window.fetch = async (url, options) => {
+            const started = performance.now();
             requests.push(url);
             peak = Math.max(peak, ++active);
             await new Promise(resolve => waiters.push(resolve));
+            longestHold = Math.max(longestHold, performance.now() - started);
             active--;
             return original(photos[Number(url.split("?")[1])] || photos[0], options);
           };
@@ -229,7 +232,7 @@ class PostRenderSmoke(unittest.TestCase):
             const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
             ctx.drawImage(bitmap, 0, 0);
             bitmap.close();
-            return {peak, requests, rows: posts.map((_,i) =>
+            return {peak, requests, longestHold, timings: output.timings, rows: posts.map((_,i) =>
               [...ctx.getImageData(10, i*20+10, 1, 1).data].slice(0,3))};
           } finally {
             window.fetch = original;
@@ -237,6 +240,11 @@ class PostRenderSmoke(unittest.TestCase):
         }""", {"photos": [image_data(100, [(20, c)]) for c in colors], "base": PHOTO})
         self.assertEqual(result["rows"], [list(c) for c in colors])
         self.assertEqual(len(result["requests"]), len(colors) + 1)
+        timings = result["timings"]
+        self.assertEqual(timings["imageCount"], len(result["requests"]))
+        # The longest asset must include the simulated network wait. Allow rounding to 0.1 ms.
+        self.assertGreaterEqual(timings["slowestImageMs"] + 0.1, result["longestHold"])
+        self.assertLessEqual(timings["slowestImageMs"], timings["assetsMs"])
         self.assertGreaterEqual(result["peak"], 3)
         self.assertLess(result["peak"], len(colors) + 1)
 

@@ -397,6 +397,8 @@ test("background PNG opens an inactive work tab only for missing content and clo
   const result = await response;
   assert.equal(result.ok, true, result.error);
   assert.equal(opened.length, 1);
+  assert.equal(result.timings.needsWorkTab, true);
+  assert.equal(result.timings.workTabCount, 1);
   assert.equal(opened[0].active, false);
   assert.equal(opened[0].url, "https://x.com/i/web/status/12");
   assert.deepEqual(closed, [9]);
@@ -405,6 +407,24 @@ test("background PNG opens an inactive work tab only for missing content and clo
   assert.deepEqual(Array.from(rendered, (post) => post.text), ["parent", "full", "selected"]);
   assert.equal(rendered[1].translation, "visible translation");
   assert.equal(copies.length, 1);
+
+  // A complete reply still opens a tab for its ancestors. A nested quote
+  // can independently need a tab even when the selected post is complete.
+  const reply = await captureBackground(f, [{ id: "12", reply: true, needsLoad: false }]).response;
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.timings.needsWorkTab, true);
+  assert.equal(reply.timings.workTabCount, 1);
+  f.chrome.tabs.sendMessage = async (id, message) => {
+    if (id !== 9) return page(id, message);
+    assert.equal(message.includeParents, false);
+    return { ok: true, posts: [{ id: "12", text: "full quote", needsLoad: false }] };
+  };
+  const quote = await captureBackground(f, [{
+    id: "13", needsLoad: false, quote: { id: "12", needsLoad: true }
+  }]).response;
+  assert.equal(quote.ok, true, quote.error);
+  assert.equal(quote.timings.needsWorkTab, true);
+  assert.equal(quote.timings.workTabCount, 1);
 });
 
 test("missing photos reuse only same-job indexed CDN hints without activating a tab", async () => {
@@ -1303,6 +1323,8 @@ test("background PNG FIFO queue drains consecutive captures in order and cancels
 
   const p1 = submit("q-1");
   await new Promise(setImmediate);
+  let clock = 100;
+  f.context.performance = { now: () => clock };
   const p2 = submit("q-2");
   const p3 = submit("q-3");
   // Cancel q-3 while queued; q-2 should still run after q-1 finishes.
@@ -1312,10 +1334,13 @@ test("background PNG FIFO queue drains consecutive captures in order and cancels
   assert.equal(r3.ok, false);
   assert.match(r3.error, /取消/);
 
+  clock += 37;
   releaseFirst();
   const [r1, r2] = await Promise.all([p1, p2]);
   assert.equal(r1.ok, true);
   assert.equal(r2.ok, true);
+  assert.equal(r1.timings.queueMs, 0);
+  assert.equal(r2.timings.queueMs, 37);
   assert.deepEqual(startedOrder, ["q-1", "q-2"]);
 });
 
@@ -1826,6 +1851,7 @@ test("background PNG selection returns staged timings and tracks cold vs warm of
   assert.equal(cold.ok, true);
   assert.equal(cold.timings.offscreenCold, true);
   assert.equal(cold.timings.needsWorkTab, false);
+  assert.equal(cold.timings.workTabCount, 0);
   assert.equal(cold.timings.render.workerCold, true);
   for (const key of ["completeMs", "offscreenMs", "renderIpcMs", "blobMs", "deliverMs", "workerTotalMs"]) {
     assert.equal(typeof cold.timings[key], "number");
