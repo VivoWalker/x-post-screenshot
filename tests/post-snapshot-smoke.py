@@ -91,6 +91,22 @@ class PostSnapshotSmoke(unittest.TestCase):
                          ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo', 'slot': 'photo/1'}]])
         self.assertFalse(post['needsLoad'])
 
+    def test_xds_repost_excludes_inner_reply_composer(self):
+        self.page.set_content(f"""<main><li><div role="article" data-href="/author/status/42">
+          <article id="post" role="none">
+            <div id="row-social">Other reposted</div>
+            <article role="none">
+              <a href="/author/status/42" id="row-time">4小时</a>
+              <div data-slot="post-text">Published</div>
+              <form><div role="textbox" contenteditable="true">Unsent draft</div>
+                <div data-testid="tweetPhoto"><img src="{PHOTO}draft"></div></form>
+            </article>
+          </article></div></li></main>""")
+        post = self.snapshot()
+        self.assertEqual(post["text"], "Published")
+        self.assertNotIn("Unsent draft", str(post["render"]))
+        self.assertEqual(post["images"], [])
+
     def test_xds_repost_reads_inner_post_without_losing_social_row_or_expanding_quotes(self):
         self.page.set_content(f'''<main><li><div role="article" data-href="/author/status/42">
           <article id="post" role="none">
