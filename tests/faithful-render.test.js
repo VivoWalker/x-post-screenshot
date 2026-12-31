@@ -2142,7 +2142,7 @@ test("offscreen stale heartbeat callback never closes or revokes a completed or 
 });
 
 test("authorTimeLayout preserves timestamps and keeps nested siblings shrinkable in classic X and XDS headers", () => {
-  const mkSnapshot = (useXds) => {
+  const mkSnapshot = (useXds, directLink) => {
     const { doc, getComputedStyle } = createFakeDom("https://x.com/author/status/42");
     doc.body._computed = { "background-color": "rgb(255, 255, 255)" };
     const article = doc.createElement("article");
@@ -2184,7 +2184,12 @@ test("authorTimeLayout preserves timestamps and keeps nested siblings shrinkable
       el._computed = { display: "flex", "min-width": "0px", "max-width": el === meta ? "143px" : el === dateWrap ? "39px" : "none", "font-weight": el === time ? "400" : "700" };
     }
     handle.append(handleSpan);
-    dateLink.append(time);
+    if (directLink) {
+      dateLink.setAttribute("id", "_r_1o_-time");
+      dateLink.textContent = time.textContent;
+    } else {
+      dateLink.append(time);
+    }
     dateWrap.append(dateLink);
     metaInner.append(handle, dot, dateWrap);
     meta.append(metaInner);
@@ -2208,8 +2213,8 @@ test("authorTimeLayout preserves timestamps and keeps nested siblings shrinkable
     return ctx.xShotReadPost(article);
   };
 
-  for (const useXds of [false, true]) {
-    const post = mkSnapshot(useXds);
+  for (const [useXds, directLink] of [[false, false], [true, false], [true, true]]) {
+    const post = mkSnapshot(useXds, directLink);
     const styles = post.render.styles;
     const findNode = (node, pred) => {
       if (!node || typeof node !== "object") return null;
@@ -2225,7 +2230,7 @@ test("authorTimeLayout preserves timestamps and keeps nested siblings shrinkable
       assert.ok(node, `node not found for useXds=${useXds}`);
       return styles[node.s] || "";
     };
-    const timeStyle = styleOf((n) => n.t === "time");
+    const timeStyle = styleOf((n) => directLink ? n.t === "a" && n.c?.[0] === "12小时" : n.t === "time");
     assert.ok(timeStyle.includes("min-width:max-content"));
     assert.ok(timeStyle.includes("max-width:none"));
     assert.ok(timeStyle.includes("flex-shrink:0"));

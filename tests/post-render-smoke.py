@@ -180,6 +180,34 @@ class PostRenderSmoke(unittest.TestCase):
                     self.assertEqual(result["width"], width * scale)
                     self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
 
+    def test_compact_timestamp_in_xds_direct_permalink(self):
+        # Live XDS puts the time text directly in a link, after the shrinking
+        # display name. The middot comes from the wrapper's pseudo-element.
+        self.page.set_content("""<style>
+          article {width:320px;font:16px/24px sans-serif}
+          header,.x-middot-group,.name,.name a,.date,.date a {display:flex;white-space:nowrap}
+          .x-middot-group,.name,.name a {min-width:0;max-width:100%}
+          .name a span {overflow:clip;text-overflow:ellipsis;min-width:0}
+          .date {flex-shrink:0;width:fit-content}
+          .date::before {content:"·";margin:0 4px}
+          .date a {max-width:100%;width:fit-content;color:rgb(17,211,52);
+                   background:rgb(17,211,52);padding-right:16px}
+          aside {flex:none;width:32px;background:rgb(51,71,191)}
+        </style><article data-testid="tweet"><header>
+          <div class="x-middot-group"><div class="name">
+            <a href="/launch"><span>Very long display name and username @launch_team</span></a></div>
+            <span class="date"><a id="_r_1o_-time" href="https://x.com/launch/status/42">11分钟</a></span>
+          </div><aside></aside>
+        </header><div data-testid="tweetText">Body</div></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        snapshot = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+        self.assertEqual(snapshot["time"], "11分钟")
+        for scale in (1, 2):
+            for column, color in ((0.88, (17, 211, 52)), (0.98, (51, 71, 191))):
+                result = self.render([snapshot], scan_colors=[color], scan_x=column, dpr=scale)
+                self.assertEqual(result["width"], 320 * scale)
+                self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
+
     def test_cold_photo_starts_before_decorations(self):
         calls = self.page.evaluate("""async ({photo, data}) => {
           const original = window.fetch;

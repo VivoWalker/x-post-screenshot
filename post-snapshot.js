@@ -973,7 +973,10 @@
       layout.set(node, "sibling");
       for (const child of node.children || []) markSubtreeSibling(child);
     };
-    for (const time of cardBox.querySelectorAll("time")) {
+    // XDS can put the label directly in a status link instead of a <time>.
+    // Restrict that fallback to the timestamp in the author group.
+    for (const time of cardBox.querySelectorAll('time, .x-middot-group a[id$="-time"][href*="/status/"]')) {
+      if (time.localName === "a" && (time.querySelector("time") || !statusIdFromHref(time.getAttribute("href")))) continue;
       const author = time.closest?.(AUTHOR) || time.closest?.(".x-middot-group");
       const label = time.textContent?.trim();
       if (!author || !label || label.length > 16 || time.closest?.(HIDDEN)) continue;
