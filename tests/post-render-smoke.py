@@ -304,6 +304,26 @@ class PostRenderSmoke(unittest.TestCase):
         self.assertEqual(reused, 0)
         self.assertEqual(self.requests, [PHOTO])
 
+    def test_page_image_warmup_excludes_drafts_popups_and_invisible_images(self):
+        self.page.add_script_tag(path=ROOT / "dom-shared.js")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.page.set_content(f"""<article>
+            <form><div role="textbox" contenteditable="plaintext-only">Draft</div><img src="{PHOTO}"></form>
+            <div role="dialog"><img src="{PHOTO}"></div>
+            <div data-testid="HoverCard"><img src="{PHOTO}"></div>
+            <div style="opacity:0"><img src="{PHOTO}"></div>
+            <img style="visibility:hidden" src="{PHOTO}">
+            <img style="width:0" src="{PHOTO}">
+        </article>""")
+        self.page.evaluate("Promise.all([...document.images].map(img => img.decode()))")
+        self.requests.clear()
+        result = self.page.evaluate("""async () => {
+          const read = xShotPreparePageImages(document.querySelector("article"));
+          return read ? await read.ready : null;
+        }""")
+        self.assertIsNone(result)
+        self.assertEqual(self.requests, [])
+
     def test_page_image_stops_oversized_stream_without_content_length(self):
         self.page.set_content(f'<article><img src="{PHOTO}"></article>')
         self.page.add_script_tag(path=ROOT / "post-snapshot.js")

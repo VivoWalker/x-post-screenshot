@@ -414,6 +414,21 @@ class BrowserSmoke(unittest.TestCase):
         self.page.get_by_role("button", name="点此复制").click(timeout=2000)
         expect(self.page.locator("#x-shot-toast")).to_have_text("已复制到剪贴板")
 
+    def test_background_multiselect_of_one_skips_page_image_reads(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.readCount = 0;
+          window.xShotPreparePageImages = () => { readCount++; return null; };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'download'})")
+        self.page.keyboard.press("Shift")
+        self.page.locator("#parent").click()
+        self.page.keyboard.press("Enter")
+        self.page.wait_for_function("window.selection?.selection.multi")
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["1"])
+        self.assertEqual(self.page.evaluate("readCount"), 0)
+
     def test_background_queue_waits_for_page_images_and_respects_escape(self):
         self.script("post-snapshot.js")
         self.script("content.js")
@@ -615,7 +630,8 @@ class BrowserSmoke(unittest.TestCase):
             '<div id="actions" role="group"><button data-testid="reply">2</button></div>');
           post.insertAdjacentHTML("afterend",
             '<div id="composer"><div class="-mx-horizontal"><div class="border-divider border-t"> </div></div>' +
-            '<div><form><textarea>unsent draft</textarea><button type="button">Reply</button></form></div></div>');
+            '<div><form><textarea>unsent draft</textarea><button type="button">Reply</button></form></div></div>' +
+            '<form id="second"><div role="textbox" contenteditable="plaintext-only">second draft</div></form>');
         }""")
         self.page.locator("#actions").hover(position={"x": 4, "y": 4})
         mark = self.page.locator(".x-shot-hover-box")
@@ -631,12 +647,15 @@ class BrowserSmoke(unittest.TestCase):
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
         self.assertTrue(result["ok"], result)
         self.assertFalse(composer.is_visible())
+        self.assertFalse(self.page.locator("#second").is_visible())
         self.assertTrue(self.page.locator("#actions").is_visible())
         reply = self.page.locator("#reply-card").bounding_box()
         self.assertEqual(result["capture"]["top"] + result["capture"]["height"], reply["y"] + reply["height"])
         self.page.evaluate("complete({ok:true})")
         composer.wait_for(state="visible", timeout=1500)
         self.assertEqual(composer.locator("textarea").input_value(), "unsent draft")
+        expect(self.page.locator("#second")).to_be_visible()
+        expect(self.page.locator("#second")).to_have_text("second draft")
 
     def test_redesigned_multiselect_tracks_replaced_cards_by_permalink(self):
         self.select_redesigned_layout("/home")

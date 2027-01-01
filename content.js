@@ -378,7 +378,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function postSelectionRect(article) {
     const box = xShotPostBox(article);
     const rect = box.getBoundingClientRect();
-    const composer = xShotReplyComposer(article, box);
+    const [composer] = xShotReplyComposers(article, box);
     let composerRect = composer?.getBoundingClientRect();
     if (composer && !composerRect.height) {
       // A display:contents wrapper has no box, but its reply controls still occupy space.
@@ -766,7 +766,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const articles = state.selectedArticles.slice();
     state.selectedArticles = [];
     const warm = state.pageWarmup;
-    const preloaded = articles.length === 1 && warm?.article === articles[0] && warm?.read;
+    const canReadImages = !selection.multi && articles.length === 1 && !state.backgroundJobs.size;
+    const preloaded = canReadImages && warm?.article === articles[0] && warm?.read;
     if (preloaded) warm.read = null; // Transfer ownership from the hover box to the job.
     exitSelection();
     const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false, articles };
@@ -793,7 +794,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       const scaleOption = Number(selection.exportScale);
       const dpr = [1, 2, 3].includes(scaleOption)
         ? scaleOption : Math.min(3, Math.max(2, window.devicePixelRatio || 2));
-      const pageRead = preloaded || (articles.length === 1 && state.backgroundJobs.size === 1 &&
+      const pageRead = preloaded || (canReadImages &&
         typeof xShotPreparePageImages === "function" && xShotPreparePageImages(articles[0]));
       job.pageRead = pageRead?.controller;
       const snapshotStart = nowMs();
@@ -1478,8 +1479,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function hideTransientUi() {
     let changed = false;
     for (const article of state.selectedArticles) {
-      const composer = xShotReplyComposer(article, xShotPostBox(article));
-      if (composer && hideForCapture(composer)) changed = true;
+      for (const composer of xShotReplyComposers(article, xShotPostBox(article))) {
+        if (hideForCapture(composer)) changed = true;
+      }
     }
     if (xShotHideProfilePreviews(document, state.hiddenTransient)) changed = true;
     for (const overlay of document.querySelectorAll('#immersive-translate-popup, [data-testid="toast"]')) {

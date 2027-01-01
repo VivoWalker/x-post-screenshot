@@ -24,7 +24,7 @@
   const TRANSIENT_EXCLUDE = '#x-shot-toast, .x-shot-selection-box, #immersive-translate-popup, [data-testid*="hovercard" i], [data-sonner-toaster], [data-sonner-toast], [role="tooltip"], [role="dialog"], .x-shot-transient-hidden, .x-shot-original-media-hidden';
   const SKIP_TAGS = new Set([
     "SCRIPT", "STYLE", "LINK", "META", "BASE", "NOSCRIPT",
-    "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "AUDIO"
+    "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "AUDIO", "TEXTAREA"
   ]);
   const SVG_DEF_TAGS = new Set([
     "defs", "linearGradient", "radialGradient", "stop", "clipPath", "mask", "pattern", "symbol", "filter"
@@ -354,9 +354,10 @@
     return src;
   }
 
-  function quoteFrame(root) {
+  function quoteFrame(root, composers) {
     const article = root.closest("article");
-    const inCard = (node) => node.parentElement?.closest("article") === article;
+    const inCard = (node) => node.parentElement?.closest("article") === article &&
+      !composers.some(row => row.contains(node));
     const marked = Array.from(root.querySelectorAll(QUOTE_FRAME)).find(inCard);
     if (marked) return marked;
     return Array.from(root.querySelectorAll('[role="link"]')).find((node) => inCard(node) &&
@@ -1450,8 +1451,9 @@
 
   // The reply avatar and separator can live outside the form, even before
   // X mounts the editor. Drop the whole branch below the detail footer.
-  function replyBranches(article, box, composer) {
-    const excluded = new Set(composer ? [composer] : []);
+  function replyBranches(article, box, composers) {
+    const excluded = new Set(composers);
+    const [composer] = composers;
     const outsidePost = `${QUOTE_FRAME}, ${BODY}, ${TRANSLATION}, [role="dialog"]`;
     const own = node => (node.closest("article") || article) === article && !node.closest(outsidePost);
     const avatars = [...box.querySelectorAll(`${AVATAR}, ${PROFILE_IMAGE}`)].filter(own);
@@ -1487,7 +1489,7 @@
     return excluded;
   }
 
-  function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article), options = {}, galleries = null) {
+  function captureCardRender(article, embeddedQuoteFrame, composers = findReplyComposers(article), options = {}, galleries = null) {
     const cardBox = resolvePostBox(article);
     if (!cardBox) return null;
     const background = xShotReadPostBackground(cardBox);
@@ -1499,13 +1501,13 @@
       ? new Set(xShotEngagementBars(article)) : null;
     if (options.galleryLayout !== "original") {
       for (const link of article.querySelectorAll('a[href*="/photo/1"]')) {
-        if (composer?.contains(link) || link.closest(HIDDEN) || horizontalScroller(link, article)) continue;
+        if (composers.some(row => row.contains(link)) || link.closest(HIDDEN) || horizontalScroller(link, article)) continue;
         const items = xShotLargePhotoGrid(link);
         if (items) (galleries ??= new Map()).set(largePhotoGridTarget(link), items);
       }
     }
     const reflowTargets = galleries ? [...galleries.keys()] : [];
-    const replies = replyBranches(article, cardBox, composer);
+    const replies = replyBranches(article, cardBox, composers);
     reflowTargets.push(...replies);
     if (engagementBars) {
       for (const bar of engagementBars) {
@@ -1551,6 +1553,9 @@
 
         const upperTag = node.tagName.toUpperCase();
         if (replies.has(node) || SKIP_TAGS.has(upperTag) || engagementBars?.has(node)) return null;
+        // Editable values are never part of a published post. Keep poll controls.
+        if (node.isContentEditable ||
+            (upperTag === "INPUT" && node.type !== "radio" && node.type !== "checkbox")) return null;
         if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
         const gallery = galleries?.get(node);
         if (gallery) return carouselGallerySpec(gallery, internStyle, options.galleryLayout);
@@ -1670,7 +1675,6 @@
             if (node.hasAttribute("max")) attrs.max = String(node.max);
           } else if (upperTag === "INPUT") {
             if (node.checked) attrs.checked = "";
-            if (node.value) attrs.value = node.value;
             if (node.disabled) attrs.disabled = "";
           }
         }
@@ -1740,8 +1744,8 @@
     };
   }
 
-  function findReplyComposer(article) {
-    return typeof xShotReplyComposer === "function" ? xShotReplyComposer(article, resolvePostBox(article)) : null;
+  function findReplyComposers(article) {
+    return typeof xShotReplyComposers === "function" ? xShotReplyComposers(article, resolvePostBox(article)) : [];
   }
 
   function hasPostContent(post, hasLinkPreview) {
@@ -1752,12 +1756,12 @@
     const article = root.closest("article");
     const content = !frame && typeof xShotPostContent === "function" ? xShotPostContent(root) : root;
     const owner = content.closest("article");
-    const embedded = quoteFrame(content);
-    const composer = frame ? null : findReplyComposer(article);
+    const composers = frame ? [] : findReplyComposers(article);
+    const embedded = quoteFrame(content, composers);
     const own = (selector) => Array.from(content.querySelectorAll(selector)).filter((node) =>
-      node.closest("article") === owner && !embedded?.contains(node) && !composer?.contains(node));
+      node.closest("article") === owner && !embedded?.contains(node) && !composers.some(row => row.contains(node)));
     const ownDeep = (selector) => deepQueryAll(content, selector).filter((node) =>
-      composedClosest(node, "article") === owner && !composedContains(embedded, node) && !composedContains(composer, node));
+      composedClosest(node, "article") === owner && !composedContains(embedded, node) && !composers.some(row => composedContains(row, node)));
     const bodies = own(BODY).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     const body = bodies.find((node) => !node.closest(TRANSLATION));
     const translation = own(TRANSLATION).find((node) => !node.closest(HIDDEN) && node.getClientRects().length);
@@ -1805,7 +1809,7 @@
       const replacements = mountedGalleryReplacements(card);
       // Incomplete work-tab trees are discarded and re-read by xShotLoadPost.
       if (!options.workPostId || !post.needsLoad) {
-        post.render = captureCardRender(article || root, embedded, composer, options, replacements);
+        post.render = captureCardRender(article || root, embedded, composers, options, replacements);
       }
     }
     return card;
@@ -1847,13 +1851,16 @@
   // img.src/crossOrigin (doing that would reload the user's timeline).
   function xShotPreparePageImages(article) {
     const candidates = new Map();
-    const composer = findReplyComposer(article);
+    const composers = findReplyComposers(article);
     for (const img of article.querySelectorAll("img")) {
-      if (composer?.contains(img)) continue;
+      if (composers.some(row => row.contains(img)) || img.closest(TRANSIENT_EXCLUDE)) continue;
       const src = img.currentSrc;
       if (!img.complete || img.naturalWidth < 2 || img.naturalHeight < 2 ||
           !/^https:\/\/pbs\.twimg\.com\/(?:media|profile_images)\//.test(src) ||
-          img.closest(HIDDEN) || !img.getClientRects().length) continue;
+          img.closest(HIDDEN) || !img.getClientRects().length ||
+          img.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) continue;
+      const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
       candidates.set(src, img);
       if (candidates.size === 5) break;
     }

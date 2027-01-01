@@ -107,6 +107,31 @@ class PostSnapshotSmoke(unittest.TestCase):
         self.assertNotIn("Unsent draft", str(post["render"]))
         self.assertEqual(post["images"], [])
 
+    def test_snapshot_and_media_scan_exclude_remounted_and_hidden_reply_drafts(self):
+        self.page.set_content(f"""<article id="post">
+          <a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Published</div>
+          <form><textarea>Old draft</textarea></form>
+          <form><div role="textbox" contenteditable="plaintext-only">New draft</div>
+            <div data-testid="tweetPhoto"><img src="{PHOTO}draft"></div>
+            <div data-testid="quoteTweet"><div data-testid="tweetText">Quoted draft</div></div>
+          </form>
+          <form hidden><div role="textbox" contenteditable>Hidden draft</div>
+            <img src="{PHOTO}hidden-draft"></form>
+          <input type="text" value="Private draft">
+          <input type="radio" checked>
+        </article>""")
+        before = self.page.locator("#post").inner_html()
+        post = self.snapshot()
+        self.assertEqual(post["text"], "Published")
+        self.assertEqual(post["images"], [])
+        self.assertIsNone(post["quote"])
+        self.assertNotIn("draft", str(post))
+        self.assertIn("checked", str(post["render"]))
+        self.assertEqual(self.page.locator("#post").evaluate(
+            'post => xShotPostMediaElements(post, "img").length'), 0)
+        self.assertEqual(self.page.locator("#post").inner_html(), before)
+
     def test_xds_repost_reads_inner_post_without_losing_social_row_or_expanding_quotes(self):
         self.page.set_content(f'''<main><li><div role="article" data-href="/author/status/42">
           <article id="post" role="none">
