@@ -13,6 +13,8 @@ globalThis.xShotRenderPostSnapshot = (() => {
   const FONT_CACHE_NAME = "x-shot-fonts-v1";
   const MAX_FONT_CACHE_ENTRIES = 48;
   const fontRuleCache = new Map();
+  const now = () => (typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+  const roundMs = (ms) => Math.round(Math.max(0, ms) * 10) / 10;
   const MEDIA_PATH = /^https:\/\/pbs\.twimg\.com\/(?:media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//;
   const METRIC_LABELS = new Map([
     ["reply", "回复"], ["repost", "转发"], ["like", "喜欢"], ["view", "浏览"], ["bookmark", "书签"]
@@ -261,7 +263,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
           return;
         }
         activeImageRequests += 1;
-        Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        let task;
+        try {
+          task = Promise.resolve(fn());
+        } catch (error) {
+          task = Promise.reject(error);
+        }
+        task.then(resolve, reject).finally(() => {
           activeImageRequests -= 1;
           drain();
         });
@@ -331,10 +339,12 @@ globalThis.xShotRenderPostSnapshot = (() => {
   async function fetchRasterBlob(url, allowSvg, signal, { forceFresh = false } = {}) {
     const parsed = new URL(url);
     const isAllowed = isAllowedHost(parsed.hostname);
+    const reusable = parsed.hostname === "pbs.twimg.com" && /^\/(media|profile_images)\//.test(parsed.pathname);
     let currentUrl = forceFresh ? (downgradeTwimgSize(url, 1) || url) : url;
     let credentials = "omit";
     let triedCredentials = false;
     let transientRetries = 0;
+    let invalidCachedHeader = false;
 
     const advanceRetry = async () => {
       const waitMs = RETRY_DELAYS[transientRetries++];
@@ -362,7 +372,8 @@ globalThis.xShotRenderPostSnapshot = (() => {
               referrerPolicy: "no-referrer",
               redirect: "manual",
               signal: request.signal,
-              ...((forceFresh || transientRetries > 0) ? { cache: "no-store" } : {})
+              cache: forceFresh || invalidCachedHeader || transientRetries > 0 || triedCredentials ? "no-store" :
+                reusable ? "force-cache" : "default"
             };
             const response = await fetch(currentUrl, fetchInit);
             if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
@@ -373,7 +384,13 @@ globalThis.xShotRenderPostSnapshot = (() => {
               if (!blob.size) return { kind: "empty" };
               const svgAllowed = allowSvg && isTwimgHost(parsed.hostname);
               const bytes = new Uint8Array(await blob.slice(0, 256).arrayBuffer());
-              const mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
+              let mime;
+              try {
+                mime = rasterMime(String.fromCharCode(...bytes), svgAllowed);
+              } catch (error) {
+                if (fetchInit.cache === "force-cache") return { kind: "invalidCachedHeader" };
+                throw error;
+              }
               return { kind: "ok", typedBlob: blob.slice(0, blob.size, mime), mime };
             }
             return { kind: "http", status: response.status };
@@ -391,6 +408,10 @@ globalThis.xShotRenderPostSnapshot = (() => {
 
         if (result.kind === "ok") {
           return { typedBlob: result.typedBlob, mime: result.mime };
+        }
+        if (result.kind === "invalidCachedHeader") {
+          invalidCachedHeader = true;
+          continue;
         }
         if (result.kind === "redirect") {
           throw new Error("已拒绝重定向");
@@ -503,7 +524,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     }
   }
 
-  async function loadFontRule(font, signal) {
+  async function loadFontRule(font, signal, stats) {
     signal.throwIfAborted();
     let parsed;
     try {
@@ -521,7 +542,10 @@ globalThis.xShotRenderPostSnapshot = (() => {
     const unicodeRange = sanitizeCssToken(font.unicodeRange);
     const cacheKey = `${parsed.href}|${family}|${weight}|${style}|${unicodeRange}`;
     const memoryHit = fontRuleCache.get(cacheKey);
-    if (memoryHit) return memoryHit;
+    if (memoryHit) {
+      if (stats) stats.fontCached += 1;
+      return memoryHit;
+    }
 
     const request = new AbortController();
     const abort = () => request.abort(signal.reason);
@@ -542,21 +566,29 @@ globalThis.xShotRenderPostSnapshot = (() => {
       // Validate before persisting. A transient HTML error page must not
       // poison the font cache for every subsequent capture.
       let mime = blob && fontMime(new Uint8Array(await blob.slice(0, 16).arrayBuffer()));
-      if (!mime) {
+      if (mime) {
+        if (stats) stats.fontCached += 1;
+      } else {
         const response = await fetch(parsed.href, {
-          credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", signal: request.signal
+          credentials: "omit", referrerPolicy: "no-referrer", redirect: "error", cache: "force-cache", signal: request.signal
         });
         if (!response.ok) return "";
         blob = await response.blob();
         mime = fontMime(new Uint8Array(await blob.slice(0, 16).arrayBuffer()));
         if (!mime) return "";
-        if (cache) {
-          try {
-            await cache.put(parsed.href, new Response(blob, { headers: { "Content-Type": mime } }));
-            const keys = await cache.keys();
-            const excess = keys.length - MAX_FONT_CACHE_ENTRIES;
-            if (excess > 0) await Promise.all(keys.slice(0, excess).map(key => cache.delete(key)));
-          } catch { /* Font rendering works even if persistent storage is unavailable. */ }
+        if (cache && typeof Response === "function") {
+          const entryCache = cache;
+          const entryHref = parsed.href;
+          const entryBlob = blob;
+          const entryMime = mime;
+          void (async () => {
+            try {
+              await entryCache.put(entryHref, new Response(entryBlob, { headers: { "Content-Type": entryMime } }));
+              const keys = await entryCache.keys();
+              const excess = keys.length - MAX_FONT_CACHE_ENTRIES;
+              if (excess > 0) await Promise.all(keys.slice(0, excess).map(key => entryCache.delete(key)));
+            } catch { /* Font rendering works even if persistent storage is unavailable. */ }
+          })();
         }
       }
       const dataUrl = await blobDataUrl(blob.slice(0, blob.size, mime), request.signal);
@@ -811,19 +843,24 @@ globalThis.xShotRenderPostSnapshot = (() => {
       }
     }
 
+    // Start visible images before CSS decorations or font fetches occupy request slots.
+    const rootJob = buildDomTree(render.root, prefix, context, { post, extraClasses }, true);
     const fonts = (render.fonts || []).map((font) => {
       const key = `${font.family}|${font.weight}|${font.style}|${font.src}`;
       if (!context.fontJobs.has(key)) {
-        context.fontJobs.set(key, loadFontRule(font, context.signal));
+        const started = now();
+        const fontJob = loadFontRule(font, context.signal, context.stats).finally(() => {
+          if (context.stats) context.stats.fontsMs = Math.max(context.stats.fontsMs, now() - started);
+        });
+        context.fontJobs.set(key, fontJob);
       }
       return context.fontJobs.get(key);
     });
 
-    // CSS images, SVG definitions, fonts and normal images are independent.
-    const [rewrittenStyles, defs, rootEl] = await Promise.all([
+    const [rootEl, rewrittenStyles, defs] = await Promise.all([
+      rootJob,
       Promise.all((render.styles || []).map((css) => rewriteCssText(css, context.load, context.signal, prefix))),
       Promise.all((render.defs || []).map((spec) => buildDomTree(spec, prefix, context, null))),
-      buildDomTree(render.root, prefix, context, { post, extraClasses }, true),
       Promise.all(fonts)
     ]);
     context.defs.push(...defs.filter(Boolean));
@@ -871,6 +908,8 @@ globalThis.xShotRenderPostSnapshot = (() => {
     const outerBg = snapshot.cardPadding
       ? (sheetDark ? "rgb(13, 17, 21)" : "rgb(238, 242, 245)")
       : background;
+    const assetsStart = now();
+    const stats = { fontsMs: 0, fontCached: 0 };
     const context = {
       load,
       signal,
@@ -880,7 +919,8 @@ globalThis.xShotRenderPostSnapshot = (() => {
         "#xshot *::-webkit-scrollbar{display:none!important;}"
       ],
       defs: [],
-      fontJobs: new Map()
+      fontJobs: new Map(),
+      stats
     };
     if (snapshot.cardPadding) {
       context.cssRules.push(
@@ -913,6 +953,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
     if (!cardNodes.length) throw new Error("没有可截图的帖子内容");
 
     const loadedFonts = (await Promise.all(context.fontJobs.values())).filter(Boolean);
+    const assetsMs = roundMs(now() - assetsStart);
     const sheet = document.createElement("main");
     sheet.id = "xshot";
     const styleEl = document.createElement("style");
@@ -938,6 +979,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
       sheet.append(...cardNodes);
     }
 
+    const measureStart = now();
     let tempFontStyle = null;
     try {
       if (loadedFonts.length && document.head) {
@@ -958,7 +1000,18 @@ globalThis.xShotRenderPostSnapshot = (() => {
         await Promise.all(pending.map(image => loadImage(null, signal, image)));
       }
       const logical = measure(sheet);
-      return { sheet, logical, background: outerBg };
+      return {
+        sheet,
+        logical,
+        background: outerBg,
+        timings: {
+          assetsMs,
+          fontsMs: roundMs(stats.fontsMs),
+          measureMs: roundMs(now() - measureStart),
+          fontCount: context.fontJobs.size,
+          fontCached: stats.fontCached
+        }
+      };
     } finally {
       tempFontStyle?.remove();
     }
@@ -1027,15 +1080,39 @@ globalThis.xShotRenderPostSnapshot = (() => {
     const work = new AbortController();
     const abort = () => work.abort(signal.reason);
     signal?.addEventListener("abort", abort, { once: true });
+    const renderStart = now();
     let canvas;
     try {
       const images = new Map();
+      let imageCount = 0;
+      let slowestImageMs = 0;
+      let reusedImages = 0;
+      const readRaster = async (src, allowSvg, needDimensions) => {
+        const cached = snapshot.pageImages?.[src];
+        if (typeof cached === "string" && cached.startsWith("data:image/") &&
+            /^https:\/\/pbs\.twimg\.com\/(?:media|profile_images)\//.test(src)) {
+          try {
+            const raster = await loadRaster(cached, work.signal, false, needDimensions);
+            reusedImages++;
+            return raster;
+          } catch {
+            work.signal.throwIfAborted();
+          }
+        }
+        return loadRaster(src, work.signal, allowSvg, needDimensions);
+      };
       const load = (src, allowSvg = false, needDimensions = true) => {
         const key = `${allowSvg ? "1" : "0"}:${src}`;
         if (!images.has(key)) {
+          imageCount += 1;
           // Per-render deduplication must not retain an entire long thread.
           if (images.size >= MAX_IMAGE_CACHE_ENTRIES) images.delete(images.keys().next().value);
-          images.set(key, loadRaster(src, work.signal, allowSvg, needDimensions));
+          // Requests overlap. Track the longest wait (including retries and decode)
+          // without retaining URLs or adding concurrent durations together.
+          const started = now();
+          images.set(key, readRaster(src, allowSvg, needDimensions).finally(() => {
+            slowestImageMs = Math.max(slowestImageMs, now() - started);
+          }));
         }
         return images.get(key);
       };
@@ -1044,21 +1121,33 @@ globalThis.xShotRenderPostSnapshot = (() => {
       let sheet;
       let logical;
       let canvasBg = null;
+      let stageTimings;
 
       if (useFaithful) {
         const rendered = await renderFaithfulPosts(snapshot, load, work.signal);
         sheet = rendered.sheet;
         logical = rendered.logical;
         canvasBg = rendered.background;
+        stageTimings = rendered.timings;
       } else {
+        const assetsStart = now();
         const posts = await Promise.all(snapshot.posts.map((post) =>
           buildPost(post, load, work.signal, false, { hideMetrics: Boolean(snapshot.hideMetrics) })
         ));
+        const assetsMs = roundMs(now() - assetsStart);
         work.signal.throwIfAborted();
+        const measureStart = now();
         sheet = node("main", "x-shot-share-sheet");
         sheet.dataset.theme = snapshot.theme === "dark" ? "dark" : "light";
         sheet.append(node("style", "", STYLE), ...posts);
         logical = measure(sheet);
+        stageTimings = {
+          assetsMs,
+          fontsMs: 0,
+          measureMs: roundMs(now() - measureStart),
+          fontCount: 0,
+          fontCached: 0
+        };
       }
 
       const baseScale = Math.min(3, Math.max(1, Number(snapshot.dpr) || OUTPUT_SCALE));
@@ -1069,6 +1158,7 @@ globalThis.xShotRenderPostSnapshot = (() => {
       const width = Math.max(1, Math.floor(logical.width * scale));
       const height = Math.max(1, Math.floor(logical.height * scale));
       images.clear();
+      const svgStart = now();
       const image = await loadSheetImage(sheet, logical, width, height, work.signal);
 
       canvas = document.createElement("canvas");
@@ -1081,22 +1171,34 @@ globalThis.xShotRenderPostSnapshot = (() => {
         context.fillRect(0, 0, width, height);
       }
       context.drawImage(image, 0, 0);
+      const svgMs = roundMs(now() - svgStart);
+      const encodeStart = now();
       const mimeType = formatOptions.mimeType || "image/png";
       const quality = formatOptions.quality;
-      const encode = (type, q) => encodeImage
-        ? encodeImage(canvas, work.signal, { mimeType: type, quality: q })
-        : new Promise((resolve) => canvas.toBlob(resolve, type, q));
-      const blob = await encode(mimeType, quality);
-      work.signal.throwIfAborted();
-      if (!blob?.size) throw new Error("PNG 编码失败");
-      let downloadBlob;
-      const extraFormat = formatOptions.extraFormat;
-      if (extraFormat?.mimeType && extraFormat.mimeType !== mimeType) {
-        downloadBlob = await encode(extraFormat.mimeType, extraFormat.quality);
+      const encode = async (type, q) => {
+        const blob = await (encodeImage
+          ? encodeImage(canvas, work.signal, { mimeType: type, quality: q })
+          : new Promise((resolve) => canvas.toBlob(resolve, type, q)));
         work.signal.throwIfAborted();
-        if (!downloadBlob?.size) throw new Error("图片编码失败");
-      }
-      return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled: scale < baseScale };
+        if (!blob?.size) throw new Error(type === "image/png" ? "PNG 编码失败" : "图片编码失败");
+        // Canvas may silently substitute PNG for an unsupported output type.
+        if (blob.type !== type) throw new Error("浏览器不支持所选图片格式，请改用 PNG");
+        return blob;
+      };
+      const blob = await encode(mimeType, quality);
+      const extraFormat = formatOptions.extraFormat;
+      const downloadBlob = extraFormat?.mimeType && extraFormat.mimeType !== mimeType
+        ? await encode(extraFormat.mimeType, extraFormat.quality) : null;
+      const encodeMs = roundMs(now() - encodeStart);
+      const timings = {
+        ...stageTimings,
+        svgMs,
+        encodeMs,
+        totalMs: roundMs(now() - renderStart),
+        slowestImageMs: roundMs(slowestImageMs),
+        imageCount, reusedImages
+      };
+      return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled: scale < baseScale, timings };
     } finally {
       work.abort();
       signal?.removeEventListener("abort", abort);

@@ -527,6 +527,12 @@ test("deferred clipboard fallback surfaces persistent click-to-copy button on fo
 
   // Queue job 2 while job 1 is still active -> must NOT fire a second concurrent clipboard.write!
   messageHandler({ type: "X_SHOT_ENTER", backgroundPng: true, outputAction: "copy" }, {}, () => {});
+  // A late notice from job 1 must leave job 2's selection controls usable.
+  messageHandler({ type: "X_SHOT_NOTICE", kind: "progress", text: "正在生成上一张截图" }, {}, () => {});
+  const hud = doc.getElementById("x-shot-toast");
+  assert.equal(hud.dataset.kind, "selection");
+  assert.ok(hud.querySelector(".x-shot-hud-chip"));
+  assert.match(hud.textContent, /正在生成上一张截图/);
   for (const fn of [...(docListeners.get("click") || [])]) fn(clickEvt);
   assert.equal(sentIds.length, 2, `sentIds=${JSON.stringify(sentIds)} toast=${doc.getElementById("x-shot-toast")?.textContent}`);
   assert.equal(clipboardCalls, 1);

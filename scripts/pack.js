@@ -6,7 +6,8 @@ const { execFileSync } = require("node:child_process");
 
 const root = path.resolve(__dirname, "..");
 const distDir = path.join(root, "dist");
-const checkOnly = process.argv.includes("--check");
+const ZIP_DATE = 0x21; // 1980-01-01, the earliest representable DOS date.
+const KEY_FILE = /\.(pem|key|p12|pfx|p8)$/i;
 
 const CHROME_FILES = [
   "manifest.json",
@@ -66,7 +67,7 @@ function createZipBuffer(entries) {
     local.writeUInt16LE(0x0800, 6);
     local.writeUInt16LE(method, 8);
     local.writeUInt16LE(0, 10);
-    local.writeUInt16LE(0, 12);
+    local.writeUInt16LE(ZIP_DATE, 12);
     local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(payload.length, 18);
     local.writeUInt32LE(raw.length, 22);
@@ -81,7 +82,7 @@ function createZipBuffer(entries) {
     central.writeUInt16LE(0x0800, 8);
     central.writeUInt16LE(method, 10);
     central.writeUInt16LE(0, 12);
-    central.writeUInt16LE(0, 14);
+    central.writeUInt16LE(ZIP_DATE, 14);
     central.writeUInt32LE(crc, 16);
     central.writeUInt32LE(payload.length, 20);
     central.writeUInt32LE(raw.length, 24);
@@ -141,8 +142,14 @@ function extensionIdFromCrxId(crxId) {
   return id;
 }
 
-function createCrx3Buffer(zipBuffer, privateKeyPem) {
-  const privateKey = crypto.createPrivateKey(privateKeyPem);
+function signingKey(value) {
+  const key = value instanceof crypto.KeyObject ? value : crypto.createPrivateKey(value);
+  if (key.asymmetricKeyType !== "rsa") throw new Error("CRX3 签名需要 RSA 私钥");
+  return key;
+}
+
+function createCrx3Buffer(zipBuffer, signingKeyInput) {
+  const privateKey = signingKey(signingKeyInput);
   const publicKeyDer = crypto.createPublicKey(privateKey).export({ type: "spki", format: "der" });
   const crxId = crxIdFromPublicKey(publicKeyDer);
   const signedHeaderData = protoBytes(1, crxId);
@@ -177,9 +184,14 @@ function createCrx3Buffer(zipBuffer, privateKeyPem) {
   };
 }
 
-function loadOrCreateSigningKey(keyPath) {
+function loadOrCreateSigningKey(keyPath, explicit) {
   if (keyPath && fs.existsSync(keyPath)) {
-    return fs.readFileSync(keyPath, "utf8");
+    return signingKey(fs.readFileSync(keyPath));
+  }
+  if (explicit) throw new Error("找不到指定的签名私钥，请检查 --key 路径");
+  if (keyPath && fs.existsSync(path.dirname(keyPath)) &&
+      fs.readdirSync(path.dirname(keyPath)).some(name => /^x-post-screenshot-chrome-v.*\.crx$/i.test(name))) {
+    throw new Error("已有 CRX 但找不到原签名私钥，请用 --key 指定备份，避免更换扩展 ID");
   }
   const { privateKey } = crypto.generateKeyPairSync("rsa", {
     modulusLength: 2048,
@@ -188,9 +200,9 @@ function loadOrCreateSigningKey(keyPath) {
   });
   if (keyPath) {
     fs.mkdirSync(path.dirname(keyPath), { recursive: true });
-    fs.writeFileSync(keyPath, privateKey, { mode: 0o600 });
+    fs.writeFileSync(keyPath, privateKey, { mode: 0o600, flag: "wx" });
   }
-  return privateKey;
+  return signingKey(privateKey);
 }
 
 function collectFiles(dir, base = dir) {
@@ -200,10 +212,32 @@ function collectFiles(dir, base = dir) {
     if (entry.isDirectory()) out.push(...collectFiles(full, base));
     else out.push({ name: path.relative(base, full).replace(/\\/g, "/"), data: fs.readFileSync(full) });
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+  return out.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
-function packAll(outDir = distDir, { keyPath = null, writeFiles = !checkOnly } = {}) {
+function checkSigningPaths(keyPath, buildDirs, outputs) {
+  // Never clear a previous build containing a key, even if --key was omitted.
+  for (const dir of buildDirs) {
+    if (!fs.existsSync(dir)) continue;
+    if (fs.readdirSync(dir, { recursive: true }).some(name => KEY_FILE.test(name))) {
+      throw new Error("构建目录中含有密钥文件，请先移出并备份");
+    }
+  }
+  if (!keyPath || !fs.existsSync(keyPath)) return;
+  const key = fs.realpathSync(keyPath);
+  for (const dir of buildDirs) {
+    if (!fs.existsSync(dir)) continue;
+    const relative = path.relative(fs.realpathSync(dir), key);
+    if (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+      throw new Error("签名私钥不能保存在构建目录中");
+    }
+  }
+  if (outputs.some(file => fs.existsSync(file) && fs.realpathSync(file) === key)) {
+    throw new Error("发行文件与签名私钥路径冲突");
+  }
+}
+
+function packAll(outDir = distDir, { keyPath = null, writeFiles = true } = {}) {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
   const version = require("../package.json").version;
   // Reserve 1.0.0 for the stable update. Only explicitly mapped RCs may diverge.
@@ -216,6 +250,13 @@ function packAll(outDir = distDir, { keyPath = null, writeFiles = !checkOnly } =
   }
   const chromeDir = path.join(outDir, "chrome");
   const firefoxDir = path.join(outDir, "firefox");
+  const chromeZip = path.join(outDir, `x-post-screenshot-chrome-v${version}.zip`);
+  const chromeCrx = path.join(outDir, `x-post-screenshot-chrome-v${version}.crx`);
+  const firefoxZip = path.join(outDir, `x-post-screenshot-firefox-v${version}.zip`);
+  const checksums = path.join(outDir, "SHA256SUMS");
+  const resolvedKeyPath = keyPath || (writeFiles ? path.join(outDir, "x-post-screenshot.pem") : null);
+  checkSigningPaths(resolvedKeyPath, [chromeDir, firefoxDir], [chromeZip, chromeCrx, firefoxZip, checksums]);
+  const privateKey = loadOrCreateSigningKey(resolvedKeyPath, keyPath != null);
 
   fs.rmSync(chromeDir, { recursive: true, force: true });
   fs.mkdirSync(chromeDir, { recursive: true });
@@ -237,24 +278,22 @@ function packAll(outDir = distDir, { keyPath = null, writeFiles = !checkOnly } =
     throw new Error("Firefox 清单版本不匹配");
   }
   for (const { name, data } of [...chromeEntries, ...firefoxEntries]) {
-    if (/\.(pem|key|p12|pfx|p8)$/i.test(name) || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(data.toString("latin1"))) {
+    if (KEY_FILE.test(name) || /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(data.toString("latin1"))) {
       throw new Error("发行包中检测到私钥或密钥文件");
     }
   }
   const chromeZipBuf = createZipBuffer(chromeEntries);
   const firefoxZipBuf = createZipBuffer(firefoxEntries);
 
-  const resolvedKeyPath = keyPath || (writeFiles ? path.join(outDir, "x-post-screenshot.pem") : null);
-  const privateKeyPem = loadOrCreateSigningKey(resolvedKeyPath);
-  const { crxBuffer: chromeCrxBuf, extensionId } = createCrx3Buffer(chromeZipBuf, privateKeyPem);
+  const { crxBuffer: chromeCrxBuf, extensionId } = createCrx3Buffer(chromeZipBuf, privateKey);
 
-  const chromeZip = path.join(outDir, `x-post-screenshot-chrome-v${version}.zip`);
-  const chromeCrx = path.join(outDir, `x-post-screenshot-chrome-v${version}.crx`);
-  const firefoxZip = path.join(outDir, `x-post-screenshot-firefox-v${version}.zip`);
   if (writeFiles) {
-    fs.writeFileSync(chromeZip, chromeZipBuf);
-    fs.writeFileSync(chromeCrx, chromeCrxBuf);
-    fs.writeFileSync(firefoxZip, firefoxZipBuf);
+    const artifacts = [[chromeZip, chromeZipBuf], [chromeCrx, chromeCrxBuf], [firefoxZip, firefoxZipBuf]];
+    const sums = artifacts.map(([file, bytes]) => {
+      fs.writeFileSync(file, bytes);
+      return crypto.createHash("sha256").update(bytes).digest("hex") + "  " + path.basename(file);
+    });
+    fs.writeFileSync(checksums, sums.join("\n") + "\n");
   }
   return {
     version,
@@ -263,6 +302,7 @@ function packAll(outDir = distDir, { keyPath = null, writeFiles = !checkOnly } =
     chromeZip,
     chromeCrx,
     firefoxZip,
+    checksums,
     chromeEntries,
     firefoxEntries,
     chromeZipBuf,
@@ -273,8 +313,11 @@ function packAll(outDir = distDir, { keyPath = null, writeFiles = !checkOnly } =
 
 if (require.main === module) {
   const os = require("node:os");
-  const keyArgIdx = process.argv.indexOf("--key");
-  const explicitKey = keyArgIdx >= 0 ? path.resolve(process.argv[keyArgIdx + 1]) : null;
+  const { values } = require("node:util").parseArgs({
+    options: { key: { type: "string" }, check: { type: "boolean" } }
+  });
+  const checkOnly = values.check;
+  const explicitKey = values.key === undefined ? null : path.resolve(values.key);
   const targetDir = checkOnly ? fs.mkdtempSync(path.join(os.tmpdir(), "x-shot-pack-check-")) : distDir;
   try {
     const result = packAll(targetDir, { keyPath: explicitKey, writeFiles: !checkOnly });
@@ -284,6 +327,7 @@ if (require.main === module) {
       process.stdout.write(`Chrome ZIP：${result.chromeZip} (${result.chromeZipBuf.length} B)\n`);
       process.stdout.write(`Chrome CRX3：${result.chromeCrx} (${result.chromeCrxBuf.length} B，ID: ${result.extensionId})\n`);
       process.stdout.write(`Firefox ZIP：${result.firefoxZip} (${result.firefoxZipBuf.length} B)\n`);
+      process.stdout.write(`SHA-256 校验和：${result.checksums}\n`);
     }
   } finally {
     if (checkOnly) fs.rmSync(targetDir, { recursive: true, force: true });

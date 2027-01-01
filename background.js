@@ -8,6 +8,17 @@ const offscreenPool = {
   closing: null
 };
 
+chrome.permissions?.onRemoved?.addListener(({ permissions = [] }) => {
+  if (!permissions.includes("downloads") && !permissions.includes("tabCapture")) return;
+  // A later download grant for static images must not re-enable recording.
+  if (activeCapture?.usedMedia) cancelCapture("录制权限已撤销，视频录制已取消");
+  void Promise.allSettled([
+    chrome.storage.local.set({ mp4Enabled: false }),
+    chrome.storage.local.remove(PENDING_PERMISSION_KEY),
+    chrome.storage.session?.remove(PENDING_PERMISSION_KEY)
+  ]);
+});
+
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.url !== chrome.runtime.getURL("offscreen.html") || !activeCapture ||
       message?.jobId !== activeCapture.id) return;
@@ -23,12 +34,18 @@ installCaptureController(async (job, selection, snapshot) => {
   const downloadFormat = ["png", "webp", "jpeg"].includes(selection?.downloadFormat) ? selection.downloadFormat : "png";
 
   if (snapshot) {
+    const workerStart = nowMs();
+    const completeStart = nowMs();
     const complete = await completePostSnapshot(job, selection, snapshot);
+    const completeMs = roundMs(nowMs() - completeStart);
     const result = await startOffscreenRender(job, {
       snapshot: complete, outputAction: action, downloadFormat
     }, 90000);
+    const blobStart = nowMs();
     const blob = await job.step(() => fetch(result.blobUrl).then((response) => response.blob()));
     if (!blob.size) throw new Error("后台截图未生成有效的图片");
+    const blobMs = roundMs(nowMs() - blobStart);
+    const deliverStart = nowMs();
     await deliverPngOutput(job, {
       blob,
       blobUrl: result.blobUrl,
@@ -37,6 +54,22 @@ installCaptureController(async (job, selection, snapshot) => {
       selection,
       snapshot: complete
     });
+    const deliverMs = roundMs(nowMs() - deliverStart);
+    job.timings = {
+      completeMs,
+      queueMs: job.queueMs || 0,
+      needsWorkTab: job.workTabCount > 0,
+      workTabCount: job.workTabCount || 0,
+      offscreenMs: result.offscreenMs,
+      offscreenCold: result.offscreenCold,
+      renderIpcMs: result.renderIpcMs,
+      render: result.timings || null,
+      blobMs,
+      deliverMs,
+      workerTotalMs: roundMs(nowMs() - workerStart)
+    };
+    globalThis.__xShotLastTimings = job.timings;
+    console.debug?.("[x-shot] background png", job.timings);
     return;
   }
 
@@ -141,7 +174,7 @@ installCaptureController(async (job, selection, snapshot) => {
   if (canReuse && await bounded(hasOffscreenDocument(), 3000)) {
     offscreenPool.reusable = true;
     await bounded(
-      chrome.runtime.sendMessage({ target: "offscreen", type: "X_SHOT_RELEASE" }).catch(() => {}),
+      chrome.runtime.sendMessage({ target: "offscreen", type: "X_SHOT_RELEASE", jobId: job.id }).catch(() => {}),
       1500
     );
     scheduleOffscreenIdleClose();
@@ -196,22 +229,19 @@ async function deliverPngOutput(job, {
     return ensureDataUrl();
   };
 
-  let deferredCopy = false;
+  let copyResult;
   if (wantsCopy) {
     if (blobUrl || resolvedBlob) {
       const copyBlob = await ensureBlob();
       if (!(await tryWorkerClipboard(job, copyBlob))) {
         if (!job.independent) await ensureSelectedTab(job);
-        if (job.copyInPage) {
-          const copyResult = await copyPngThroughPage(job, copyBlob);
-          deferredCopy = Boolean(copyResult?.deferredCopy);
-        } else {
-          await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
-        }
+        copyResult = job.copyInPage
+          ? await copyPngThroughPage(job, copyBlob)
+          : await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
       }
     } else {
       await ensureSelectedTab(job);
-      await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
+      copyResult = await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
     }
   }
 
@@ -239,9 +269,9 @@ async function deliverPngOutput(job, {
     }
   }
 
-  if (deferredCopy && !wantsDownload) return;
+  if (copyResult?.deferredCopy && !wantsDownload) return;
   await notifyPngReady(job.tabId, result, {
-    ...(deferredCopy ? { deferredJobId: job.id } : {}),
+    ...(copyResult?.deferredCopy ? { deferredJobId: job.id } : {}),
     wantsCopy,
     wantsDownload,
     filename: savedPath,
@@ -319,29 +349,41 @@ async function startOffscreenRender(job, fields, ms) {
     if (!result) throw new Error("Offscreen message channel closed without a response");
     return requireSuccess(result);
   });
+  const ensureStart = nowMs();
   let { reused } = await ensureOffscreenDocument(job, ["BLOBS"]);
+  let offscreenMs = nowMs() - ensureStart;
+  let offscreenCold = !reused;
   const coldRetryDelays = [80, 200];
   let coldRetries = 0;
   let recreatedFromReuse = false;
   while (true) {
+    const renderIpcStart = nowMs();
     try {
-      return await sendRender();
+      const renderResult = await sendRender();
+      const renderIpcMs = roundMs(nowMs() - renderIpcStart);
+      return { ...renderResult, offscreenMs: roundMs(offscreenMs), offscreenCold, renderIpcMs };
     } catch (error) {
       job.controller.signal.throwIfAborted();
       const disconnected = isOffscreenDisconnectError(error);
       const message = error?.message || "";
       if (!recreatedFromReuse && ((reused && disconnected) || /截图任务冲突|任务等待超时/.test(message))) {
         recreatedFromReuse = true;
+        offscreenCold = true;
+        const recreateStart = nowMs();
         await closeOffscreenDocument();
         ({ reused } = await ensureOffscreenDocument(job, ["BLOBS"]));
+        offscreenMs += nowMs() - recreateStart;
         continue;
       }
       if (!reused && disconnected && coldRetries < coldRetryDelays.length) {
         const waitMs = coldRetryDelays[coldRetries++];
+        const retryStart = nowMs();
         await job.step(() => delay(waitMs));
         if (!(await job.step(() => hasOffscreenDocument()))) {
           ({ reused } = await ensureOffscreenDocument(job, ["BLOBS"]));
+          offscreenCold = true;
         }
+        offscreenMs += nowMs() - retryStart;
         continue;
       }
       throw error;

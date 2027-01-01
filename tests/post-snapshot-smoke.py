@@ -91,6 +91,81 @@ class PostSnapshotSmoke(unittest.TestCase):
                          ['50', 'Quoted', 'Quote text', [{'src': PHOTO + 'quote', 'alt': 'quote photo', 'slot': 'photo/1'}]])
         self.assertFalse(post['needsLoad'])
 
+    def test_xds_repost_excludes_inner_reply_composer(self):
+        self.page.set_content(f"""<main><li><div role="article" data-href="/author/status/42">
+          <article id="post" role="none">
+            <div id="row-social">Other reposted</div>
+            <article role="none">
+              <a href="/author/status/42" id="row-time">4小时</a>
+              <div data-slot="post-text">Published</div>
+              <form><div role="textbox" contenteditable="true">Unsent draft</div>
+                <div data-testid="tweetPhoto"><img src="{PHOTO}draft"></div></form>
+            </article>
+          </article></div></li></main>""")
+        post = self.snapshot()
+        self.assertEqual(post["text"], "Published")
+        self.assertNotIn("Unsent draft", str(post["render"]))
+        self.assertEqual(post["images"], [])
+
+    def test_snapshot_and_media_scan_exclude_remounted_and_hidden_reply_drafts(self):
+        self.page.set_content(f"""<article id="post">
+          <a href="/author/status/42"><time>today</time></a>
+          <div data-testid="tweetText">Published</div>
+          <form><textarea>Old draft</textarea></form>
+          <form><div role="textbox" contenteditable="plaintext-only">New draft</div>
+            <div data-testid="tweetPhoto"><img src="{PHOTO}draft"></div>
+            <div data-testid="quoteTweet"><div data-testid="tweetText">Quoted draft</div></div>
+          </form>
+          <form hidden><div role="textbox" contenteditable>Hidden draft</div>
+            <img src="{PHOTO}hidden-draft"></form>
+          <input type="text" value="Private draft">
+          <input type="radio" checked>
+        </article>""")
+        before = self.page.locator("#post").inner_html()
+        post = self.snapshot()
+        self.assertEqual(post["text"], "Published")
+        self.assertEqual(post["images"], [])
+        self.assertIsNone(post["quote"])
+        self.assertNotIn("draft", str(post))
+        self.assertIn("checked", str(post["render"]))
+        self.assertEqual(self.page.locator("#post").evaluate(
+            'post => xShotPostMediaElements(post, "img").length'), 0)
+        self.assertEqual(self.page.locator("#post").inner_html(), before)
+
+    def test_xds_repost_reads_inner_post_without_losing_social_row_or_expanding_quotes(self):
+        self.page.set_content(f'''<main><li><div role="article" data-href="/author/status/42">
+          <article id="post" role="none">
+            <div id="_r_1_-social"><a href="/other">Other reposted</a></div>
+            <article role="none">
+              <div class="x-middot-group"><a href="/author">Author</a><a href="/author">@author</a>
+                <a href="/author/status/42" id="_r_1_-time">4小时</a></div>
+              <div dir="auto" class="whitespace-pre-wrap"><span id="_r_1_-text">✨</span></div>
+              <a href="/author/status/42/photo/1"><img src="{PHOTO}main"></a>
+              <div role="group"><button data-engagement-action="like">1234</button></div>
+            </article>
+          </article></div></li></main>''')
+        post = self.snapshot()
+        self.assertFalse(post['needsLoad'])
+        self.assertEqual([post[k] for k in ('id', 'name', 'handle', 'time', 'text')],
+                         ['42', 'Author', '@author', '4小时', '✨'])
+        self.assertEqual([image['src'] for image in post['images']], [PHOTO + 'main'])
+        self.assertIn('Other reposted', str(post['render']))
+        self.assertEqual(post['metrics'], [{'label': 'like', 'value': '1234'}])
+        hidden = self.page.locator('#post').evaluate('el => xShotReadPost(el, {hideMetrics:true})')
+        self.assertNotIn('1234', str(hidden['render']))
+        self.page.locator('article article').evaluate('''el => el.insertAdjacentHTML('beforeend',
+          `<div data-slot="embedded-tweet-frame" data-href="/quoted/status/51">
+            <article role="none"><div dir="auto" class="whitespace-pre-wrap">Quote</div>
+            <button data-testid="tweet-text-show-more-link">Show more</button></article>
+          </div>`)''')
+        post = self.snapshot()
+        self.assertFalse(post['needsLoad'])
+        self.assertEqual(post['quote']['id'], '51')
+        self.assertTrue(post['quote']['needsLoad'])
+        self.page.locator('article article').first.evaluate('''el => el.insertAdjacentHTML('beforeend',
+          '<button data-testid="tweet-text-show-more-link">Show more</button>')''')
+        self.assertTrue(self.snapshot()['needsLoad'])
+
     def test_reads_redesigned_post_and_keeps_quote_load_status_local(self):
         self.page.set_content(f'''<main><div role="link" data-href="/author/status/42" class="px-horizontal py-vertical">
           <article id="post">

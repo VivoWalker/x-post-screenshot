@@ -168,15 +168,15 @@ class XShotPngStitcher {
   finish(mimeType = "image/png", quality, extraFormat = null) {
     try {
       const { canvas, width, height, scaled } = this.finalizeCanvas();
-      const dataUrl = quality !== undefined ? canvas.toDataURL(mimeType, quality) : canvas.toDataURL(mimeType);
-      if (!dataUrl || dataUrl === "data:,") throw new Error("PNG 编码失败");
-      let downloadDataUrl;
-      if (extraFormat?.mimeType && extraFormat.mimeType !== mimeType) {
-        downloadDataUrl = extraFormat.quality !== undefined
-          ? canvas.toDataURL(extraFormat.mimeType, extraFormat.quality)
-          : canvas.toDataURL(extraFormat.mimeType);
-        if (!downloadDataUrl || downloadDataUrl === "data:,") throw new Error("图片编码失败");
-      }
+      const encode = (type, q) => {
+        const url = q !== undefined ? canvas.toDataURL(type, q) : canvas.toDataURL(type);
+        if (!url || url === "data:,") throw new Error(type === "image/png" ? "PNG 编码失败" : "图片编码失败");
+        if (!url.startsWith(`data:${type};`)) throw new Error("浏览器不支持所选图片格式，请改用 PNG");
+        return url;
+      };
+      const dataUrl = encode(mimeType, quality);
+      const downloadDataUrl = extraFormat?.mimeType && extraFormat.mimeType !== mimeType
+        ? encode(extraFormat.mimeType, extraFormat.quality) : null;
       return { ok: true, dataUrl, ...(downloadDataUrl ? { downloadDataUrl } : {}), width, height, scaled };
     } finally {
       this.abort();
@@ -184,21 +184,24 @@ class XShotPngStitcher {
   }
 
   async finishBlob(encodeImage, { mimeType = "image/png", quality, extraFormat = null } = {}) {
+    const job = this.job;
     try {
       const { canvas, width, height, scaled } = this.finalizeCanvas();
-      const encode = (type, q) => encodeImage
-        ? encodeImage(canvas, { mimeType: type, quality: q })
-        : new Promise((resolve) => canvas.toBlob(resolve, type, q));
+      const encode = async (type, q) => {
+        const blob = await (encodeImage
+          ? encodeImage(canvas, { mimeType: type, quality: q })
+          : new Promise((resolve) => canvas.toBlob(resolve, type, q)));
+        if (this.job !== job) throw new Error("截图任务已取消");
+        if (!blob?.size) throw new Error(type === "image/png" ? "PNG 编码失败" : "图片编码失败");
+        if (blob.type !== type) throw new Error("浏览器不支持所选图片格式，请改用 PNG");
+        return blob;
+      };
       const blob = await encode(mimeType, quality);
-      if (!blob?.size) throw new Error("PNG 编码失败");
-      let downloadBlob;
-      if (extraFormat?.mimeType && extraFormat.mimeType !== mimeType) {
-        downloadBlob = await encode(extraFormat.mimeType, extraFormat.quality);
-        if (!downloadBlob?.size) throw new Error("图片编码失败");
-      }
+      const downloadBlob = extraFormat?.mimeType && extraFormat.mimeType !== mimeType
+        ? await encode(extraFormat.mimeType, extraFormat.quality) : null;
       return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled };
     } finally {
-      this.abort();
+      if (this.job === job) this.abort();
     }
   }
 

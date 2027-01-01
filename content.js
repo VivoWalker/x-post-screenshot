@@ -95,6 +95,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   ];
   const state = {
     selecting: false,
+    selectionNotice: null,
     captureOptions: null,
     backgroundJobs: new Map(),
     bgEscapeBound: false,
@@ -170,7 +171,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
           case "X_SHOT_PREPARE": return prepareCapture(message.selection, Boolean(message.stillOnly), signal);
           case "X_SHOT_SCROLL": return scrollAndSettle(message.y, signal);
           case "X_SHOT_VERIFY": return verifyPosition(message.position);
-          case "X_SHOT_COPY": return copyImageToClipboard(message.dataUrl, signal);
+          case "X_SHOT_COPY": return copyImageToClipboard(message.dataUrl, job);
           case "X_SHOT_VIDEO_POSITION": return positionVideo(message.capture, signal);
           case "X_SHOT_VIDEO_PLAY": return playVideo(signal);
           case "X_SHOT_VIDEO_MARKERS": return readCalibrationMarkers();
@@ -222,7 +223,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function exitSelection() {
+    clearPageWarmup();
     state.selecting = false;
+    state.selectionNotice = null;
     state.selectionObserver.disconnect();
     cancelAnimationFrame(state.selectionFrame);
     state.selectionFrame = 0;
@@ -252,6 +255,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
 
   function toggleBackgroundMode() {
     if (typeof xShotReadPost !== "function") return;
+    clearPageWarmup();
     state.captureOptions = { ...state.captureOptions, backgroundPng: !state.captureOptions?.backgroundPng };
     showSelectionHint();
   }
@@ -274,6 +278,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   }
 
   function toggleMultiSelect() {
+    clearPageWarmup();
     state.multiSelect = !state.multiSelect;
     if (!state.multiSelect) clearPicks();
     showSelectionHint();
@@ -361,7 +366,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       }
     }));
 
-    showToast(hud, "selection");
+    if (state.selectionNotice) hud.appendChild(state.selectionNotice);
+    showToast(hud, "selection", { copyJob: state.selectionNotice?.dataset.copyJob });
   }
 
   function postColumn(article) {
@@ -372,7 +378,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function postSelectionRect(article) {
     const box = xShotPostBox(article);
     const rect = box.getBoundingClientRect();
-    const composer = xShotReplyComposer(article, box);
+    const [composer] = xShotReplyComposers(article, box);
     let composerRect = composer?.getBoundingClientRect();
     if (composer && !composerRect.height) {
       // A display:contents wrapper has no box, but its reply controls still occupy space.
@@ -492,12 +498,37 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     });
   }
 
+  function clearPageWarmup() {
+    const warm = state.pageWarmup;
+    if (!warm) return;
+    clearTimeout(warm.timer);
+    warm.read?.controller.abort();
+    state.pageWarmup = null;
+  }
+
+  function schedulePageWarmup(article) {
+    if (!state.captureOptions?.backgroundPng || state.multiSelect || state.backgroundJobs.size ||
+        typeof xShotPreparePageImages !== "function") article = null;
+    if (state.pageWarmup?.article === article) return;
+    clearPageWarmup();
+    if (!article) return;
+    const warm = { article };
+    state.pageWarmup = warm;
+    warm.timer = setTimeout(() => {
+      if (!article.isConnected || document.hidden || state.pageWarmup !== warm) return;
+      warm.read = xShotPreparePageImages(article);
+      warm.timer = setTimeout(clearPageWarmup, 15000);
+    }, 100);
+  }
+
   function scheduleSelectionPaint() {
     if (!state.selecting || state.selectionFrame) return;
     state.selectionFrame = requestAnimationFrame(() => {
       state.selectionFrame = 0;
       refreshPicks();
-      positionBox(state.hoverBox, state.pointer && articleAtPoint(state.pointer.x, state.pointer.y));
+      const article = state.pointer && articleAtPoint(state.pointer.x, state.pointer.y);
+      positionBox(state.hoverBox, article);
+      schedulePageWarmup(article);
     });
   }
 
@@ -637,11 +668,16 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       finally { clearTimeout(deadline); job.checking = false; }
     }, 5000);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    const failed = (reason) => {
+      if (job.cancelled) return;
+      if (state.pendingClipboard?.jobId === job.id) showPendingCopy(`下载失败：${reason}`);
+      else showToast(`截图失败：${reason}`, "error");
+    };
     runtime.sendMessage({ type: "X_SHOT_SELECTION", jobId: job.id, selection: configuredSelection })
       .then((result) => {
-        if (!result?.ok) showToast(`截图失败：${result?.error || "后台没有返回结果"}`, "error");
+        if (!result?.ok) failed(result?.error || "后台没有返回结果");
       })
-      .catch((error) => showToast(`截图失败：${error?.message || String(error)}`, "error"))
+      .catch((error) => failed(error?.message || String(error)))
       .finally(() => restorePage(job));
   }
 
@@ -697,7 +733,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const activeIds = Array.from(state.backgroundJobs.keys());
     for (const job of state.backgroundJobs.values()) {
       job.cancelled = true;
+      job.pageRead?.abort();
       job.clipboard?.reject?.(new Error("已取消"));
+      if (state.pendingClipboard?.jobId === job.id) clearPendingClipboard();
     }
     if (activeIds.length) {
       runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: activeIds[0], cancelQueued: true }).catch(() => {});
@@ -721,14 +759,22 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     document.removeEventListener("keydown", onBackgroundKeyDown, true);
   }
 
+  const nowMs = () => (typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+  const roundMs = (ms) => Math.round(Math.max(0, ms) * 10) / 10;
+
   async function startBackgroundCapture(selection) {
     const articles = state.selectedArticles.slice();
     state.selectedArticles = [];
+    const warm = state.pageWarmup;
+    const canReadImages = !selection.multi && articles.length === 1 && !state.backgroundJobs.size;
+    const preloaded = canReadImages && warm?.article === articles[0] && warm?.read;
+    if (preloaded) warm.read = null; // Transfer ownership from the hover box to the job.
     exitSelection();
     const job = { id: crypto.randomUUID(), clipboard: null, cancelled: false, articles };
     state.backgroundJobs.set(job.id, job);
     bindBackgroundEscape();
     try {
+      const totalStart = nowMs();
       if (typeof xShotReadPosts !== "function") throw new Error("后台截图组件未加载，请刷新 X 页面后重试");
       // Only pre-arm clipboard write when this is the sole active background job
       // so queued captures never race concurrent navigator.clipboard.write calls.
@@ -748,6 +794,10 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       const scaleOption = Number(selection.exportScale);
       const dpr = [1, 2, 3].includes(scaleOption)
         ? scaleOption : Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+      const pageRead = preloaded || (canReadImages &&
+        typeof xShotPreparePageImages === "function" && xShotPreparePageImages(articles[0]));
+      job.pageRead = pageRead?.controller;
+      const snapshotStart = nowMs();
       const snapshot = {
         theme: xShotReadPostTheme(),
         multi: Boolean(selection.multi),
@@ -757,10 +807,40 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         dpr,
         posts: snapshotPosts(articles, selection)
       };
+      const snapshotMs = roundMs(nowMs() - snapshotStart);
+      const pageStart = nowMs();
+      if (pageRead) {
+        state.pendingPageRead = pageRead.take();
+        try {
+          const { images, direct } = await state.pendingPageRead;
+          snapshot.pageImages = images;
+          job.directImages = direct;
+        } finally {
+          state.pendingPageRead = null;
+        }
+      } else if (state.pendingPageRead) {
+        // A later selection must not jump ahead of the first in the worker queue.
+        await state.pendingPageRead;
+      }
+      if (job.cancelled) return;
+      const pageReadMs = roundMs(nowMs() - pageStart);
+      const roundTripStart = nowMs();
       const result = await runtime.sendMessage({
         type: "X_SHOT_SELECTION", jobId: job.id, selection, snapshot, copyInPage: Boolean(job.clipboard)
       });
+      const roundTripMs = roundMs(nowMs() - roundTripStart);
       if (!result?.ok && !job.cancelled) throw new Error(result?.error || "后台没有返回结果");
+      if (!job.cancelled) {
+        const timings = {
+          snapshotMs,
+          pageReadMs, preloaded: Boolean(preloaded), directImages: job.directImages || 0,
+          roundTripMs,
+          totalMs: roundMs(nowMs() - totalStart),
+          ...(result?.timings || {})
+        };
+        globalThis.__xShotLastTimings = timings;
+        console.debug?.("[x-shot] background png", JSON.stringify(timings));
+      }
     } catch (error) {
       if (!job.cancelled) {
         if (state.pendingClipboard?.jobId === job.id) {
@@ -786,14 +866,19 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
         );
       }
     } finally {
+      job.pageRead?.abort();
       job.clipboard?.reject?.(new Error("后台截图已结束"));
       state.backgroundJobs.delete(job.id);
       unbindBackgroundEscapeIfIdle();
     }
   }
 
+  function canCopyPng() {
+    return typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function";
+  }
+
   function prepareBackgroundClipboard() {
-    if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") return null;
+    if (!canCopyPng()) return { parts: [] };
     let resolve;
     let reject;
     const png = new Promise((ready, cancel) => {
@@ -802,9 +887,15 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     });
     png.catch(() => {});
     // Start while the clicked tab has focus. Chromium accepts the PNG later.
-    const written = navigator.clipboard.write([new ClipboardItem({ "image/png": png })])
-      .then(() => ({ ok: true }), (error) => ({ ok: false, error: error.message }));
-    return { parts: [], resolve, reject, written };
+    try {
+      const written = navigator.clipboard.write([new ClipboardItem({ "image/png": png })])
+        .then(() => true, () => false);
+      return { parts: [], resolve, reject, written };
+    } catch (error) {
+      // Some browsers refuse promise-valued ClipboardItems synchronously.
+      reject(error);
+      return { parts: [] };
+    }
   }
 
   function clearPendingClipboard() {
@@ -828,29 +919,31 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     timer?.unref?.();
     state.pendingClipboard = { blob, timer, jobId };
     window.addEventListener("pagehide", clearPendingClipboard, { once: true });
-    showPendingCopy("截图已生成，请点击复制到剪贴板");
+    showPendingCopy(canCopyPng() ? "截图已生成，请点击复制到剪贴板" : "无法使用剪贴板，可手动下载截图");
   }
 
   function showPendingCopy(text) {
-    const jobId = state.pendingClipboard.jobId;
+    const { jobId, manualCopyFailed } = state.pendingClipboard;
+    const save = manualCopyFailed || !canCopyPng();
     showToast(text, "info", {
       copyJob: jobId,
       persist: true,
       action: {
-        label: "点此复制",
+        label: save ? "下载 PNG" : "点此复制",
         onClick: async () => {
           const pending = state.pendingClipboard;
           if (pending?.jobId !== jobId) return;
           try {
-            if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") {
-              throw new Error("当前浏览器不支持写入 PNG 剪贴板");
-            }
-            await navigator.clipboard.write([new ClipboardItem({ "image/png": pending.blob })]);
+            if (save) downloadPageBlob(pending.blob, "x-post.png");
+            else await navigator.clipboard.write([new ClipboardItem({ "image/png": pending.blob })]);
             if (state.pendingClipboard !== pending) return;
             clearPendingClipboard();
-            showToast("已复制到剪贴板", "success");
+            if (save) showToast("已发起 PNG 下载", "info");
+            else showToast("已复制到剪贴板", "success");
           } catch (error) {
-            if (state.pendingClipboard === pending) showPendingCopy(`复制失败：${error?.message || String(error)}`);
+            if (state.pendingClipboard !== pending) return;
+            if (!save) pending.manualCopyFailed = true;
+            showPendingCopy(save ? `下载失败：${error?.message || String(error)}` : "仍无法复制，可手动下载截图");
           }
         }
       }
@@ -874,31 +967,46 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const blob = new Blob(clipboard.parts, { type: "image/png" });
     clipboard.parts.length = 0;
 
-    let writeResult = { ok: false };
     if (typeof clipboard.resolve === "function") {
       clipboard.resolve(blob);
-      writeResult = (await clipboard.written) || { ok: false };
-      if (writeResult.ok) return { ok: true };
+      if (await clipboard.written) return { ok: true };
     }
+    return copyOrDeferPng(job, blob);
+  }
 
+  function requireOutputJob(jobId) {
+    const job = state.backgroundJobs.get(jobId) || state.job;
+    if (!job || job.id !== jobId || job.cancelled) throw new Error("截图任务已结束");
+    return job;
+  }
+
+  async function copyOrDeferPng(job, blob) {
+    // A user may have pressed Esc while a previous clipboard write was pending.
+    requireOutputJob(job.id);
+    if (!blob.size) throw new Error("截图为空，请重试");
     const hasFocus = typeof document.hasFocus !== "function" || document.hasFocus();
-    if (hasFocus && typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function") {
+    if (hasFocus && canCopyPng()) {
       try {
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
         return { ok: true };
-      } catch (error) {
-        writeResult = { ok: false, error: error?.message || String(error) };
+      } catch {
+        requireOutputJob(job.id);
       }
     }
-
-    if (job.cancelled || state.backgroundJobs.get(job.id) !== job) throw new Error("截图已取消");
     offerDeferredClipboardCopy(blob, job.id);
-    return { ok: true, deferredCopy: true, error: writeResult.error };
+    return { ok: true, deferredCopy: true };
   }
 
-  async function triggerPageDownload({ dataUrl, filename = "x-post.png" }) {
+  async function triggerPageDownload({ jobId, dataUrl, filename = "x-post.png" }) {
+    requireOutputJob(jobId);
     const response = await fetch(dataUrl);
     const blob = await response.blob();
+    requireOutputJob(jobId);
+    return downloadPageBlob(blob, filename);
+  }
+
+  function downloadPageBlob(blob, filename) {
+    if (!blob.size) throw new Error("下载图片为空，请重试");
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -987,6 +1095,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function cancelPageJob() {
     const job = state.job;
     if (!job) return;
+    job.cancelled = true;
+    if (state.pendingClipboard?.jobId === job.id) clearPendingClipboard();
     restorePage(job);
     runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: job.id }).catch(() => {});
   }
@@ -1067,6 +1177,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     await waitForImages(false, signal);
     hideTransientUi();
     await animationFrames(2, signal);
+    // The first frame may skip X_SHOT_SCROLL. Recheck the painted viewport
+    // for newly mounted photos and reply controls before measuring the crop.
+    const hid = hideTransientUi();
+    const waited = await waitForImages(true, signal);
+    if (hid || waited) await animationFrames(2, signal);
     signal.throwIfAborted();
 
     state.bounds = captureBounds();
@@ -1141,19 +1256,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     };
   }
 
-  async function copyImageToClipboard(dataUrl, signal) {
-    try {
-      if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
-        throw new Error("当前浏览器不支持写入 PNG 剪贴板，请更新浏览器");
-      }
-      const blob = await fetch(dataUrl).then((response) => response.blob());
-      signal.throwIfAborted();
-      if (!document.hasFocus()) throw new Error("X 标签页当前没有获得焦点");
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: error?.message || String(error) };
-    }
+  async function copyImageToClipboard(dataUrl, job) {
+    const response = await fetch(dataUrl, { signal: job.controller.signal });
+    return copyOrDeferPng(job, await response.blob());
   }
 
   function restorePage(job) {
@@ -1379,8 +1484,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function hideTransientUi() {
     let changed = false;
     for (const article of state.selectedArticles) {
-      const composer = xShotReplyComposer(article, xShotPostBox(article));
-      if (composer && hideForCapture(composer)) changed = true;
+      for (const composer of xShotReplyComposers(article, xShotPostBox(article))) {
+        if (hideForCapture(composer)) changed = true;
+      }
     }
     if (xShotHideProfilePreviews(document, state.hiddenTransient)) changed = true;
     for (const overlay of document.querySelectorAll('#immersive-translate-popup, [data-testid="toast"]')) {
@@ -1600,7 +1706,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       if (!mediaBlock.querySelector("video")) mediaBlock.classList.add("x-shot-original-media-hidden");
       mediaBlock.insertAdjacentElement("afterend", gallery);
       state.expandedMedia.push({ original: mediaBlock, gallery });
-      await waitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal);
+      await xShotWaitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal, { requireLoaded: true });
       signal.throwIfAborted();
       if (layout !== "original" && items.length >= 2) {
         const measured = xShotMeasuredGalleryItems(gallery, items);
@@ -1714,13 +1820,13 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     // originals never contribute to either the layout or the current frame.
     const images = state.selectedArticles.flatMap((article) => xShotDeepQueryAll(article, "img"))
       .filter((image) => {
-        const rect = image.getBoundingClientRect();
         if (!image.getClientRects().length) return false;
         if (!visibleOnly && image.loading !== "lazy") return true;
-        return rect.bottom >= 0 && rect.top < window.innerHeight &&
-          rect.right >= 0 && rect.left < window.innerWidth;
+        const rect = image.getBoundingClientRect();
+        return rect.bottom > 0 && rect.top < window.innerHeight &&
+          rect.right > 0 && rect.left < window.innerWidth;
       });
-    const waitedLoad = await waitForImageElements(images, 1500, signal);
+    const waitedLoad = await xShotWaitForImageElements(images, 1500, signal, { requireLoaded: true, ignoreHidden: true });
     const waitedDecode = visibleOnly ? await decodeReadyImages(images, 350, signal) : false;
     return waitedLoad || waitedDecode;
   }
@@ -1752,10 +1858,6 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
     signal.throwIfAborted();
     return performance.now() - started > 8;
-  }
-
-  async function waitForImageElements(images, timeout, signal) {
-    return xShotWaitForImageElements(images, timeout, signal, { requireLoaded: true });
   }
 
   function animationFrames(count, signal) {
@@ -1979,6 +2081,29 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function showToast(content, kind = "info", { action, persist = false, copyJob = "" } = {}) {
     const toast = ensureToast();
     toast.dataset.copyJob = copyJob;
+    // A previous capture can finish while the user is picking the next post.
+    // Update only the notice so a pointer-down on a HUD button survives.
+    const hud = state.selecting && kind !== "selection" && toast.querySelector(".x-shot-hud");
+    if (hud) {
+      if (!state.selectionNotice) {
+        state.selectionNotice = document.createElement("span");
+        state.selectionNotice.className = "x-shot-hud-notice";
+        hud.appendChild(state.selectionNotice);
+      }
+      const notice = state.selectionNotice;
+      notice.dataset.copyJob = copyJob;
+      notice.textContent = content;
+      if (action) {
+        notice.appendChild(makeHudChip(action.label, "", {
+          className: "x-shot-toast-action",
+          onClick: () => {
+            if (!copyJob) exitSelection();
+            action.onClick();
+          }
+        }));
+      }
+      return;
+    }
     const changedKind = toast.dataset.kind !== kind;
     toast.dataset.kind = kind;
 

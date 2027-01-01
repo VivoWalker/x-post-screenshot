@@ -5,12 +5,16 @@ on:
     branches: ["main", "master"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-and-pack:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - name: Run unit tests
@@ -18,7 +22,17 @@ jobs:
       - name: Build Firefox package
         run: npm run build:firefox
       - name: Verify Chrome & Firefox release archives
-        run: npm run pack:check
+        run: |
+          npm run pack:check
+          npm run pack
+          version=$(node -p "require('./package.json').version")
+          cd dist
+          sha256sum -c SHA256SUMS
+          for browser in chrome firefox; do
+            archive="x-post-screenshot-$browser-v$version.zip"
+            unzip -tq "$archive"
+            unzip -p "$archive" manifest.json | cmp - "$browser/manifest.json"
+          done
 
   firefox-tests:
     runs-on: ubuntu-latest
@@ -27,11 +41,11 @@ jobs:
       XSHOT_BROWSER: firefox
       XSHOT_EXTENSION_ROOT: dist/firefox
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Build and temporarily install the Firefox extension
@@ -51,11 +65,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install Playwright
@@ -79,7 +93,7 @@ jobs:
           python tests/post-snapshot-smoke.py
           python tests/post-render-smoke.py
           python tests/browser_smoke.py
-      - name: Load the packaged extension and verify downloaded and copied PNGs
+      - name: Load the packaged extension and verify clipboard PNGs and image downloads
         env:
           XSHOT_TEST_CLIPBOARD: "1"
         run: python tests/extension_smoke.py

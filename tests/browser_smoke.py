@@ -73,6 +73,7 @@ class BrowserSmoke(unittest.TestCase):
 
     def setUp(self):
         self.ctx = self.browser.new_context()
+        self.addCleanup(self.ctx.close)
         self.page = self.ctx.new_page()
         self.page.route("https://x.com/**", lambda r: r.fulfill(content_type="text/html", body=PAGE))
         self.page.goto("https://x.com/b/status/2")
@@ -90,8 +91,9 @@ class BrowserSmoke(unittest.TestCase):
           window.request = (type, extra = {}) => respond({type, jobId: selection.jobId, ...extra});
         }""")
 
-    def tearDown(self):
-        self.ctx.close()
+    def stall_request(self, route):
+        # Keep the request pending for the test, then release it before ctx.close.
+        self.addCleanup(route.abort)
 
     def script(self, name):
         if name in ("content.js", "post-snapshot.js"):
@@ -236,7 +238,7 @@ class BrowserSmoke(unittest.TestCase):
         self.page.evaluate("Object.defineProperty(document, 'hidden', {value:true, configurable:true})")
         self.script("post-snapshot.js")
         self.script("content.js")
-        self.page.route("https://pbs.twimg.com/**", lambda route: None)
+        self.page.route("https://pbs.twimg.com/**", self.stall_request)
         self.page.evaluate("""() => {
           window.scrollTo(0, 420);
           reply.innerHTML = '<a href="/b/status/2"><time>today</time></a>' +
@@ -299,6 +301,222 @@ class BrowserSmoke(unittest.TestCase):
         expect(self.page.locator("#x-shot-toast")).to_contain_text("刷新 X 页面", timeout=1500)
         self.assertTrue(self.page.evaluate("typeof selection === 'undefined'"))
         self.assertFalse(self.page.evaluate("document.documentElement.classList.contains('x-shot-selecting')"))
+
+    def test_cancel_stops_pending_page_download_and_rejects_old_job(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.downloads = [];
+          HTMLAnchorElement.prototype.click = function () { downloads.push(this.download); };
+        }""")
+        for background in (True, False):
+            with self.subTest(background=background):
+                self.page.evaluate("""backgroundPng => respond({
+                  type:'X_SHOT_ENTER', backgroundPng, outputAction:'download'
+                })""", background)
+                self.page.locator("#parent").click()
+                self.page.evaluate("""() => {
+                  window.fetch = () => new Promise(resolve => {
+                    window.release = () => resolve(new Response(new Blob(["photo"], {type:"image/png"})));
+                  });
+                  window.delivery = request("X_SHOT_DOWNLOAD", {dataUrl:"data:image/png;base64,AQID"});
+                }""")
+                self.page.keyboard.press("Escape")
+                result = self.page.evaluate("() => { release(); return delivery; }")
+                self.page.evaluate("complete({ok:false, error:'截图已取消'})")
+                self.assertFalse(result["ok"])
+                self.assertEqual(self.page.evaluate("downloads"), [])
+                expect(self.page.locator("#x-shot-toast")).to_have_text("已取消")
+                stale = self.page.evaluate("""async () => {
+                  window.fetch = async () => new Response("old");
+                  return request("X_SHOT_DOWNLOAD", {dataUrl:"data:image/png;base64,AQID"});
+                }""")
+                self.assertFalse(stale["ok"])
+                self.assertEqual(self.page.evaluate("downloads"), [])
+
+    def test_escape_during_clipboard_write_never_starts_a_second_write(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.copies = 0;
+          navigator.clipboard.write = () => {
+            if (++copies > 1) return Promise.resolve();
+            return new Promise((_, reject) => { window.deny = () => reject(Error("denied")); });
+          };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#parent").click()
+        self.page.evaluate("""() => {
+          window.delivery = request("X_SHOT_BACKGROUND_PNG_PART", {data:"AQID",last:true});
+        }""")
+        self.page.keyboard.press("Escape")
+        result = self.page.evaluate("() => { deny(); return delivery; }")
+        self.assertEqual(self.page.evaluate("copies"), 1)
+        self.assertFalse(result["ok"])
+        expect(self.page.locator("#x-shot-toast")).to_have_text("已取消")
+
+    def test_missing_clipboard_allows_explicit_png_save_without_auto_download(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          Object.defineProperty(navigator, "clipboard", {value:undefined});
+          window.downloads = [];
+          HTMLAnchorElement.prototype.click = function () {
+            downloads.push({name:this.download, bytes:fetch(this.href).then(r => r.arrayBuffer())});
+          };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#parent").click()
+        self.assertTrue(self.page.evaluate("selection.copyInPage"))
+        result = self.page.evaluate("""() => {
+          const data = document.createElement("canvas").toDataURL().split(",")[1];
+          return request("X_SHOT_BACKGROUND_PNG_PART", {data,last:true});
+        }""")
+        self.assertTrue(result["deferredCopy"])
+        self.page.evaluate("complete({ok:true})")
+        self.assertEqual(self.page.evaluate("downloads.length"), 0)
+        self.page.get_by_role("button", name="下载 PNG").click(timeout=2000)
+        self.assertEqual(self.page.evaluate("downloads.length"), 1)
+        self.assertTrue(self.page.evaluate("downloads[0].name.endsWith('.png')"))
+        self.assertEqual(self.page.evaluate("async () => [...new Uint8Array(await downloads[0].bytes,0,8)]"),
+                         [137, 80, 78, 71, 13, 10, 26, 10])
+
+    def test_clipboard_sync_denial_does_not_block_background_snapshot(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          navigator.clipboard.write = () => { throw new DOMException("denied","NotAllowedError"); };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'both'})")
+        self.page.locator("#parent").click()
+        self.assertTrue(self.page.evaluate("!!window.selection?.snapshot"))
+        result = self.page.evaluate("request('X_SHOT_BACKGROUND_PNG_PART',{data:'AQID', last:true})")
+        self.assertTrue(result["deferredCopy"])
+        self.page.get_by_role("button", name="点此复制").click()
+        expect(self.page.locator("#x-shot-toast")).to_contain_text("下载 PNG")
+        self.page.evaluate("""respond({type:"X_SHOT_NOTICE",kind:"info",text:"已发起下载",
+                                      deferredJobId:selection.jobId})""")
+        expect(self.page.locator("#x-shot-toast")).to_contain_text("下载 PNG")
+
+    def test_original_clipboard_denial_can_recover_after_restore(self):
+        self.page.evaluate("""() => {
+          navigator.clipboard.write = async () => { throw Error("denied"); };
+        }""")
+        self.select()
+        result = self.page.evaluate("""() => request('X_SHOT_COPY',{
+          dataUrl:document.createElement('canvas').toDataURL()
+        })""")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["deferredCopy"])
+        self.page.evaluate("request('X_SHOT_RESTORE')")
+        self.page.evaluate("complete({ok:true})")
+        self.page.evaluate("navigator.clipboard.write = async () => {}")
+        self.page.get_by_role("button", name="点此复制").click(timeout=2000)
+        expect(self.page.locator("#x-shot-toast")).to_have_text("已复制到剪贴板")
+
+    def test_background_multiselect_of_one_skips_page_image_reads(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.readCount = 0;
+          window.xShotPreparePageImages = () => { readCount++; return null; };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'download'})")
+        self.page.keyboard.press("Shift")
+        self.page.locator("#parent").click()
+        self.page.keyboard.press("Enter")
+        self.page.wait_for_function("window.selection?.selection.multi")
+        self.assertEqual(self.page.evaluate("selection.selection.ids"), ["1"])
+        self.assertEqual(self.page.evaluate("readCount"), 0)
+
+    def test_stalled_optional_image_does_not_delay_capture_or_discard_ready_images(self):
+        self.page.route("https://pbs.twimg.com/media/**", lambda route: route.fulfill(
+            content_type="image/svg+xml", headers={"Access-Control-Allow-Origin": "*"},
+            body='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>'))
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""async () => {
+          document.getElementById("parent").insertAdjacentHTML("beforeend",
+            '<img crossorigin="anonymous" src="https://pbs.twimg.com/media/ready">' +
+            '<img src="https://pbs.twimg.com/media/slow">');
+          await Promise.all([...document.images].map(img => img.decode()));
+          window.fetch = (src, {signal}) => new Promise((_, reject) => {
+            window.readURL = src;
+            const start = performance.now();
+            signal.addEventListener("abort", () => {
+              window.readMs = performance.now() - start;
+              reject(signal.reason);
+            });
+          });
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'download'})")
+        self.page.locator("#parent").click()
+        self.page.wait_for_function("window.selection")
+        self.assertEqual(self.page.evaluate("readURL"), "https://pbs.twimg.com/media/slow")
+        self.assertLess(self.page.evaluate("readMs"), 1200)
+        self.assertEqual(self.page.evaluate("Object.keys(selection.snapshot.pageImages)"),
+                         ["https://pbs.twimg.com/media/ready"])
+        self.assertIn("https://pbs.twimg.com/media/slow", str(self.page.evaluate("selection.snapshot.posts")))
+        self.page.evaluate("complete({ok:true})")
+
+    def test_background_queue_waits_for_page_images_and_respects_escape(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.sent = [];
+          chrome.runtime.sendMessage = async message => {
+            if (message.type === "X_SHOT_SELECTION") sent.push(message.selection.selectedId);
+            return {ok:true};
+          };
+          window.xShotPreparePageImages = () => {
+            const controller = new AbortController();
+            const ready = new Promise(resolve => {
+              window.finishImages = () => resolve({images:{}, direct:0});
+              controller.signal.addEventListener("abort", finishImages);
+            });
+            window.readSignal = controller.signal;
+            return {take: () => ready, controller};
+          };
+        }""")
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                for target in ("#parent", "#reply"):
+                    self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'download'})")
+                    self.page.locator(target).click()
+                self.assertEqual(self.page.evaluate("sent"), [])
+                if cancel:
+                    self.page.keyboard.press("Escape")
+                    self.assertTrue(self.page.evaluate("readSignal.aborted"))
+                    self.assertEqual(self.page.evaluate("sent"), [])
+                else:
+                    self.page.evaluate("finishImages()")
+                    self.assertEqual(self.page.evaluate("sent"), ["1", "2"])
+
+    def test_background_copy_notice_keeps_next_selection_interactive(self):
+        self.page.evaluate("""() => {
+          window.allowCopy = false;
+          navigator.clipboard.write = async () => {
+            if (!allowCopy) throw new Error('Focus lost');
+          };
+        }""")
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#reply").click()
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        result = self.page.evaluate("""request('X_SHOT_BACKGROUND_PNG_PART', {data:'AQID',last:true})""")
+        self.assertTrue(result["deferredCopy"])
+        hud = self.page.locator("#x-shot-toast[data-kind=selection]")
+        expect(hud).to_contain_text("点此复制")
+        self.page.keyboard.press("d")
+        expect(hud).to_contain_text("复制+下载")
+        self.page.evaluate("window.allowCopy = true")
+        hud.get_by_role("button", name="点此复制").click()
+        expect(hud).to_contain_text("已复制到剪贴板")
+        hud.get_by_role("button", name="隐藏互动").click()
+        self.page.locator("#parent").click()
+        self.assertTrue(self.page.evaluate("selection.selection.hideMetrics"))
+        self.assertEqual(self.page.evaluate("selection.selection.outputAction"), "both")
 
     def test_background_png_can_finish_copy_after_a_tab_switch(self):
         self.ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin="https://x.com")
@@ -442,7 +660,8 @@ class BrowserSmoke(unittest.TestCase):
             '<div id="actions" role="group"><button data-testid="reply">2</button></div>');
           post.insertAdjacentHTML("afterend",
             '<div id="composer"><div class="-mx-horizontal"><div class="border-divider border-t"> </div></div>' +
-            '<div><form><textarea>unsent draft</textarea><button type="button">Reply</button></form></div></div>');
+            '<div><form><textarea>unsent draft</textarea><button type="button">Reply</button></form></div></div>' +
+            '<form id="second"><div role="textbox" contenteditable="plaintext-only">second draft</div></form>');
         }""")
         self.page.locator("#actions").hover(position={"x": 4, "y": 4})
         mark = self.page.locator(".x-shot-hover-box")
@@ -458,12 +677,15 @@ class BrowserSmoke(unittest.TestCase):
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
         self.assertTrue(result["ok"], result)
         self.assertFalse(composer.is_visible())
+        self.assertFalse(self.page.locator("#second").is_visible())
         self.assertTrue(self.page.locator("#actions").is_visible())
         reply = self.page.locator("#reply-card").bounding_box()
         self.assertEqual(result["capture"]["top"] + result["capture"]["height"], reply["y"] + reply["height"])
         self.page.evaluate("complete({ok:true})")
         composer.wait_for(state="visible", timeout=1500)
         self.assertEqual(composer.locator("textarea").input_value(), "unsent draft")
+        expect(self.page.locator("#second")).to_be_visible()
+        expect(self.page.locator("#second")).to_have_text("second draft")
 
     def test_redesigned_multiselect_tracks_replaced_cards_by_permalink(self):
         self.select_redesigned_layout("/home")
@@ -829,18 +1051,70 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.page.evaluate("[scrollY,carousel.scrollLeft]"), [0, 50])
         self.assertFalse(self.page.evaluate("request('X_SHOT_SCROLL',{y:150})")["ok"])
 
+    def test_first_viewport_decodes_images_mounted_during_preparation(self):
+        self.select()
+        outcome = self.page.evaluate("""async () => {
+          const source = document.createElement("canvas").toDataURL();
+          const decoded = [];
+          function install(label, offscreen) {
+            const image = new Image();
+            image.src = source;
+            if (offscreen) image.style.cssText = "position:absolute;top:1800px";
+            image.decode = async () => {
+              await new Promise(resolve => setTimeout(resolve, 25));
+              decoded.push(label);
+            };
+            reply.append(image);
+          }
+          install("visible", false);
+          install("below-fold", true);
+          requestAnimationFrame(() => install("mounted on first paint", false));
+          const prepared = await request("X_SHOT_PREPARE", {selection:selection.selection,stillOnly:true});
+          return {ok:prepared.ok, decoded, scrollY};
+        }""")
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(outcome["scrollY"], 0)
+        self.assertCountEqual(outcome["decoded"], ["visible", "mounted on first paint"])
+        self.page.evaluate("complete({ok:true})")
+
+    def test_initially_transparent_photo_can_finish_loading_before_first_capture(self):
+        self.select()
+        self.page.route("https://images.example/**", self.stall_request)
+        outcome = self.page.evaluate("""async () => {
+          const image = new Image();
+          image.style.opacity = "0";
+          image.onload = () => { image.style.opacity = "1"; };
+          image.src = "https://images.example/placeholder";
+          reply.append(image);
+          setTimeout(() => { image.src = document.createElement("canvas").toDataURL(); }, 180);
+          const prepared = await request("X_SHOT_PREPARE", {selection:selection.selection,stillOnly:true});
+          return {ok:prepared.ok, width:image.naturalWidth, opacity:getComputedStyle(image).opacity};
+        }""")
+        self.assertEqual(outcome, {"ok": True, "width": 300, "opacity": "1"})
+        self.page.evaluate("complete({ok:true})")
+
+    def test_invisible_broken_placeholders_do_not_block_original_capture(self):
+        self.select()
+        self.page.evaluate("""() => {
+          reply.insertAdjacentHTML("beforeend",
+            '<div style="opacity:0"><img src="data:image/png;base64,AA=="></div>' +
+            '<img style="visibility:hidden" src="data:image/png;base64,AA==">');
+        }""")
+        prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(prepared["ok"], prepared)
+        result = self.page.evaluate("request('X_SHOT_SCROLL',{y:80})")
+        self.assertTrue(result["ok"], result)
+        self.page.evaluate("complete({ok:true})")
+
     def test_image_timeout_and_dom_replacement(self):
         self.select()
-        pending = []
-        self.page.route("https://images.example/**", lambda route: pending.append(route))
+        self.page.route("https://images.example/**", self.stall_request)
         self.page.evaluate("""() => {
           const replacement = reply.cloneNode(true); reply.replaceWith(replacement);
           const img=document.createElement('img'); img.src='https://images.example/pending'; replacement.append(img);
         }""")
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection})")
         self.assertIn("未完整加载", result["error"])
-        for route in pending:
-            route.abort()
         self.page.evaluate("request('X_SHOT_RESTORE')")
         self.assertFalse(self.page.evaluate("document.documentElement.classList.contains('x-shot-capturing')"))
 
@@ -1449,7 +1723,10 @@ class BrowserSmoke(unittest.TestCase):
                 result = self.page.evaluate("""async mode => {
                   const toBlob = HTMLCanvasElement.prototype.toBlob;
                   HTMLCanvasElement.prototype.toBlob = () => { throw new Error("Document PNG encoder called"); };
-                  const send = (type, fields) => handleMessage({type, jobId:"png", ...fields});
+                  const downloadFormat = mode === "stitch" ? "jpeg" : "webp";
+                  const send = (type, fields) => handleMessage({
+                    type, jobId:"png", outputAction:"both", downloadFormat, ...fields
+                  });
                   try {
                     let result;
                     if (mode === "stitch") {
@@ -1472,8 +1749,12 @@ class BrowserSmoke(unittest.TestCase):
                     const ctx = new OffscreenCanvas(image.width, image.height).getContext("2d");
                     ctx.drawImage(image, 0, 0);
                     const center = Array.from(ctx.getImageData(image.width >> 1, image.height >> 1, 1, 1).data);
+                    const download = await fetch(result.downloadBlobUrl).then(response => response.blob());
+                    const file = await createImageBitmap(download);
                     const output = {type:blob.type, size:[image.width,image.height],
+                      downloadType:download.type, downloadSize:[file.width,file.height],
                       declared:[result.width,result.height], center};
+                    file.close();
                     image.close();
                     return output;
                   } finally {
@@ -1483,6 +1764,8 @@ class BrowserSmoke(unittest.TestCase):
                 }""", mode)
                 self.assertEqual(result["type"], "image/png")
                 self.assertEqual(result["size"], result["declared"])
+                self.assertEqual(result["downloadType"], "image/jpeg" if mode == "stitch" else "image/webp")
+                self.assertEqual(result["downloadSize"], result["declared"])
                 if mode == "stitch":
                     self.assertEqual(result["size"], [88, 72])
                     self.assertEqual(result["center"], [51, 119, 187, 255])

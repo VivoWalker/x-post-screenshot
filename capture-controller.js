@@ -19,10 +19,13 @@ const X_SHOT_OPTION_KEYS = [
 const MAX_QUEUED_BACKGROUND_JOBS = 10;
 const staleWorkTabCleanup = removeInterruptedWorkTabs().catch(() => {});
 let activeCapture = null;
+let recordingGrantRevision = 0;
 const pendingBackgroundJobs = [];
 const CAPTURE_WINDOW_MS = 1100;
 const captureCallTimes = [];
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const nowMs = () => (typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+const roundMs = (ms) => Math.round(Math.max(0, ms) * 10) / 10;
 
 function captureRateLimit() {
   const reported = extensionApi.tabs?.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND;
@@ -46,9 +49,16 @@ function bounded(promise, ms, signal) {
 }
 
 async function hasOptionalPermission(name) {
-  if (typeof extensionApi.permissions?.contains !== "function") return true;
-  if (extensionApi.runtime?.getManifest?.()?.permissions?.includes(name)) return true;
-  return Boolean(await extensionApi.permissions.contains({ permissions: [name] }));
+  const manifest = extensionApi.runtime?.getManifest?.();
+  if (manifest?.permissions?.includes(name)) return true;
+  if (typeof extensionApi.permissions?.contains !== "function") {
+    return !manifest?.optional_permissions?.includes(name);
+  }
+  try {
+    return Boolean(await extensionApi.permissions.contains({ permissions: [name] }));
+  } catch {
+    return false;
+  }
 }
 
 async function readSelectionOptions(extraKeys = [], defaults = {}) {
@@ -99,9 +109,9 @@ function waitForDownload(id, label = "PNG", signal) {
   const downloads = extensionApi.downloads;
   return new Promise((resolve, reject) => {
     let settled = false;
-    const timeout = setTimeout(() => {
-      cancel(new Error(`${label} 下载超时`));
-    }, 120000);
+    let timeout;
+    const changed = downloads?.onChanged;
+    const erased = downloads?.onErased;
     function cancel(error) {
       if (settled) return;
       finish(error);
@@ -113,7 +123,9 @@ function waitForDownload(id, label = "PNG", signal) {
       settled = true;
       clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);
-      downloads.onChanged.removeListener(onChanged);
+      // Revocation may invalidate the API while an event is being delivered.
+      try { changed?.removeListener(onChanged); } catch { /* permission lost */ }
+      try { erased?.removeListener(onErased); } catch { /* permission lost */ }
       if (error) reject(error); else resolve();
     }
     function onChanged(change) {
@@ -121,9 +133,19 @@ function waitForDownload(id, label = "PNG", signal) {
       if (change.state.current === "complete") finish();
       if (change.state.current === "interrupted") finish(new Error(`${label} 下载中断`));
     }
-    downloads.onChanged.addListener(onChanged);
-    signal?.addEventListener("abort", abort, { once: true });
+    function onErased(erasedId) {
+      if (erasedId === id) finish(new Error(`${label} 下载记录已移除，无法确认下载结果`));
+    }
     if (signal?.aborted) return abort();
+    if (!changed?.addListener) return finish(new Error("下载权限不可用，请检查浏览器下载记录"));
+    try {
+      changed.addListener(onChanged);
+      erased?.addListener(onErased);
+    } catch (error) {
+      return finish(error);
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    timeout = setTimeout(() => cancel(new Error(`${label} 下载超时`)), 120000);
     Promise.resolve().then(() => downloads.search({ id })).then(([item]) => {
       if (!item) return finish(new Error(`找不到 ${label} 下载任务`));
       if (item.state === "complete") finish();
@@ -168,6 +190,12 @@ function installCaptureController(run, cleanup, selectionOptions) {
   }
   extensionApi.action.onClicked.addListener(activate);
   extensionApi.commands.onCommand.addListener((command) => { if (command === "start-capture") activate(); });
+  extensionApi.permissions?.onRemoved?.addListener(({ permissions = [] }) => {
+    if (permissions.includes("tabCapture") || permissions.includes("downloads")) recordingGrantRevision++;
+    if (activeCapture?.downloading && permissions.includes("downloads")) {
+      activeCapture.controller.abort(new Error("下载权限已撤销，请检查浏览器下载记录"));
+    }
+  });
   extensionApi.permissions?.onAdded?.addListener(() => {
     void applyPendingPermissionSetting().catch(() => {});
   });
@@ -221,12 +249,15 @@ function installCaptureController(run, cleanup, selectionOptions) {
         return;
       }
       const ahead = pendingBackgroundJobs.length + 1;
-      pendingBackgroundJobs.push({ tab: sender.tab, message, run, cleanup, respond });
+      pendingBackgroundJobs.push({ tab: sender.tab, message, run, cleanup, respond, queuedAt: nowMs() });
       void notify(sender.tab.id, "progress", `已加入后台队列（前方还有 ${ahead} 条）…`);
       return true;
     }
     captureSelection(sender.tab, message, run, cleanup)
-      .then(() => respond({ ok: true }), (error) => respond({ ok: false, error: readableError(error) }));
+      .then(
+        (timings) => respond({ ok: true, ...(timings ? { timings } : {}) }),
+        (error) => respond({ ok: false, error: readableError(error) })
+      );
     return true;
   });
 }
@@ -235,20 +266,25 @@ function drainBackgroundQueue() {
   if (activeCapture || !pendingBackgroundJobs.length) return;
   const next = pendingBackgroundJobs.shift();
   void notify(next.tab.id, "progress", "正在后台生成截图…");
-  captureSelection(next.tab, next.message, next.run, next.cleanup)
-    .then(() => next.respond({ ok: true }), (error) => next.respond({ ok: false, error: readableError(error) }));
+  captureSelection(next.tab, next.message, next.run, next.cleanup, next.queuedAt)
+    .then(
+      (timings) => next.respond({ ok: true, ...(timings ? { timings } : {}) }),
+      (error) => next.respond({ ok: false, error: readableError(error) })
+    );
 }
 
 function cancelCapture(reason = "标签页或窗口已变化，截图已取消") {
   if (activeCapture && !activeCapture.downloading) activeCapture.controller.abort(new Error(reason));
 }
 
-async function captureSelection(tab, message, run, cleanup) {
+async function captureSelection(tab, message, run, cleanup, queuedAt) {
   if (activeCapture) throw new Error("已有截取任务正在进行");
   const controller = new AbortController();
   const job = {
     id: message.jobId, tabId: tab.id, windowId: tab.windowId, url: tab.url, controller,
     independent: Boolean(message.snapshot),
+    queueMs: queuedAt == null ? 0 : roundMs(nowMs() - queuedAt),
+    workTabCount: 0,
     copyInPage: message.copyInPage === true,
     succeeded: false,
     usedMedia: false,
@@ -270,6 +306,7 @@ async function captureSelection(tab, message, run, cleanup) {
     }
     await run(job, message.selection, message.snapshot);
     job.succeeded = true;
+    return job.timings;
   } finally {
     controller.abort(new Error("截图任务已结束"));
     try {
@@ -427,6 +464,7 @@ async function ensureContentInjected(tabId, { css = true } = {}) {
 }
 
 async function applyPendingPermissionSetting() {
+  const revision = recordingGrantRevision;
   const stores = [extensionApi.storage?.session, extensionApi.storage?.local].filter(
     (store) => typeof store?.get === "function" && typeof store?.remove === "function"
   );
@@ -434,14 +472,15 @@ async function applyPendingPermissionSetting() {
     const record = await store.get(PENDING_PERMISSION_KEY);
     const intent = record?.[PENDING_PERMISSION_KEY];
     if (intent === undefined) continue;
-    if (!intent || typeof intent !== "object" || typeof intent.key !== "string" ||
+    if (intent?.key !== "mp4Enabled" || intent.value !== true ||
         !Number.isFinite(intent.expiresAt) || Date.now() > intent.expiresAt) {
       await store.remove(PENDING_PERMISSION_KEY);
       continue;
     }
-    const needed = Array.isArray(intent.needed) ? intent.needed : [];
-    const checks = await Promise.all(needed.map((name) => hasOptionalPermission(name)));
-    if (!checks.every(Boolean)) continue;
+    const checks = await Promise.all(["tabCapture", "downloads"].map(hasOptionalPermission));
+    // A permission removal may arrive while these asynchronous checks are in flight.
+    if (revision !== recordingGrantRevision) return;
+    if (!checks.every(Boolean) || Date.now() > intent.expiresAt) continue;
     await extensionApi.storage?.local?.set?.({ [intent.key]: intent.value });
     await store.remove(PENDING_PERMISSION_KEY);
   }
@@ -639,7 +678,8 @@ function workPostUrl(url, postId) {
 }
 
 function ownsWorkTab(tab, postId) {
-  return tab && !tab.active && workPostUrl(tab.pendingUrl || tab.url, postId);
+  return tab && !tab.active && workPostUrl(tab.pendingUrl || tab.url, postId) &&
+    (!tab.url || tab.url === "about:blank" || workPostUrl(tab.url, postId));
 }
 
 async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}, source) {
@@ -657,6 +697,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
   rememberPhotos(source?.images);
   await job.step(() => staleWorkTabCleanup);
   await notify(job.tabId, "progress", "正在后台加载帖子内容…");
+  job.controller?.signal.throwIfAborted();
   const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
   const tabs = extensionApi.tabs;
   let workId;
@@ -675,6 +716,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
   try {
     const { id } = await job.step(() => opening);
     workId = id;
+    job.workTabCount = (job.workTabCount || 0) + 1;
     // Once handed to the user, a tab never becomes ours again even if they
     // immediately switch back to the timeline or return to the same URL.
     tabs.onActivated.addListener(activated);

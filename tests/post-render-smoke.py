@@ -74,7 +74,8 @@ class PostRenderSmoke(unittest.TestCase):
             route.fulfill(status=302, headers={"location": "https://outside.test/private",
                                               "Access-Control-Allow-Origin": ORIGIN})
         elif url == PHOTO + "?pending":
-            return
+            # Aborting the renderer's fetch doesn't finish Playwright's route.
+            self.addCleanup(route.abort)
         else:
             route.fulfill(status=404, headers={"Access-Control-Allow-Origin": ORIGIN})
 
@@ -121,6 +122,112 @@ class PostRenderSmoke(unittest.TestCase):
             "scanColors": scan_colors, "scanX": scan_x,
         })
 
+    def test_compact_timestamp_survives_narrow_author_link(self):
+        self.page.set_content("""<style>
+          article {width:300px;font:16px/24px sans-serif}
+          header {display:flex;overflow:hidden}
+          .name {flex:1;min-width:0;overflow:hidden;white-space:nowrap}
+          .date {display:flex;overflow:hidden;max-width:27px;white-space:nowrap}
+          time {display:block;overflow:hidden}
+          time span {display:inline-block;padding-right:16px;background:rgb(17,211,52);color:rgb(17,211,52)}
+        </style><article data-testid="tweet"><header data-testid="User-Name">
+          <a class="name" href="/launch">Launch team with a long name and handle @launch</a>
+          <a class="date" href="/launch/status/42"><time>4小<span>时</span></time></a>
+        </header><div data-testid="tweetText">Body</div></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        snapshot = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+        for scale in (1, 2):
+            result = self.render([snapshot], scan_colors=[(17, 211, 52)], scan_x=0.98, dpr=scale)
+            self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
+
+    def test_compact_timestamp_in_nested_x_author_row(self):
+        # X clips both the handle/time group and its nested flex wrappers.
+        # The renderer may use a wider fallback font than the live timeline.
+        cases = [
+            (320, """<style>
+              article {width:320px;font:16px/24px sans-serif}
+              header,header div,header a {display:flex;min-width:0;overflow:clip visible;white-space:nowrap}
+              .name {flex:1 1 auto}
+              .meta {max-width:143px}
+              .date {flex:none;max-width:39px}
+              time span {display:inline-block;padding-right:16px;background:rgb(17,211,52);color:rgb(17,211,52)}
+            </style><article data-testid="tweet"><header data-testid="User-Name">
+              <a class="name" href="/launch">A long author name that must yield space for the timestamp</a>
+              <div class="meta"><div><a href="/launch">@launch_team</a><span>·</span>
+                <div class="date"><a href="/launch/status/42"><time>12小<span>时</span></time></a></div>
+              </div></div>
+            </header><div data-testid="tweetText">Body</div></article>"""),
+            (240, """<style>
+              article {width:240px;font:16px/24px sans-serif}
+              header,header div,header a {display:flex;min-width:0;overflow:clip visible;white-space:nowrap}
+              .name {flex:1 1 auto}
+              .meta {max-width:143px}
+              .date {flex:none;max-width:39px}
+              time span {display:inline-block;padding-right:16px;background:rgb(17,211,52);color:rgb(17,211,52)}
+            </style><article data-testid="tweet"><header data-testid="User-Name">
+              <div class="name"><div><a href="/launch"><span>A very long author display name that must yield space</span></a></div></div>
+              <div class="meta"><div><a href="/launch"><span>@very_long_launch_team_handle</span></a><span>·</span>
+                <div class="date"><a href="/launch/status/42"><time>12小<span>时</span></time></a></div>
+              </div></div>
+            </header><div data-testid="tweetText">Body</div></article>""")
+        ]
+        for width, html in cases:
+            with self.subTest(width=width):
+                self.page.set_content(html)
+                self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+                snapshot = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+                for scale in (1, 2):
+                    result = self.render([snapshot], scan_colors=[(17, 211, 52)], scan_x=0.98, dpr=scale)
+                    self.assertEqual(result["width"], width * scale)
+                    self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
+
+    def test_compact_timestamp_in_xds_direct_permalink(self):
+        # Live XDS puts the time text directly in a link, after the shrinking
+        # display name. The middot comes from the wrapper's pseudo-element.
+        self.page.set_content("""<style>
+          article {width:320px;font:16px/24px sans-serif}
+          header,.x-middot-group,.name,.name a,.date,.date a {display:flex;white-space:nowrap}
+          .x-middot-group,.name,.name a {min-width:0;max-width:100%}
+          .name a span {overflow:clip;text-overflow:ellipsis;min-width:0}
+          .date {flex-shrink:0;width:fit-content}
+          .date::before {content:"·";margin:0 4px}
+          .date a {max-width:100%;width:fit-content;color:rgb(17,211,52);
+                   background:rgb(17,211,52);padding-right:16px}
+          aside {flex:none;width:32px;background:rgb(51,71,191)}
+        </style><article data-testid="tweet"><header>
+          <div class="x-middot-group"><div class="name">
+            <a href="/launch"><span>Very long display name and username @launch_team</span></a></div>
+            <span class="date"><a id="_r_1o_-time" href="https://x.com/launch/status/42">11分钟</a></span>
+          </div><aside></aside>
+        </header><div data-testid="tweetText">Body</div></article>""")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        snapshot = self.page.locator("article").evaluate("el => xShotReadPost(el)")
+        self.assertEqual(snapshot["time"], "11分钟")
+        for scale in (1, 2):
+            for column, color in ((0.88, (17, 211, 52)), (0.98, (51, 71, 191))):
+                result = self.render([snapshot], scan_colors=[color], scan_x=column, dpr=scale)
+                self.assertEqual(result["width"], 320 * scale)
+                self.assertGreaterEqual(result["spans"][0]["rowWidth"], 15 * scale)
+
+    def test_cold_photo_starts_before_decorations(self):
+        calls = self.page.evaluate("""async ({photo, data}) => {
+          const original = window.fetch;
+          const calls = [];
+          window.fetch = (url, init) => {
+            calls.push([url, init.cache || "default"]);
+            return original(data);
+          };
+          try {
+            const styles = Array.from({length:4}, (_, i) =>
+              'background-image:url("' + photo + '?icon=' + i + '")');
+            const root = {t:"article", c:[{t:"img", m:1, a:{src:photo}}]};
+            await xShotRenderPostSnapshot({posts:[{render:{width:100, styles, root}}]});
+            return calls;
+          } finally { window.fetch = original; }
+        }""", {"photo": PHOTO, "data": image_data(100, [(20, (185, 50, 81))])})
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[0], [PHOTO, "force-cache"])
+
     def test_parallel_card_assets_are_deduplicated_and_keep_order(self):
         colors = [(185, 50, 81), (55, 61, 185), (120, 155, 26), (14, 183, 148), (220, 110, 72)]
         # Hold the first requests until their peers start. Resolve in reverse order.
@@ -130,10 +237,13 @@ class PostRenderSmoke(unittest.TestCase):
           const original = window.fetch;
           let peak = 0;
           let active = 0;
+          let longestHold = 0;
           window.fetch = async (url, options) => {
+            const started = performance.now();
             requests.push(url);
             peak = Math.max(peak, ++active);
             await new Promise(resolve => waiters.push(resolve));
+            longestHold = Math.max(longestHold, performance.now() - started);
             active--;
             return original(photos[Number(url.split("?")[1])] || photos[0], options);
           };
@@ -151,7 +261,7 @@ class PostRenderSmoke(unittest.TestCase):
             const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
             ctx.drawImage(bitmap, 0, 0);
             bitmap.close();
-            return {peak, requests, rows: posts.map((_,i) =>
+            return {peak, requests, longestHold, timings: output.timings, rows: posts.map((_,i) =>
               [...ctx.getImageData(10, i*20+10, 1, 1).data].slice(0,3))};
           } finally {
             window.fetch = original;
@@ -159,8 +269,209 @@ class PostRenderSmoke(unittest.TestCase):
         }""", {"photos": [image_data(100, [(20, c)]) for c in colors], "base": PHOTO})
         self.assertEqual(result["rows"], [list(c) for c in colors])
         self.assertEqual(len(result["requests"]), len(colors) + 1)
+        timings = result["timings"]
+        self.assertEqual(timings["imageCount"], len(result["requests"]))
+        # The longest asset must include the simulated network wait. Allow rounding to 0.1 ms.
+        self.assertGreaterEqual(timings["slowestImageMs"] + 0.1, result["longestHold"])
+        self.assertLessEqual(timings["slowestImageMs"], timings["assetsMs"])
         self.assertGreaterEqual(result["peak"], 3)
         self.assertLess(result["peak"], len(colors) + 1)
+
+    def test_page_image_reuse_and_recovery(self):
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        for cors in ("anonymous", None):
+            with self.subTest(cors=cors):
+                attr = 'crossorigin="anonymous"' if cors else ''
+                self.page.set_content(f'<article><img {attr} src="{PHOTO}"><img {attr} src="{PHOTO}"></article>')
+                self.page.evaluate("Promise.all([...document.images].map(img => img.decode()))")
+                self.requests.clear()
+                stats = self.page.evaluate("""async src => {
+                  const article = document.querySelector("article");
+                  const {images, direct} = await xShotPreparePageImages(article).ready;
+                  const img = {t:"img",m:1,a:{src}};
+                  const posts = [{render:{width:250,styles:[],root:{t:"article",c:[img,img]}}}];
+                  const {timings} = await xShotRenderPostSnapshot({posts,pageImages:images});
+                  return [direct,timings.reusedImages,timings.imageCount];
+                }""", PHOTO)
+                self.assertEqual(stats, [int(bool(cors)), 1, 1])
+                self.assertEqual(self.requests, [] if cors else [PHOTO])
+        self.requests.clear()
+        reused = self.page.evaluate("""async src => {
+          const posts = [{render:{width:250,styles:[],root:{t:"article",c:[{t:"img",m:1,a:{src}}]}}}];
+          const {timings} = await xShotRenderPostSnapshot({posts,pageImages:{[src]:"data:image/png;base64,YmFk"}});
+          return timings.reusedImages;
+        }""", PHOTO)
+        self.assertEqual(reused, 0)
+        self.assertEqual(self.requests, [PHOTO])
+
+    def test_page_image_warmup_excludes_drafts_popups_and_invisible_images(self):
+        self.page.add_script_tag(path=ROOT / "dom-shared.js")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.page.set_content(f"""<article>
+            <form><div role="textbox" contenteditable="plaintext-only">Draft</div><img src="{PHOTO}"></form>
+            <div role="dialog"><img src="{PHOTO}"></div>
+            <div data-testid="HoverCard"><img src="{PHOTO}"></div>
+            <div style="opacity:0"><img src="{PHOTO}"></div>
+            <img style="visibility:hidden" src="{PHOTO}">
+            <img style="width:0" src="{PHOTO}">
+        </article>""")
+        self.page.evaluate("Promise.all([...document.images].map(img => img.decode()))")
+        self.requests.clear()
+        result = self.page.evaluate("""async () => {
+          const read = xShotPreparePageImages(document.querySelector("article"));
+          return read ? await read.ready : null;
+        }""")
+        self.assertIsNone(result)
+        self.assertEqual(self.requests, [])
+
+    def test_page_image_stops_oversized_stream_without_content_length(self):
+        self.page.set_content(f'<article><img src="{PHOTO}"></article>')
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.assertEqual(self.page.evaluate("""async () => {
+          await document.images[0].decode();
+          const original = window.fetch;
+          let cancelled = false;
+          window.fetch = async () => new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(1024 * 1024));
+              controller.enqueue(new Uint8Array(1));
+            },
+            pull(controller) { controller.close(); },
+            cancel() { cancelled = true; }
+          }, {highWaterMark: 0}), {headers: {"Content-Type": "image/png"}});
+          try {
+            const result = await xShotPreparePageImages(document.querySelector("article")).ready;
+            return [result, cancelled];
+          } finally { window.fetch = original; }
+        }"""), [{"images": {}, "direct": 0}, True])
+
+    def test_page_image_preserves_srcset_resolution(self):
+        self.page.set_content(f'<article><img crossorigin="anonymous" srcset="{PHOTO} 2x"></article>')
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        size = self.page.evaluate("""async () => {
+          const img = document.images[0];
+          await img.decode();
+          const {images} = await xShotPreparePageImages(document.querySelector("article")).ready;
+          const copy = new Image();
+          copy.src = images[img.currentSrc];
+          await copy.decode();
+          return [copy.naturalWidth, copy.naturalHeight];
+        }""")
+        self.assertEqual(size, [220, 84])
+
+    def test_page_image_recovers_from_invalid_cached_header(self):
+        calls = self.page.evaluate("""async src => {
+          const original = window.fetch;
+          const calls = [];
+          window.fetch = (url, init) => {
+            calls.push([url, init.cache]);
+            if (init.cache === "force-cache") return Promise.resolve(new Response("bad header"));
+            return original(url, init);
+          };
+          try {
+            const root = {t:"article", c:[{t:"img", m:1, a:{src}}]};
+            await xShotRenderPostSnapshot({posts:[{render:{width:100, styles:[], root}}]});
+            return calls;
+          } finally { window.fetch = original; }
+        }""", PHOTO)
+        self.assertEqual(calls, [[PHOTO, "force-cache"], [PHOTO, "no-store"]])
+
+    def test_page_image_abort_drops_pending_read(self):
+        self.page.set_content(f'<article><img src="{PHOTO}"></article>')
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.assertEqual(self.page.evaluate("""async () => {
+          await document.images[0].decode();
+          const original = window.fetch;
+          let aborted = false;
+          window.fetch = (_, init) => new Promise((_, reject) => {
+            init.signal.addEventListener("abort", () => {aborted = true; reject(init.signal.reason)});
+          });
+          try {
+            const read = xShotPreparePageImages(document.querySelector("article"));
+            read.controller.abort();
+            return [await read.ready, aborted];
+          } finally { window.fetch = original; }
+        }"""), [{"images": {}, "direct": 0}, True])
+
+    def test_download_formats_decode_and_keep_clipboard_png(self):
+        for mime in ("image/webp", "image/jpeg"):
+            with self.subTest(mime=mime):
+                outputs = self.page.evaluate("""async ({post, mime}) => {
+                  const format = {mimeType:mime, quality:0.92};
+                  const {blob, downloadBlob, width, height} = await xShotRenderPostSnapshot(
+                    {posts:[post]}, null, null, {extraFormat:format});
+                  const outputs = [];
+                  for (const output of [blob, downloadBlob]) {
+                    const bitmap = await createImageBitmap(output);
+                    outputs.push([output.type, bitmap.width === width, bitmap.height === height]);
+                    bitmap.close();
+                  }
+                  return outputs;
+                }""", {"post": post(), "mime": mime})
+                self.assertEqual(outputs, [["image/png", True, True], [mime, True, True]])
+
+    @unittest.skipUnless((ROOT / "firefox-background.js").is_file(), "Requires the Firefox controller")
+    def test_firefox_background_fallback_keeps_png_copy_and_webp_download_separate(self):
+        self.page.route(ORIGIN + "/png-encode-worker.js", lambda route: route.fulfill(
+            path=ROOT / "png-encode-worker.js", content_type="text/javascript"))
+        self.page.evaluate("""() => {
+          window.notices = [];
+          window.browser = {
+            clipboard: {setImageData() { throw Error("Clipboard denied"); }},
+            tabs: {sendMessage: async (_, message) => { notices.push(message); return {ok:true}; }}
+          };
+        }""")
+        self.page.add_script_tag(path=ROOT / "capture-controller.js")
+        self.page.evaluate("window.installCaptureController = run => { window.runCapture = run; }")
+        self.page.add_script_tag(path=ROOT / "firefox-background.js")
+        result = self.page.evaluate("""async post => {
+          const parts = [];
+          let download;
+          const job = {
+            id:"ff", tabId:1, independent:true, copyInPage:true,
+            controller:new AbortController(), step:fn => fn(),
+            page: async (type, fields) => {
+              if (type === "X_SHOT_BACKGROUND_PNG_PART") {
+                parts.push(Uint8Array.from(atob(fields.data), c => c.charCodeAt(0)));
+                return {ok:true, deferredCopy:fields.last};
+              }
+              if (type === "X_SHOT_DOWNLOAD") download = fields;
+              return {ok:true};
+            }
+          };
+          await runCapture(job, {outputAction:"both", downloadFormat:"webp"}, {posts:[post]});
+          const png = new Blob(parts);
+          const webp = await fetch(download.dataUrl).then(response => response.blob());
+          const sizes = [];
+          for (const blob of [png, webp]) {
+            const image = await createImageBitmap(blob);
+            sizes.push([image.width, image.height]);
+            image.close();
+          }
+          const header = Array.from(new Uint8Array(await png.slice(0, 8).arrayBuffer()));
+          return {header, sizes, type:webp.type, filename:download.filename, notices};
+        }""", post())
+        self.assertEqual(bytes(result["header"]), bytes.fromhex("89504e470d0a1a0a"))
+        self.assertEqual(result["type"], "image/webp")
+        self.assertTrue(result["filename"].endswith(".webp"))
+        self.assertEqual(result["sizes"][0], result["sizes"][1])
+        self.assertEqual(len(result["notices"]), 1)
+        self.assertEqual(result["notices"][0]["deferredJobId"], "ff")
+        self.assertNotIn("已复制", result["notices"][0]["text"])
+
+    def test_rejects_silent_png_fallback_for_non_png_download(self):
+        for both in (False, True):
+            with self.subTest(both=both):
+                error = self.page.evaluate("""async ({post, both}) => {
+                  const format = {mimeType:"image/webp",quality:0.92};
+                  const fallback = canvas => new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+                  try {
+                    await xShotRenderPostSnapshot(
+                      {posts:[post]}, null, fallback, both ? {extraFormat:format} : format);
+                    return "";
+                  } catch (e) { return e.message; }
+                }""", {"post": post(), "both": both})
+                self.assertIn("格式", error)
 
     def test_inline_png_avoids_fetch_and_spoofed_data_is_rejected(self):
         color = (43, 112, 189)
@@ -637,6 +948,100 @@ class PostRenderSmoke(unittest.TestCase):
             gallery.remove();
           }
         }""")
+
+    def test_timeline_avatar_column_shrinks_with_compact_gallery(self):
+        avatar, footer = (191, 20, 73), (31, 147, 121)
+        photos = [(90, 120), (160, 120), (160, 120)]
+        slides = ''.join(
+            f'<a href="https://x.com/example/status/42/photo/{i}">'
+            f'<img src="{image_data(w, [(h, (50, 75, i * 60))])}"></a>'
+            for i, (w, h) in enumerate(photos, 1))
+        self.page.set_content(f"""<style>
+          .px-horizontal {{width:566px;padding:12px 16px;border-bottom:1px solid #333}}
+          .row {{display:flex;gap:8px}}
+          .rail {{display:flex;flex-direction:column;align-self:stretch;width:40px;flex-shrink:0}}
+          [data-post-avatar] {{width:40px;height:40px;background:rgb{avatar}}}
+          .content {{display:flex;flex:1;min-width:0;flex-direction:column;gap:12px}}
+          header {{height:64px;line-height:32px}}
+          .track {{display:flex;overflow-x:auto;height:352px}}
+          .track a {{flex:none;width:264px}}
+          .track img {{width:100%;height:100%;object-fit:cover}}
+          footer {{height:20px;background:rgb{footer}}}
+        </style><div class="px-horizontal py-vertical"><article><div class="row">
+          <div class="rail"><div data-post-avatar></div></div>
+          <div class="content">
+            <header><a href="https://x.com/example/status/42"><time>6h</time></a>
+              <div data-testid="tweetText">Translated post</div></header>
+            <div class="track">{slides}</div>
+            <footer role="group" aria-label="380 likes"></footer>
+          </div>
+        </div></article></div>""")
+        self.page.add_script_tag(path=ROOT / "dom-shared.js")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        post = self.page.locator("article").evaluate("""async article => {
+          await Promise.all([...article.querySelectorAll('img')].map(img => img.decode()));
+          return xShotReadPost(article);
+        }""")
+        self.assertFalse(post["needsLoad"])
+        self.assertEqual(self.page.locator(".rail").evaluate("rail => rail.clientHeight"), 460)
+        for scale in (1, 2):
+            with self.subTest(dpr=scale):
+                result = self.render([post], scan_colors=[footer], dpr=scale)
+                bar = result["spans"][0]
+                self.assertEqual(result["width"], 598 * scale)
+                self.assertAlmostEqual(bar["size"], 20 * scale, delta=2)
+                self.assertAlmostEqual(result["height"] - bar["last"] - 1, 13 * scale, delta=2)
+                icon = self.render([post], scan_colors=[avatar], scan_x=0.06, dpr=scale)
+                self.assertAlmostEqual(icon["spans"][0]["size"], 40 * scale, delta=2)
+
+    def test_mixed_video_carousel_replaces_entire_ratio_box_and_keeps_footer(self):
+        colors = [(192, 30, 34), (30, 192, 42), (33, 42, 192), (194, 165, 45), (160, 40, 170)]
+        sources = [image_data(90, [(120, color)]) for color in colors]
+        footer = (12, 128, 136)
+        slides = ''.join(
+            (f'<div><div class="player"><video poster="{src}"></video><div role="group"></div></div>'
+             + (f'<img src="{src}">' if i > 1 else '') + '</div>')
+            if i <= 3 else f'<div><a href="https://x.com/a/status/42/photo/{i}"><img src="{src}"></a></div>'
+            for i, src in enumerate(sources, 1))
+        self.page.set_content(f"""<style>
+          article {{width:320px;display:flex;flex-direction:column}}
+          .ratio {{position:relative;height:0;padding-bottom:80%}}
+          .absolute {{position:absolute;inset:0}}
+          .track {{overflow-x:auto;display:flex;gap:4px;height:100%}}
+          .track > div {{flex:0 0 180px;position:relative}}
+          img,video,.track a {{display:block;width:180px;height:240px}}
+          .player {{position:absolute;inset:0;overflow:hidden}}
+          .player [role=group] {{width:380px}}
+          footer {{height:30px;background:rgb{footer}}}
+        </style><article>
+          <div data-testid="tweetText">Before media</div>
+          <div class="ratio"><div class="absolute"><div class="track">{slides}</div></div></div>
+          <a href="https://x.com/a/status/42">21:05</a>
+          <footer role="group"><button data-engagement-action="like">42</button></footer>
+        </article>""")
+        self.page.add_script_tag(path=ROOT / "dom-shared.js")
+        self.page.add_script_tag(path=ROOT / "post-snapshot.js")
+        self.page.evaluate("Promise.all([...document.images].map(img => img.decode()))")
+        for loader in ("xShotReadPost", "xShotLoadPost"):
+            for layout in ("smart", "original"):
+                with self.subTest(loader=loader, layout=layout):
+                    post = self.page.locator("article").evaluate("""(article, [loader, galleryLayout]) => {
+                      const options = {galleryLayout};
+                      return loader === "xShotReadPost" ? xShotReadPost(article, options)
+                        : xShotLoadPost(article, new AbortController().signal, options);
+                    }""", [loader, layout])
+                    self.assertFalse(post["needsLoad"])
+                    self.assertEqual([item["src"] for item in post["images"]], sources)
+                    root = str(post["render"]["root"])
+                    self.assertIn('21:05', root)
+                    for src in sources:
+                        self.assertEqual(root.count(src), 1)
+                    result = self.render([post], scan_colors=[*colors, footer], scan_x=0.25, dpr=1)
+                    last = result["spans"][-1]
+                    self.assertGreater(last["size"], 20)
+                    self.assertGreater(last["first"], 280)
+                    self.assertGreater(result["height"], last["last"])
+                    self.assertEqual(self.page.locator("article video").count(), 3)
 
     def test_detail_carousel_png_keeps_author_above_photos(self):
         author = (205, 55, 95)

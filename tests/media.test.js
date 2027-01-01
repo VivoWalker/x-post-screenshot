@@ -31,6 +31,52 @@ test("late image decode cannot allocate into a replacement stitch job", async ()
   })()`, ctx).then(() => assert.fail("accepted stale frame"), (e) => assert.match(e.message, /取消/));
 });
 
+test("a late encoder cannot finish or discard a replacement stitch job", async () => {
+  const ctx = context();
+  const stitcher = new ctx.XShotPngStitcher();
+  stitcher.begin({ width: 10, height: 10 });
+  const original = stitcher.job.canvas = { width: 10, height: 10 };
+  let complete;
+  const pending = stitcher.finishBlob(() => new Promise(resolve => { complete = resolve; }));
+  stitcher.begin({ width: 20, height: 20 });
+  const next = stitcher.job;
+  complete(new Blob(["old"], { type: "image/png" }));
+  await assert.rejects(pending, /取消/);
+  assert.equal(original.width, 0);
+  assert.equal(stitcher.job, next);
+});
+
+test("a late offscreen release only revokes the output owned by its job", async () => {
+  const revoked = [];
+  let sequence = 0;
+  const ctx = context({
+    URL: { createObjectURL: () => "blob:" + ++sequence, revokeObjectURL: url => revoked.push(url) },
+    xShotRenderPostSnapshot: async () => ({ ok: true, blob: {}, downloadBlob: {} })
+  });
+  try {
+    for (const jobId of ["first", "second"]) {
+      await ctx.handleMessage({ type: "X_SHOT_RENDER_POSTS", jobId, snapshot: {} });
+    }
+    await ctx.handleMessage({ type: "X_SHOT_RELEASE", jobId: "first" });
+    assert.deepEqual(revoked, ["blob:1", "blob:2"]);
+    await ctx.handleMessage({ type: "X_SHOT_RELEASE", jobId: "second" });
+    assert.deepEqual(revoked, ["blob:1", "blob:2", "blob:3", "blob:4"]);
+  } finally { ctx.dispose(); }
+});
+
+test("a disposed render cannot clear the next offscreen job on its way out", async () => {
+  let complete;
+  const ctx = context({ xShotRenderPostSnapshot: () => new Promise(resolve => { complete = resolve; }) });
+  try {
+    const stale = ctx.handleMessage({ type: "X_SHOT_RENDER_POSTS", jobId: "old", snapshot: {} });
+    ctx.dispose();
+    await ctx.handleMessage({ type: "X_SHOT_BEGIN", jobId: "next", capture: {} });
+    complete({ ok: true, blob: {} });
+    await assert.rejects(stale, { name: "AbortError" });
+    assert.equal(vm.runInContext("jobId", ctx), "next");
+  } finally { ctx.dispose(); }
+});
+
 test("repeated crops decode once and never reuse another viewport or job", async () => {
   const draws = [];
   const ctx = context({ document: { createElement: () => ({
@@ -321,6 +367,30 @@ test("XShotPngStitcher.finishBlob returns PNG blob and frees canvas on success a
     pngStitcher.job.canvas = badCanvas;`, ctx);
   await assert.rejects(() => vm.runInContext("pngStitcher.finishBlob()", ctx), /PNG/);
   assert.equal(ctx.badCanvas.width, 0);
+});
+
+test("a canvas PNG fallback is not saved with a WebP or JPEG extension", async () => {
+  const ctx = context();
+  const stitcher = new ctx.XShotPngStitcher();
+  for (const extra of [false, true]) {
+    for (const asBlob of [false, true]) {
+      stitcher.begin({ width: 40, height: 40 });
+      const canvas = stitcher.job.canvas = {
+        width: 40, height: 40,
+        toDataURL: () => "data:image/png;base64,abcd",
+        toBlob: cb => cb(new Blob(["png"], { type: "image/png" }))
+      };
+      const mimeType = extra ? "image/png" : "image/jpeg";
+      const extraFormat = extra ? { mimeType: "image/webp" } : null;
+      if (asBlob) {
+        await assert.rejects(stitcher.finishBlob(null, { mimeType, extraFormat }), /格式/);
+      } else {
+        assert.throws(() => stitcher.finish(mimeType, undefined, extraFormat), /格式/);
+      }
+      assert.equal(stitcher.job, null);
+      assert.equal(canvas.width, 0);
+    }
+  }
 });
 
 test("XShotPngStitcher cardPadding wraps canvas in padded rounded frame", () => {

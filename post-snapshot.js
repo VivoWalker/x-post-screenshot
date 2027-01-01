@@ -24,7 +24,7 @@
   const TRANSIENT_EXCLUDE = '#x-shot-toast, .x-shot-selection-box, #immersive-translate-popup, [data-testid*="hovercard" i], [data-sonner-toaster], [data-sonner-toast], [role="tooltip"], [role="dialog"], .x-shot-transient-hidden, .x-shot-original-media-hidden';
   const SKIP_TAGS = new Set([
     "SCRIPT", "STYLE", "LINK", "META", "BASE", "NOSCRIPT",
-    "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "AUDIO"
+    "IFRAME", "OBJECT", "EMBED", "TEMPLATE", "AUDIO", "TEXTAREA"
   ]);
   const SVG_DEF_TAGS = new Set([
     "defs", "linearGradient", "radialGradient", "stop", "clipPath", "mask", "pattern", "symbol", "filter"
@@ -354,9 +354,10 @@
     return src;
   }
 
-  function quoteFrame(root) {
+  function quoteFrame(root, composers) {
     const article = root.closest("article");
-    const inCard = (node) => node.parentElement?.closest("article") === article;
+    const inCard = (node) => node.parentElement?.closest("article") === article &&
+      !composers.some(row => row.contains(node));
     const marked = Array.from(root.querySelectorAll(QUOTE_FRAME)).find(inCard);
     if (marked) return marked;
     return Array.from(root.querySelectorAll('[role="link"]')).find((node) => inCard(node) &&
@@ -575,6 +576,23 @@
           (kind && composedContains(root, kind) && kind) || candidate;
       }
       if (seen.has(node) || composedClosest(node, HIDDEN)) continue;
+      let scroller = horizontalScroller(node, root);
+      // A narrow player clips its wide control bar. It is not a separate
+      // carousel when a surrounding track owns the actual slides.
+      if (scroller && getComputedStyle(scroller).overflowX === "hidden" &&
+          scroller.querySelectorAll("video").length === 1 && !scroller.querySelector(MEDIA_LINK)) {
+        scroller = horizontalScroller(scroller, root) || scroller;
+      }
+      // XDS mounts both a <video poster> and a separate thumbnail in the
+      // same slide. Group by slide, not URL (two slides may share a poster).
+      if (scroller && !permalink && (node.localName === "video" || kind ||
+          (node.localName === "img" && MEDIA_PATH.test(imageUrl(node))))) {
+        let slide = node;
+        while (slide.parentElement && slide.parentElement !== scroller) slide = slide.parentElement;
+        if (slide.parentElement === scroller && slide.querySelectorAll("video").length === 1 &&
+            !slide.querySelector(MEDIA_LINK)) node = slide;
+        if (seen.has(node)) continue;
+      }
       const { image, video } = mediaElementIn(node);
       const imageSrc = imageUrl(image);
       const videoMedia = Boolean(video || permalink?.video || node.matches(VIDEO) || deepQuery(node, VIDEO));
@@ -593,7 +611,7 @@
       entries.push({
         node, src, alt, videoMedia, hasVisualFrame, slot: permalink?.slot,
         replacePlaceholder: Boolean(unpainted || (lazySrc && lazySrc !== imageSrc)),
-        width: image?.naturalWidth, height: image?.naturalHeight, scroller: horizontalScroller(node, root)
+        width: image?.naturalWidth || video?.videoWidth, height: image?.naturalHeight || video?.videoHeight, scroller
       });
     }
     if (sources) applyPhotoSources(entries, sources);
@@ -966,6 +984,34 @@
     }
   }
 
+  function authorTimeLayout(cardBox) {
+    const layout = new Map();
+    const markSubtreeSibling = (node) => {
+      if (!node || layout.has(node)) return;
+      layout.set(node, "sibling");
+      for (const child of node.children || []) markSubtreeSibling(child);
+    };
+    // XDS can put the label directly in a status link instead of a <time>.
+    // Restrict that fallback to the timestamp in the author group.
+    for (const time of cardBox.querySelectorAll('time, .x-middot-group a[id$="-time"][href*="/status/"]')) {
+      if (time.localName === "a" && (time.querySelector("time") || !statusIdFromHref(time.getAttribute("href")))) continue;
+      const author = time.closest?.(AUTHOR) || time.closest?.(".x-middot-group");
+      const label = time.textContent?.trim();
+      if (!author || !label || label.length > 16 || time.closest?.(HIDDEN)) continue;
+      // The link, its wrapper and nested handle rows all clip independently
+      // on X. Recompute intrinsic widths in the output font up to the author row.
+      for (let el = time; el && el !== author; el = el.parentElement) {
+        layout.set(el, el.textContent.trim() === label ? "time" : "metadata");
+        // min-width:0 often matches the detached style probe but differs from
+        // the automatic min-content width of a flex item in the final PNG.
+        for (const sibling of el.parentElement?.children || []) {
+          if (sibling !== el) markSubtreeSibling(sibling);
+        }
+      }
+    }
+    return layout;
+  }
+
   function measureAuthorHeaderHeights(cardBox) {
     const heights = new Map();
     for (const body of cardBox.querySelectorAll(BODY)) {
@@ -995,7 +1041,7 @@
 
   function buildElementCss({
     el, computed, parentValues, parentMeta, defaultReader, isRoot, isSvg, wrapperBorderBottom,
-    usedFamilies, referencedIds, headerMinHeight, reflowHeight
+    usedFamilies, referencedIds, headerMinHeight, reflowHeight, timeLayout
   }) {
     const tag = isSvg ? el.localName : el.tagName.toLowerCase();
     const def = defaultReader.getDefault(tag, isSvg);
@@ -1106,7 +1152,13 @@
         const hasAspect = values["aspect-ratio"] && values["aspect-ratio"] !== "auto";
         const overflowY = values["overflow-y"];
         const w = computed.getPropertyValue("width");
-        const h = reflowHeight ? "auto" : computed.getPropertyValue("height");
+        // The timeline avatar rail stretches to the height of the adjacent post.
+        // Freezing its old height would hold the row open after a gallery shrinks.
+        const stretchRail = !reflowHeight && parentMeta?.reflowHeight && parentMeta.flexRow &&
+          (values["align-self"] === "stretch" || (values["align-self"] === "auto" &&
+            ["normal", "stretch"].includes(parentValues["align-items"]))) &&
+          el.querySelector(AVATAR);
+        const h = reflowHeight || stretchRail ? "auto" : computed.getPropertyValue("height");
         const rect = getRect();
         const isAbs = pos === "absolute" || pos === "fixed";
 
@@ -1165,12 +1217,24 @@
 
     if (headerMinHeight) decls.push(`min-height:${headerMinHeight}px`);
 
+    if (timeLayout === "sibling") {
+      if (values["min-width"] === "0px") decls.push("min-width:0");
+    } else if (timeLayout) {
+      // Keep the timestamp intact. Cap the handle group so a very narrow card
+      // can still elide the handle without expanding the post or hiding actions.
+      decls.push("white-space:nowrap", "width:max-content", "flex-shrink:0");
+      if (timeLayout === "time") decls.push("min-width:max-content", "max-width:none");
+      else decls.push("min-width:0", "max-width:100%");
+      if (values["font-weight"]) decls.push("font-weight:" + values["font-weight"]);
+    }
+
     const parentContentWidth = Math.max(0, getRect().width -
       parseFloat(values["padding-left"] || 0) - parseFloat(values["padding-right"] || 0) -
       parseFloat(values["border-left-width"] || 0) - parseFloat(values["border-right-width"] || 0));
     const isFlex = display === "flex" || display === "inline-flex";
     const flexDir = values["flex-direction"];
     const meta = {
+      reflowHeight,
       contentWidth: parentContentWidth,
       flexRow: isFlex && (flexDir === "row" || flexDir === "row-reverse"),
       flexCol: isFlex && (flexDir === "column" || flexDir === "column-reverse"),
@@ -1387,8 +1451,9 @@
 
   // The reply avatar and separator can live outside the form, even before
   // X mounts the editor. Drop the whole branch below the detail footer.
-  function replyBranches(article, box, composer) {
-    const excluded = new Set(composer ? [composer] : []);
+  function replyBranches(article, box, composers) {
+    const excluded = new Set(composers);
+    const [composer] = composers;
     const outsidePost = `${QUOTE_FRAME}, ${BODY}, ${TRANSLATION}, [role="dialog"]`;
     const own = node => (node.closest("article") || article) === article && !node.closest(outsidePost);
     const avatars = [...box.querySelectorAll(`${AVATAR}, ${PROFILE_IMAGE}`)].filter(own);
@@ -1424,24 +1489,25 @@
     return excluded;
   }
 
-  function captureCardRender(article, embeddedQuoteFrame, composer = findReplyComposer(article), options = {}, galleries = null) {
+  function captureCardRender(article, embeddedQuoteFrame, composers = findReplyComposers(article), options = {}, galleries = null) {
     const cardBox = resolvePostBox(article);
     if (!cardBox) return null;
     const background = xShotReadPostBackground(cardBox);
     const wrapperBorderBottom = resolveWrapperBorderBottom(cardBox);
     const cardRect = cardBox.getBoundingClientRect();
     const headerHeights = measureAuthorHeaderHeights(cardBox);
+    const timeLayout = authorTimeLayout(cardBox);
     const engagementBars = options.hideMetrics && typeof xShotEngagementBars === "function"
       ? new Set(xShotEngagementBars(article)) : null;
     if (options.galleryLayout !== "original") {
       for (const link of article.querySelectorAll('a[href*="/photo/1"]')) {
-        if (composer?.contains(link) || link.closest(HIDDEN) || horizontalScroller(link, article)) continue;
+        if (composers.some(row => row.contains(link)) || link.closest(HIDDEN) || horizontalScroller(link, article)) continue;
         const items = xShotLargePhotoGrid(link);
         if (items) (galleries ??= new Map()).set(largePhotoGridTarget(link), items);
       }
     }
     const reflowTargets = galleries ? [...galleries.keys()] : [];
-    const replies = replyBranches(article, cardBox, composer);
+    const replies = replyBranches(article, cardBox, composers);
     reflowTargets.push(...replies);
     if (engagementBars) {
       for (const bar of engagementBars) {
@@ -1487,6 +1553,9 @@
 
         const upperTag = node.tagName.toUpperCase();
         if (replies.has(node) || SKIP_TAGS.has(upperTag) || engagementBars?.has(node)) return null;
+        // Editable values are never part of a published post. Keep poll controls.
+        if (node.isContentEditable ||
+            (upperTag === "INPUT" && node.type !== "radio" && node.type !== "checkbox")) return null;
         if (!forceInclude && node.matches?.(TRANSIENT_EXCLUDE)) return null;
         const gallery = galleries?.get(node);
         if (gallery) return carouselGallerySpec(gallery, internStyle, options.galleryLayout);
@@ -1505,7 +1574,7 @@
         const { cssText, values, meta } = buildElementCss({
           el: node, computed, parentValues, parentMeta, defaultReader,
           isRoot, isSvg, wrapperBorderBottom: isRoot ? wrapperBorderBottom : "",
-          usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node),
+          usedFamilies, referencedIds, headerMinHeight: headerHeights.get(node), timeLayout: timeLayout.get(node),
           // Drop the source height of excluded ancestors so the copy can shrink.
           reflowHeight: reflowAncestors.has(node)
         });
@@ -1606,7 +1675,6 @@
             if (node.hasAttribute("max")) attrs.max = String(node.max);
           } else if (upperTag === "INPUT") {
             if (node.checked) attrs.checked = "";
-            if (node.value) attrs.value = node.value;
             if (node.disabled) attrs.disabled = "";
           }
         }
@@ -1676,8 +1744,8 @@
     };
   }
 
-  function findReplyComposer(article) {
-    return typeof xShotReplyComposer === "function" ? xShotReplyComposer(article, resolvePostBox(article)) : null;
+  function findReplyComposers(article) {
+    return typeof xShotReplyComposers === "function" ? xShotReplyComposers(article, resolvePostBox(article)) : [];
   }
 
   function hasPostContent(post, hasLinkPreview) {
@@ -1686,12 +1754,14 @@
 
   function readCard(root, frame, withRender = !frame, options = {}) {
     const article = root.closest("article");
-    const embedded = quoteFrame(root);
-    const composer = frame ? null : findReplyComposer(article);
-    const own = (selector) => Array.from(root.querySelectorAll(selector)).filter((node) =>
-      node.closest("article") === article && !embedded?.contains(node) && !composer?.contains(node));
-    const ownDeep = (selector) => deepQueryAll(root, selector).filter((node) =>
-      composedClosest(node, "article") === article && !composedContains(embedded, node) && !composedContains(composer, node));
+    const content = !frame && typeof xShotPostContent === "function" ? xShotPostContent(root) : root;
+    const owner = content.closest("article");
+    const composers = frame ? [] : findReplyComposers(article);
+    const embedded = quoteFrame(content, composers);
+    const own = (selector) => Array.from(content.querySelectorAll(selector)).filter((node) =>
+      node.closest("article") === owner && !embedded?.contains(node) && !composers.some(row => row.contains(node)));
+    const ownDeep = (selector) => deepQueryAll(content, selector).filter((node) =>
+      composedClosest(node, "article") === owner && !composedContains(embedded, node) && !composers.some(row => composedContains(row, node)));
     const bodies = own(BODY).filter((node) => !node.closest(HIDDEN) && node.getClientRects().length);
     const body = bodies.find((node) => !node.closest(TRANSLATION));
     const translation = own(TRANSLATION).find((node) => !node.closest(HIDDEN) && node.getClientRects().length);
@@ -1739,7 +1809,7 @@
       const replacements = mountedGalleryReplacements(card);
       // Incomplete work-tab trees are discarded and re-read by xShotLoadPost.
       if (!options.workPostId || !post.needsLoad) {
-        post.render = captureCardRender(article || root, embedded, composer, options, replacements);
+        post.render = captureCardRender(article || root, embedded, composers, options, replacements);
       }
     }
     return card;
@@ -1773,6 +1843,112 @@
       },
       dispose() {
         reader.dispose();
+      }
+    };
+  }
+
+  // One selection only. Keep the exact size variant and never alter the page's
+  // img.src/crossOrigin (doing that would reload the user's timeline).
+  function xShotPreparePageImages(article) {
+    const candidates = new Map();
+    const composers = findReplyComposers(article);
+    for (const img of article.querySelectorAll("img")) {
+      if (composers.some(row => row.contains(img)) || img.closest(TRANSIENT_EXCLUDE)) continue;
+      const src = img.currentSrc;
+      if (!img.complete || img.naturalWidth < 2 || img.naturalHeight < 2 ||
+          !/^https:\/\/pbs\.twimg\.com\/(?:media|profile_images)\//.test(src) ||
+          img.closest(HIDDEN) || !img.getClientRects().length ||
+          img.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) continue;
+      const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      candidates.set(src, img);
+      if (candidates.size === 5) break;
+    }
+    if (!candidates.size) return null;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const images = {};
+    let direct = 0;
+    const reads = Array.from(candidates, async ([src, img]) => {
+      // Only CORS-readable pixels can be exported. Avoid scaling, lossy
+      // recompression, and synchronous encoding of large bitmaps on the page.
+      // Responsive images expose density-corrected CSS dimensions. Reuse
+      // the encoded file instead of shrinking a 2x source on the canvas.
+      if (img.crossOrigin != null && !img.srcset && !img.closest("picture") &&
+          img.naturalWidth * img.naturalHeight <= 400000 &&
+          Math.max(img.naturalWidth, img.naturalHeight) <= 1600) {
+        const png = captureCanvasImage(img);
+        if (png && png.length <= 1400000) {
+          images[src] = png;
+          direct++;
+          return;
+        }
+      }
+      // Non-CORS images can have a separate Vary: Origin cache entry. Share
+      // one anonymous, cache-first request between hover and click.
+      const response = await fetch(src, {
+        credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+        mode: "cors", cache: "force-cache", signal
+      });
+      const limit = 1024 * 1024;
+      if (!response.ok || Number(response.headers.get("content-length")) > limit) {
+        await response.body?.cancel();
+        return;
+      }
+      // Content-Length may be missing or describe compressed bytes.
+      if (!response.body) return;
+      const stream = response.body.getReader();
+      const chunks = [];
+      let size = 0;
+      try {
+        while (true) {
+          const { done, value } = await stream.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > limit) {
+            await stream.cancel();
+            return;
+          }
+          chunks.push(value);
+        }
+      } finally {
+        stream.releaseLock();
+      }
+      const blob = new Blob(chunks, { type: response.headers.get("content-type") || "" });
+      if (!blob.size || !/^image\/(png|jpeg|webp|gif)$/.test(blob.type)) return;
+      signal.throwIfAborted();
+      const reader = new FileReader();
+      const abort = () => reader.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        await new Promise(resolve => {
+          reader.onloadend = resolve;
+          reader.readAsDataURL(blob);
+        });
+        if (!signal.aborted && reader.result) images[src] = reader.result;
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    });
+    // Do not let stream cleanup hold up a click or the next queued capture.
+    const ready = new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve({ images, direct });
+      };
+      signal.addEventListener("abort", finish, { once: true });
+      Promise.allSettled(reads).then(finish);
+    });
+    return {
+      controller,
+      ready,
+      take() {
+        // On click allow a short cache hit. The renderer still has every
+        // source URL and can fetch the rest without waiting on this page.
+        const deadline = setTimeout(() => controller.abort(), 200);
+        return ready.finally(() => clearTimeout(deadline));
       }
     };
   }
@@ -1961,16 +2137,25 @@
     if (scroller === article || !article.contains(scroller) || matchesOrContains(scroller, POST_CONTENT)) return null;
 
     let block = scroller;
-    // A photo-only detail post can put its author and carousel in the same wrapper.
-    while (block.parentElement !== article && !matchesOrContains(block.parentElement, GALLERY_BOUNDARY)) {
-      block = block.parentElement;
+    // Player controls inside the track also use role=group. Only boundaries
+    // outside the track should stop us before the author, time or action bar.
+    while (block.parentElement !== article) {
+      const parent = block.parentElement;
+      if (parent.matches(GALLERY_BOUNDARY) || Array.from(parent.children).some(sibling =>
+          sibling !== block && matchesOrContains(sibling, GALLERY_BOUNDARY + ', a[href*="/status/"], video, img'))) break;
+      block = parent;
     }
     return block;
   }
 
-  function xShotReadMountedCarousel(scroller, postId) {
-    if (!postId || !scroller.clientWidth || deepQuery(scroller, `video, ${VIDEO}`)) return null;
-    const links = deepQueryAll(scroller, MEDIA_LINK);
+  function xShotReadMountedCarousel(scroller, postId, entries) {
+    if (!postId || !scroller.clientWidth) return null;
+    const mixed = Boolean(deepQuery(scroller, `video, ${VIDEO}`));
+    // Only the static renderer can replace a playable track with its posters.
+    if (mixed && !entries) return null;
+    const slides = mixed ? entries.filter(item => item.scroller === scroller) : null;
+    if (mixed && slides.length !== scroller.children.length) return null;
+    const links = mixed ? slides.map(item => item.node) : deepQueryAll(scroller, MEDIA_LINK);
     if (links.length < 2) return null;
 
     const bounds = scroller.getBoundingClientRect();
@@ -1992,8 +2177,19 @@
 
     // Any hole in the track may be a slide X will mount only after scrolling.
     for (const [index, link] of links.entries()) {
-      const permalink = mediaPermalink(link);
-      const container = mediaContainerForLink(link, scroller);
+      const entry = slides?.[index];
+      if (entry?.videoMedia) {
+        const slide = scroller.children[index];
+        if (!entry.src || !slide.contains(entry.node)) return null;
+        const rect = slide.getBoundingClientRect();
+        const start = scrollLeft + (rtl ? viewportRight - rect.right : rect.left - viewportLeft);
+        if (Math.abs(start - end) > gap || rect.width <= 0) return null;
+        end = start + rect.width;
+        items.push({ ...entry, width: entry.width || rect.width, height: entry.height || rect.height });
+        continue;
+      }
+      const permalink = mediaPermalink(entry && !link.matches(MEDIA_LINK) ? link.querySelector(MEDIA_LINK) : link);
+      const container = entry ? link : mediaContainerForLink(link, scroller);
       const { image } = mediaElementIn(container);
       const declared = imageUrl(image);
       const lazy = !declared || declared.startsWith("data:") ? lazyPhotoUrl(container) : "";
@@ -2096,7 +2292,7 @@
 
       const galleries = new Map();
       for (const [scroller, count] of counts) {
-        const items = xShotReadMountedCarousel(scroller, current.post.id);
+        const items = xShotReadMountedCarousel(scroller, current.post.id, current.entries);
         if (items?.length !== count) break;
         const block = xShotCarouselMediaBlock(scroller, current.root);
         if (!block || galleries.has(block)) break;
@@ -2233,7 +2429,7 @@
         entries.push(...scan.entries);
         if (scan.incomplete) issue ||= "carousel";
         const validItems = scan.entries.filter((item) => item.src);
-        if (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video"))) {
+        if (!scan.incomplete && (validItems.length >= 2 || (validItems.length >= 1 && entry.scroller.querySelector("video")))) {
           expansions.push({ root: card.root, scroller: entry.scroller, items: validItems });
         }
       }
@@ -2278,6 +2474,7 @@
     }
     const viewport = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
     const expandedTemporarily = [];
+    const posterGalleries = new Map();
     try {
       for (let depth = 0; cardAtDepth(card, depth) && performance.now() < deadline; depth++) {
         const control = cardAtDepth(card, depth).more;
@@ -2311,12 +2508,17 @@
         if (!scroller.isConnected || !card.root.contains(root)) continue;
         const mediaBlock = xShotCarouselMediaBlock(scroller, root);
         if (!mediaBlock) continue;
+        if (items.some(item => item.videoMedia) || mediaBlock.querySelector("video")) {
+          // Replace the entire aspect-ratio wrapper only in the serialized PNG.
+          // Inserting a second gallery beside a live player duplicates and clips it.
+          posterGalleries.set(mediaBlock, items);
+          continue;
+        }
         const gallery = buildTemporaryGallery(items, options.galleryLayout);
-        const hadVideo = Boolean(mediaBlock.querySelector("video"));
         const prevDisplay = mediaBlock.style.display;
-        if (!hadVideo) mediaBlock.style.display = "none";
+        mediaBlock.style.display = "none";
         mediaBlock.insertAdjacentElement("afterend", gallery);
-        expandedTemporarily.push({ mediaBlock, gallery, items, hadVideo, prevDisplay });
+        expandedTemporarily.push({ mediaBlock, gallery, items, prevDisplay });
       }
       if (card.root.isConnected) {
         await xShotWaitForCardImages(card.root, signal, Math.min(1500, Math.max(200, deadline - performance.now())), Boolean(options.workPostId));
@@ -2330,6 +2532,7 @@
       }
       if (options.hideMetrics) post.metrics = [];
       const galleries = mountedGalleryReplacements(card);
+      for (const [block, items] of posterGalleries) galleries.set(block, items);
       if (options.galleryLayout !== "original") {
         for (const { gallery, items } of expandedTemporarily) {
           if (items.length >= 2) galleries.set(gallery, xShotMeasuredGalleryItems(gallery, items));
@@ -2338,16 +2541,16 @@
       post.render = card.root.isConnected ? captureCardRender(card.root, card.embedded, undefined, options, galleries) : null;
       return post;
     } finally {
-      for (const { mediaBlock, gallery, hadVideo, prevDisplay } of expandedTemporarily) {
+      for (const { mediaBlock, gallery, prevDisplay } of expandedTemporarily) {
         gallery.remove();
-        if (!hadVideo) mediaBlock.style.display = prevDisplay;
+        mediaBlock.style.display = prevDisplay;
       }
       if (!signal.aborted && (window.scrollY !== viewport.top || window.scrollX !== viewport.left)) window.scrollTo(viewport);
     }
   }
 
   Object.assign(globalThis, {
-    xShotReadPost, xShotReadPosts, xShotReadPhotoSources, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
+    xShotPreparePageImages, xShotReadPost, xShotReadPosts, xShotReadPhotoSources, xShotCreateSnapshotBatch, xShotReadPostTheme, xShotReadPostBackground, xShotLoadPost,
     xShotMeasuredGalleryItems, xShotLargePhotoGridTarget: largePhotoGridTarget, xShotLargePhotoGrid, xShotBuildGallery: buildTemporaryGallery, xShotWaitForCardImages, xShotCarouselMediaBlock, xShotReadMountedCarousel
   });
 })();

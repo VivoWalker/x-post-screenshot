@@ -1,4 +1,5 @@
 """Load the actual Chrome distribution in a disposable Playwright profile."""
+import base64
 import os
 from pathlib import Path
 import subprocess
@@ -133,6 +134,9 @@ class ExtensionSmoke(unittest.TestCase):
           return (await chromeSelectionOptions()).recordMp4;
         }""")
         self.assertFalse(allowed)
+        options.reload()
+        expect(options.locator("#mp4-enabled")).to_be_enabled()
+        expect(options.locator("#mp4-enabled")).not_to_be_checked()
         options.close()
 
     def check_capture(self, context):
@@ -154,7 +158,10 @@ class ExtensionSmoke(unittest.TestCase):
             download_expected = not clipboard or index in (0, 11)
             action = ("both" if download_expected else "copy") if clipboard else "download"
             print(f"capture {index+1}/12, action={action}", flush=True)
-            worker.evaluate("action => chrome.storage.local.set({outputAction:action, exportScale:'1'})", action)
+            download_format = "webp" if index == 11 else "png"
+            worker.evaluate("opts => chrome.storage.local.set(opts)", {
+                "outputAction": action, "exportScale": "1", "downloadFormat": download_format,
+            })
             width = 400 + index  # detect stale clipboard contents
             page.locator("article").evaluate("(el,w) => el.style.width = w + 'px'", width)
             if index == 6:
@@ -171,9 +178,19 @@ class ExtensionSmoke(unittest.TestCase):
                     body.click()
                     expect(toast).to_contain_text("已发起下载")
                 image = download.value.path().read_bytes()
-                self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
-                self.assertEqual(int.from_bytes(image[16:20], "big"), width)
-                height = int.from_bytes(image[20:24], "big")
+                self.assertTrue(download.value.suggested_filename.endswith("." + download_format))
+                if download_format == "webp":
+                    self.assertEqual(image[:4] + image[8:12], b"RIFFWEBP")
+                else:
+                    self.assertEqual(image[:8], bytes.fromhex("89504e470d0a1a0a"))
+                file_width, height = page.evaluate("""async encoded => {
+                  const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+                  const image = await createImageBitmap(new Blob([bytes]));
+                  const size = [image.width, image.height];
+                  image.close();
+                  return size;
+                }""", base64.b64encode(image).decode("ascii"))
+                self.assertEqual(file_width, width)
                 self.assertTrue(140 < height < 300, height)
             else:
                 body.click()
@@ -199,6 +216,28 @@ class ExtensionSmoke(unittest.TestCase):
               return false;
             }""")
             self.assertTrue(idle, "capture did not release its job")
+            worker_timings = worker.evaluate("() => globalThis.__xShotLastTimings")
+            self.assertIsInstance(worker_timings, dict)
+            for key in ("queueMs", "workTabCount", "completeMs", "offscreenMs", "renderIpcMs", "blobMs", "deliverMs", "workerTotalMs"):
+                value = worker_timings.get(key)
+                self.assertTrue(isinstance(value, (int, float)) and not isinstance(value, bool), (key, value))
+                self.assertGreaterEqual(value, 0)
+            self.assertEqual(worker_timings.get("offscreenCold"), index in (0, 6))
+            render_timings = worker_timings.get("render")
+            self.assertIsInstance(render_timings, dict)
+            for key in ("assetsMs", "slowestImageMs", "measureMs", "svgMs", "encodeMs", "totalMs"):
+                value = render_timings.get(key)
+                self.assertTrue(isinstance(value, (int, float)) and not isinstance(value, bool), (key, value))
+                self.assertGreaterEqual(value, 0)
+            print(
+                f"  timings workerTotal={worker_timings['workerTotalMs']}ms complete={worker_timings['completeMs']}ms "
+                f"offscreen={worker_timings['offscreenMs']}ms(cold={worker_timings['offscreenCold']}) "
+                f"render={render_timings['totalMs']}ms(workerCold={render_timings.get('workerCold')},"
+                f"assets={render_timings['assetsMs']},slowestImage={render_timings['slowestImageMs']},fonts={render_timings.get('fontsMs')},"
+                f"measure={render_timings['measureMs']},svg={render_timings['svgMs']},encode={render_timings['encodeMs']}) "
+                f"deliver={worker_timings['deliverMs']}ms",
+                flush=True,
+            )
             self.assertEqual(worker.evaluate("""async () => (await chrome.runtime.getContexts({
                 contextTypes: ['OFFSCREEN_DOCUMENT']
             })).length"""), 1)

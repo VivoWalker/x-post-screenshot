@@ -10,6 +10,8 @@ self.onmessage = async ({ data }) => {
     canvas.getContext("bitmaprenderer").transferFromImageBitmap(bitmap);
     const options = quality !== undefined ? { type: mimeType, quality } : { type: mimeType };
     const blob = await canvas.convertToBlob(options);
+    // Let the document canvas try if the worker substituted a different format.
+    if (!blob.size || blob.type !== mimeType) throw new Error("编码线程未能生成所选图片格式");
     self.postMessage(isEnvelope ? { id, blob } : { blob });
   } catch (error) {
     self.postMessage(isEnvelope ? { id, error: error.message } : { error: error.message });

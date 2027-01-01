@@ -117,29 +117,34 @@ installCaptureController(async (job, selection, snapshot) => {
   const extraSpec = action === "both" && formatMeta.mimeType !== "image/png" ? formatMeta : null;
 
   if (snapshot) {
+    const getNow = () => (typeof nowMs === "function" ? nowMs() : typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now());
+    const toRoundMs = (ms) => (typeof roundMs === "function" ? roundMs(ms) : Math.round(Math.max(0, ms) * 10) / 10);
+    const workerStart = getNow();
+    const completeStart = getNow();
     const complete = await completePostSnapshot(job, selection, snapshot);
+    const completeMs = toRoundMs(getNow() - completeStart);
+    const renderStart = getNow();
     const result = await job.step(() => xShotRenderPostSnapshot(
       complete,
       job.controller.signal,
       encodeImageInFirefoxWorker,
       { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
     ), 90000);
+    const renderMs = toRoundMs(getNow() - renderStart);
     if (!result?.blob?.size) throw new Error("后台截图未生成有效的图片");
+    const deliverStart = getNow();
     let dataUrl = null;
     const getDataUrl = async () => dataUrl ||= await job.step(() => blobToDataUrl(result.blob));
-    let deferredCopy = false;
-    if (wantsCopy) {
-      const copied = await copyBlob(job, result.blob);
-      if (!copied) {
-        if (job.copyInPage) {
-          const copyResult = await copyPngThroughPage(job, result.blob);
-          deferredCopy = Boolean(copyResult?.deferredCopy);
-        } else {
-          await ensureSelectedTab(job);
-          await job.page("X_SHOT_COPY", { dataUrl: await getDataUrl() });
-        }
+    let copyResult;
+    if (wantsCopy && !(await copyBlob(job, result.blob))) {
+      if (job.copyInPage) {
+        copyResult = await copyPngThroughPage(job, result.blob);
+      } else {
+        await ensureSelectedTab(job);
+        copyResult = await job.page("X_SHOT_COPY", { dataUrl: await getDataUrl() });
       }
     }
+    const deferredCopy = Boolean(copyResult?.deferredCopy);
     let download = {};
     if (wantsDownload) {
       const filename = buildPngFilename(selection, complete);
@@ -151,14 +156,28 @@ installCaptureController(async (job, selection, snapshot) => {
         formatMeta
       });
     }
-    if (deferredCopy && !wantsDownload) return;
-    await notifyPngReady(job.tabId, result, {
-      ...(deferredCopy ? { deferredJobId: job.id } : {}),
-      wantsCopy,
-      wantsDownload,
-      ...download,
-      formatLabel: formatMeta.label
-    });
+    if (!(deferredCopy && !wantsDownload)) {
+      await notifyPngReady(job.tabId, result, {
+        ...(deferredCopy ? { deferredJobId: job.id } : {}),
+        wantsCopy,
+        wantsDownload,
+        ...download,
+        formatLabel: formatMeta.label
+      });
+    }
+    const deliverMs = toRoundMs(getNow() - deliverStart);
+    job.timings = {
+      completeMs,
+      queueMs: job.queueMs || 0,
+      needsWorkTab: job.workTabCount > 0,
+      workTabCount: job.workTabCount || 0,
+      renderMs,
+      render: result.timings || null,
+      deliverMs,
+      workerTotalMs: toRoundMs(getNow() - workerStart)
+    };
+    globalThis.__xShotLastTimings = job.timings;
+    console.debug?.("[x-shot] background png", job.timings);
     return;
   }
 
@@ -175,15 +194,16 @@ installCaptureController(async (job, selection, snapshot) => {
         { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
       )
       : stitcher.finish(primarySpec.mimeType, primarySpec.quality, extraSpec);
+    let copyResult;
     if (wantsCopy) {
       if (result.blob) {
         const copied = await copyBlob(job, result.blob);
         if (!copied) {
           await ensureSelectedTab(job);
-          await job.page("X_SHOT_COPY", { dataUrl: await job.step(() => blobToDataUrl(result.blob)) });
+          copyResult = await job.page("X_SHOT_COPY", { dataUrl: await job.step(() => blobToDataUrl(result.blob)) });
         }
       } else {
-        await copyPng(job, result.dataUrl);
+        copyResult = await copyPng(job, result.dataUrl);
       }
     }
     let download = {};
@@ -199,10 +219,12 @@ installCaptureController(async (job, selection, snapshot) => {
         formatMeta
       });
     }
+    if (copyResult?.deferredCopy && !wantsDownload) return;
     if (prepared.hasVideo && wantsCopy && !wantsDownload) {
       await notify(job.tabId, "success", "视频帖已复制静态截图（Firefox 版暂不录制视频）");
     } else if (typeof notifyPngReady === "function") {
       await notifyPngReady(job.tabId, result, {
+        ...(copyResult?.deferredCopy ? { deferredJobId: job.id } : {}),
         wantsCopy,
         wantsDownload,
         ...download,
@@ -239,12 +261,24 @@ async function firefoxSelectionOptions() {
   };
 }
 
+function writeClipboardBytes(job, clipboard, bytes) {
+  // Only handle errors from the native API. Job cancellation must still propagate.
+  return job.step(async () => {
+    try {
+      await clipboard.setImageData(bytes, "png");
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 async function copyBlob(job, blob) {
   const clipboard = globalThis.browser?.clipboard;
   if (!clipboard?.setImageData) return false;
   const bytes = await job.step(() => blob.arrayBuffer());
   if (!job.independent) await ensureSelectedTab(job);
-  return job.step(() => clipboard.setImageData(bytes, "png").then(() => true, () => false));
+  return writeClipboardBytes(job, clipboard, bytes);
 }
 
 async function copyPng(job, dataUrl) {
@@ -252,9 +286,9 @@ async function copyPng(job, dataUrl) {
   if (clipboard?.setImageData) {
     const bytes = await job.step(async () => (await fetch(dataUrl)).arrayBuffer());
     await ensureSelectedTab(job);
-    const copied = await job.step(() => clipboard.setImageData(bytes, "png").then(() => true, () => false));
+    const copied = await writeClipboardBytes(job, clipboard, bytes);
     if (copied) return;
   }
   await ensureSelectedTab(job);
-  await job.page("X_SHOT_COPY", { dataUrl });
+  return job.page("X_SHOT_COPY", { dataUrl });
 }

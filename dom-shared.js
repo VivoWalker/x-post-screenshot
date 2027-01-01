@@ -63,38 +63,50 @@
     return link || article;
   }
 
-  function xShotReplyComposer(article, box = article) {
+  function xShotReplyComposers(article, box = article) {
+    const content = xShotPostContent(article);
+    const belongsToPost = (node) => {
+      const owner = node.closest("article");
+      return !owner || owner === article || owner === content;
+    };
     const editors = box?.querySelectorAll?.(
-      'textarea, [data-testid^="tweetTextarea_"], [role="textbox"][contenteditable="true"]'
+      'textarea, [data-testid^="tweetTextarea_"], [contenteditable]:not([contenteditable="false" i])'
     );
     const ownEditors = Array.from(editors || []).filter((element) =>
-      (element.closest("article") || article) === article &&
+      belongsToPost(element) &&
       !element.closest(`${QUOTE_FRAME_SELECTOR}, [role="dialog"]`) &&
       !element.closest(BODY_SELECTOR));
-    // Original captures can already have hidden the same composer before inspecting media.
-    let editor = ownEditors.find((element) => element.getClientRects().length) ||
-      ownEditors.find((element) => element.closest(".x-shot-transient-hidden"));
+    // X can briefly mount two editors. Hidden drafts must stay out of media
+    // scans too, but only a visible editor can define the selection boundary.
+    const visible = [];
+    const hidden = [];
+    for (const editor of ownEditors) {
+      (editor.getClientRects().length ? visible : hidden).push(editor);
+    }
     // X can show a collapsed reply prompt before mounting the editable field.
-    if (!editor) {
+    if (!visible.length) {
       const prompt = /^(?:发布你的回复|请输入回复|請輸入回覆|發佈你的回覆|發表你的回覆|post your reply|返信をポスト|返信を入力)[…。.]*$/i;
       for (const control of box?.querySelectorAll?.("button, [role=button]") || []) {
         if (!/^(回复|回覆|reply|返信)$/i.test(control.textContent.trim()) ||
             control.closest(`${QUOTE_FRAME_SELECTOR}, [role="dialog"], [role="group"]`) ||
-            (control.closest("article") || article) !== article) continue;
-        for (let row = control.parentElement; row && row !== box && row !== article; row = row.parentElement) {
+            !belongsToPost(control)) continue;
+        for (let row = control.parentElement; row && row !== box && row !== article && row !== content; row = row.parentElement) {
           if (row.querySelector('article, time, [role="group"], [data-testid="tweetText"], [data-slot="post-text"]')) break;
           if ([...row.querySelectorAll("span, div, [role=textbox]")].some((node) =>
             prompt.test(node.textContent.trim()) && (node.getClientRects().length || node.closest(".x-shot-transient-hidden")))) {
-            editor = row;
+            visible.push(row);
             break;
           }
         }
-        if (editor) break;
       }
     }
-    if (!editor) return null;
+    if (!visible.length && !hidden.length) return [];
+    const rows = [...visible, ...hidden].map((editor) => replyContainer(editor, article, content, box));
+    return [...new Set(rows)];
+  }
 
-    const container = article.contains(editor) ? article : box;
+  function replyContainer(editor, article, content, box) {
+    const container = content.contains(editor) ? content : article.contains(editor) ? article : box;
     const row = editor.closest("form") || editor.closest(".cursor-text");
     let composer = row && row !== container && container.contains(row) ? row : editor;
     while (composer.parentElement && composer.parentElement !== container) {
@@ -176,19 +188,34 @@
   function xShotPostMediaElements(article, selector) {
     const nodes = xShotDeepQueryAll(article, selector);
     if (!nodes.length) return nodes;
-    const composer = xShotReplyComposer(article);
-    return composer ? nodes.filter((node) => !xShotComposedContains(composer, node)) : nodes;
+    const composers = xShotReplyComposers(article);
+    return composers.length ? nodes.filter((node) =>
+      !composers.some((row) => xShotComposedContains(row, node))) : nodes;
+  }
+
+  // XDS wraps a repost in a presentation-only article for the social row.
+  // Read its sibling as the post, but keep the outer box for rendering.
+  function xShotPostContent(article) {
+    if (!article?.matches?.('article[role="none"]')) return article;
+    const inner = article.querySelector(':scope > [id$="-social"] + article[role="none"]');
+    if (!inner || inner.matches(QUOTE_FRAME_SELECTOR)) return article;
+    const status = xShotPostLink(article);
+    const time = inner.querySelector('a[id$="-time"][href*="/status/"]');
+    return status && time?.closest("article") === inner &&
+      xShotStatusId(time.getAttribute("href")) === xShotStatusId(status.getAttribute("data-href"))
+      ? inner : article;
   }
 
   function xShotEngagementBars(article) {
     if (!article) return [];
     const box = xShotPostBox(article);
-    const composer = xShotReplyComposer(article, box);
+    const composers = xShotReplyComposers(article, box);
+    const content = xShotPostContent(article);
     const isOwnOutsideContent = (node) =>
-      (node.closest("article") || article) === article &&
+      (node.closest("article") || article) === content &&
       !node.closest(`${QUOTE_FRAME_SELECTOR}, [role="dialog"]`) &&
       !node.closest(BODY_SELECTOR) &&
-      (!composer || !composer.contains(node));
+      !composers.some((row) => row.contains(node));
 
     const results = [];
     const covered = (node) => results.some((existing) => existing === node || existing.contains?.(node));
@@ -252,7 +279,7 @@
       const embedded = link.parentElement?.closest(`${QUOTE_FRAME_SELECTOR}, [role="link"]`);
       if (link.closest("article") !== article ||
           (embedded && article.contains(embedded)) ||
-          link.closest('[data-testid="tweetText"], [dir="auto"].whitespace-pre-wrap')) continue;
+          link.closest('form, [contenteditable]:not([contenteditable="false" i]), [data-testid="tweetText"], [dir="auto"].whitespace-pre-wrap')) continue;
       const id = xShotStatusId(link.getAttribute("href"));
       if (!id) continue;
       if (link.querySelector("time")) {
@@ -295,7 +322,7 @@
     });
   }
 
-  async function xShotWaitForImageElements(images, timeout, signal, { requireLoaded = false } = {}) {
+  async function xShotWaitForImageElements(images, timeout, signal, { requireLoaded = false, ignoreHidden = false } = {}) {
     signal?.throwIfAborted();
     const pending = images.filter((image) => !image.complete);
     if (pending.length) {
@@ -323,7 +350,11 @@
         }
       });
     }
-    if (requireLoaded && images.some((image) => !image.complete || !image.naturalWidth)) {
+    // A photo can be transparent until its load handler runs. Only disregard
+    // failed placeholders that are still hidden after the wait.
+    if (requireLoaded && images.some((image) =>
+      (!image.complete || !image.naturalWidth) &&
+      (!ignoreHidden || image.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false))) {
       throw new Error("帖子图片未完整加载，请等待图片显示后重试");
     }
     return pending.length > 0;
@@ -389,8 +420,9 @@
     xShotFindPostWrapper,
     xShotPostLink,
     xShotPostBox,
-    xShotReplyComposer,
+    xShotReplyComposers,
     xShotPostMediaElements,
+    xShotPostContent,
     xShotEngagementBars,
     getStatusId,
     xShotHorizontalScroller,
