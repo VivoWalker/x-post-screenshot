@@ -3,6 +3,7 @@ let heartbeat = null;
 let idleTimer = null;
 let jobController = null;
 let videoBase = null;
+let outputJobId = null;
 let renderedPostUrl = null;
 let downloadPostUrl = null;
 let encodeWorker = null;
@@ -19,7 +20,20 @@ function downloadFormatSpec(format) {
   return { mimeType: "image/png" };
 }
 
+function createOutputUrls(blob, downloadBlob) {
+  outputJobId = jobId;
+  try {
+    renderedPostUrl = URL.createObjectURL(blob);
+    if (downloadBlob) downloadPostUrl = URL.createObjectURL(downloadBlob);
+    return { blobUrl: renderedPostUrl, ...(downloadPostUrl ? { downloadBlobUrl: downloadPostUrl } : {}) };
+  } catch (error) {
+    revokeOutputUrls();
+    throw error;
+  }
+}
+
 function revokeOutputUrls() {
+  outputJobId = null;
   if (renderedPostUrl) URL.revokeObjectURL(renderedPostUrl);
   renderedPostUrl = null;
   if (downloadPostUrl) URL.revokeObjectURL(downloadPostUrl);
@@ -84,6 +98,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 async function handleMessage(message) {
   if (message.type === "X_SHOT_RELEASE") {
+    // The service worker bounds its release wait and can start the next job first.
+    if (!message.jobId || message.jobId !== outputJobId) return { ok: true };
     revokeOutputUrls();
     if (!jobId && !recording) scheduleIdleClose();
     return { ok: true };
@@ -135,16 +151,11 @@ async function handleMessage(message) {
       if (result.timings && typeof result.timings === "object") {
         result.timings = { ...result.timings, workerCold };
       }
-      renderedPostUrl = URL.createObjectURL(blob);
-      if (downloadBlob) downloadPostUrl = URL.createObjectURL(downloadBlob);
+      const urls = createOutputUrls(blob, downloadBlob);
       finishJobLifecycle();
-      return {
-        ...result,
-        blobUrl: renderedPostUrl,
-        ...(downloadPostUrl ? { downloadBlobUrl: downloadPostUrl } : {})
-      };
+      return { ...result, ...urls };
     } catch (error) {
-      finishJobLifecycle();
+      if (jobController?.signal === signal) finishJobLifecycle();
       throw error;
     }
   }
@@ -176,26 +187,22 @@ function dispose() {
 window.addEventListener("pagehide", dispose);
 
 async function finish(forVideo, asBlob = false, outputAction = "copy", downloadFormat = "png") {
+  const controller = jobController;
   try {
     if (!forVideo) {
       const dlSpec = downloadFormatSpec(downloadFormat);
       const primarySpec = outputAction === "download" ? dlSpec : { mimeType: "image/png" };
       const extraSpec = outputAction === "both" && dlSpec.mimeType !== "image/png" ? dlSpec : null;
       if (asBlob && typeof pngStitcher.finishBlob === "function" && typeof URL?.createObjectURL === "function") {
-        const { signal } = jobController;
+        const { signal } = controller;
         const { blob, downloadBlob, ...result } = await pngStitcher.finishBlob(
           (canvas, opts) => encodePngInWorker(canvas, signal, opts),
           { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
         );
-        revokeOutputUrls();
-        renderedPostUrl = URL.createObjectURL(blob);
-        if (downloadBlob) downloadPostUrl = URL.createObjectURL(downloadBlob);
+        signal.throwIfAborted();
+        const urls = createOutputUrls(blob, downloadBlob);
         finishJobLifecycle();
-        return {
-          ...result,
-          blobUrl: renderedPostUrl,
-          ...(downloadPostUrl ? { downloadBlobUrl: downloadPostUrl } : {})
-        };
+        return { ...result, ...urls };
       }
       const res = pngStitcher.finish(primarySpec.mimeType, primarySpec.quality, extraSpec);
       finishJobLifecycle();
@@ -210,10 +217,11 @@ async function finish(forVideo, asBlob = false, outputAction = "copy", downloadF
     videoBase.getContext("2d").drawImage(source, 0, 0, videoBase.width, videoBase.height);
     return { ok: true };
   } catch (error) {
-    if (!forVideo) finishJobLifecycle();
+    if (!forVideo && controller === jobController) finishJobLifecycle();
     throw error;
   } finally {
-    pngStitcher.abort();
+    // finish/finishBlob release their own canvas. Video transfers it here.
+    if (forVideo) pngStitcher.abort();
   }
 }
 

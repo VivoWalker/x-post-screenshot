@@ -179,7 +179,7 @@ test("frame boundaries are contiguous and page is restored after repeated captur
   }
   // Consecutive pure-PNG captures reuse the warm Offscreen document instead of recreating it.
   assert.equal(offscreenCreates, 1);
-  assert.ok(f.trace.some((m) => m.type === "X_SHOT_RELEASE"));
+  assert.deepEqual(f.trace.filter(m => m.type === "X_SHOT_RELEASE").map(m => m.jobId), ["first", "second"]);
 });
 
 for (const [name, invalidate] of Object.entries({

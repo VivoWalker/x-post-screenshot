@@ -184,11 +184,16 @@ class XShotPngStitcher {
   }
 
   async finishBlob(encodeImage, { mimeType = "image/png", quality, extraFormat = null } = {}) {
+    const job = this.job;
     try {
       const { canvas, width, height, scaled } = this.finalizeCanvas();
-      const encode = (type, q) => encodeImage
-        ? encodeImage(canvas, { mimeType: type, quality: q })
-        : new Promise((resolve) => canvas.toBlob(resolve, type, q));
+      const encode = async (type, q) => {
+        const blob = await (encodeImage
+          ? encodeImage(canvas, { mimeType: type, quality: q })
+          : new Promise((resolve) => canvas.toBlob(resolve, type, q)));
+        if (this.job !== job) throw new Error("截图任务已取消");
+        return blob;
+      };
       const blob = await encode(mimeType, quality);
       if (!blob?.size) throw new Error("PNG 编码失败");
       let downloadBlob;
@@ -198,7 +203,7 @@ class XShotPngStitcher {
       }
       return { ok: true, blob, ...(downloadBlob ? { downloadBlob } : {}), width, height, scaled };
     } finally {
-      this.abort();
+      if (this.job === job) this.abort();
     }
   }
 

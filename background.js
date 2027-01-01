@@ -174,7 +174,7 @@ installCaptureController(async (job, selection, snapshot) => {
   if (canReuse && await bounded(hasOffscreenDocument(), 3000)) {
     offscreenPool.reusable = true;
     await bounded(
-      chrome.runtime.sendMessage({ target: "offscreen", type: "X_SHOT_RELEASE" }).catch(() => {}),
+      chrome.runtime.sendMessage({ target: "offscreen", type: "X_SHOT_RELEASE", jobId: job.id }).catch(() => {}),
       1500
     );
     scheduleOffscreenIdleClose();
