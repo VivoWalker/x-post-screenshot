@@ -1177,6 +1177,11 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     await waitForImages(false, signal);
     hideTransientUi();
     await animationFrames(2, signal);
+    // The first frame may skip X_SHOT_SCROLL. Recheck the painted viewport
+    // for newly mounted photos and reply controls before measuring the crop.
+    const hid = hideTransientUi();
+    const waited = await waitForImages(true, signal);
+    if (hid || waited) await animationFrames(2, signal);
     signal.throwIfAborted();
 
     state.bounds = captureBounds();
@@ -1701,7 +1706,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       if (!mediaBlock.querySelector("video")) mediaBlock.classList.add("x-shot-original-media-hidden");
       mediaBlock.insertAdjacentElement("afterend", gallery);
       state.expandedMedia.push({ original: mediaBlock, gallery });
-      await waitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal);
+      await xShotWaitForImageElements(Array.from(gallery.querySelectorAll("img")), 3000, signal, { requireLoaded: true });
       signal.throwIfAborted();
       if (layout !== "original" && items.length >= 2) {
         const measured = xShotMeasuredGalleryItems(gallery, items);
@@ -1815,13 +1820,13 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     // originals never contribute to either the layout or the current frame.
     const images = state.selectedArticles.flatMap((article) => xShotDeepQueryAll(article, "img"))
       .filter((image) => {
-        const rect = image.getBoundingClientRect();
         if (!image.getClientRects().length) return false;
         if (!visibleOnly && image.loading !== "lazy") return true;
-        return rect.bottom >= 0 && rect.top < window.innerHeight &&
-          rect.right >= 0 && rect.left < window.innerWidth;
+        const rect = image.getBoundingClientRect();
+        return rect.bottom > 0 && rect.top < window.innerHeight &&
+          rect.right > 0 && rect.left < window.innerWidth;
       });
-    const waitedLoad = await waitForImageElements(images, 1500, signal);
+    const waitedLoad = await xShotWaitForImageElements(images, 1500, signal, { requireLoaded: true, ignoreHidden: true });
     const waitedDecode = visibleOnly ? await decodeReadyImages(images, 350, signal) : false;
     return waitedLoad || waitedDecode;
   }
@@ -1853,10 +1858,6 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
     signal.throwIfAborted();
     return performance.now() - started > 8;
-  }
-
-  async function waitForImageElements(images, timeout, signal) {
-    return xShotWaitForImageElements(images, timeout, signal, { requireLoaded: true });
   }
 
   function animationFrames(count, signal) {

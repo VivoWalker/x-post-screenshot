@@ -1051,6 +1051,61 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.page.evaluate("[scrollY,carousel.scrollLeft]"), [0, 50])
         self.assertFalse(self.page.evaluate("request('X_SHOT_SCROLL',{y:150})")["ok"])
 
+    def test_first_viewport_decodes_images_mounted_during_preparation(self):
+        self.select()
+        outcome = self.page.evaluate("""async () => {
+          const source = document.createElement("canvas").toDataURL();
+          const decoded = [];
+          function install(label, offscreen) {
+            const image = new Image();
+            image.src = source;
+            if (offscreen) image.style.cssText = "position:absolute;top:1800px";
+            image.decode = async () => {
+              await new Promise(resolve => setTimeout(resolve, 25));
+              decoded.push(label);
+            };
+            reply.append(image);
+          }
+          install("visible", false);
+          install("below-fold", true);
+          requestAnimationFrame(() => install("mounted on first paint", false));
+          const prepared = await request("X_SHOT_PREPARE", {selection:selection.selection,stillOnly:true});
+          return {ok:prepared.ok, decoded, scrollY};
+        }""")
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(outcome["scrollY"], 0)
+        self.assertCountEqual(outcome["decoded"], ["visible", "mounted on first paint"])
+        self.page.evaluate("complete({ok:true})")
+
+    def test_initially_transparent_photo_can_finish_loading_before_first_capture(self):
+        self.select()
+        self.page.route("https://images.example/**", self.stall_request)
+        outcome = self.page.evaluate("""async () => {
+          const image = new Image();
+          image.style.opacity = "0";
+          image.onload = () => { image.style.opacity = "1"; };
+          image.src = "https://images.example/placeholder";
+          reply.append(image);
+          setTimeout(() => { image.src = document.createElement("canvas").toDataURL(); }, 180);
+          const prepared = await request("X_SHOT_PREPARE", {selection:selection.selection,stillOnly:true});
+          return {ok:prepared.ok, width:image.naturalWidth, opacity:getComputedStyle(image).opacity};
+        }""")
+        self.assertEqual(outcome, {"ok": True, "width": 300, "opacity": "1"})
+        self.page.evaluate("complete({ok:true})")
+
+    def test_invisible_broken_placeholders_do_not_block_original_capture(self):
+        self.select()
+        self.page.evaluate("""() => {
+          reply.insertAdjacentHTML("beforeend",
+            '<div style="opacity:0"><img src="data:image/png;base64,AA=="></div>' +
+            '<img style="visibility:hidden" src="data:image/png;base64,AA==">');
+        }""")
+        prepared = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection,stillOnly:true})")
+        self.assertTrue(prepared["ok"], prepared)
+        result = self.page.evaluate("request('X_SHOT_SCROLL',{y:80})")
+        self.assertTrue(result["ok"], result)
+        self.page.evaluate("complete({ok:true})")
+
     def test_image_timeout_and_dom_replacement(self):
         self.select()
         self.page.route("https://images.example/**", self.stall_request)

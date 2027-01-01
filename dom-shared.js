@@ -322,7 +322,7 @@
     });
   }
 
-  async function xShotWaitForImageElements(images, timeout, signal, { requireLoaded = false } = {}) {
+  async function xShotWaitForImageElements(images, timeout, signal, { requireLoaded = false, ignoreHidden = false } = {}) {
     signal?.throwIfAborted();
     const pending = images.filter((image) => !image.complete);
     if (pending.length) {
@@ -350,7 +350,11 @@
         }
       });
     }
-    if (requireLoaded && images.some((image) => !image.complete || !image.naturalWidth)) {
+    // A photo can be transparent until its load handler runs. Only disregard
+    // failed placeholders that are still hidden after the wait.
+    if (requireLoaded && images.some((image) =>
+      (!image.complete || !image.naturalWidth) &&
+      (!ignoreHidden || image.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false))) {
       throw new Error("帖子图片未完整加载，请等待图片显示后重试");
     }
     return pending.length > 0;
