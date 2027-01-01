@@ -19,6 +19,7 @@ const X_SHOT_OPTION_KEYS = [
 const MAX_QUEUED_BACKGROUND_JOBS = 10;
 const staleWorkTabCleanup = removeInterruptedWorkTabs().catch(() => {});
 let activeCapture = null;
+let recordingGrantRevision = 0;
 const pendingBackgroundJobs = [];
 const CAPTURE_WINDOW_MS = 1100;
 const captureCallTimes = [];
@@ -190,6 +191,7 @@ function installCaptureController(run, cleanup, selectionOptions) {
   extensionApi.action.onClicked.addListener(activate);
   extensionApi.commands.onCommand.addListener((command) => { if (command === "start-capture") activate(); });
   extensionApi.permissions?.onRemoved?.addListener(({ permissions = [] }) => {
+    if (permissions.includes("tabCapture") || permissions.includes("downloads")) recordingGrantRevision++;
     if (activeCapture?.downloading && permissions.includes("downloads")) {
       activeCapture.controller.abort(new Error("下载权限已撤销，请检查浏览器下载记录"));
     }
@@ -462,6 +464,7 @@ async function ensureContentInjected(tabId, { css = true } = {}) {
 }
 
 async function applyPendingPermissionSetting() {
+  const revision = recordingGrantRevision;
   const stores = [extensionApi.storage?.session, extensionApi.storage?.local].filter(
     (store) => typeof store?.get === "function" && typeof store?.remove === "function"
   );
@@ -475,7 +478,9 @@ async function applyPendingPermissionSetting() {
       continue;
     }
     const checks = await Promise.all(["tabCapture", "downloads"].map(hasOptionalPermission));
-    if (!checks.every(Boolean)) continue;
+    // A permission removal may arrive while these asynchronous checks are in flight.
+    if (revision !== recordingGrantRevision) return;
+    if (!checks.every(Boolean) || Date.now() > intent.expiresAt) continue;
     await extensionApi.storage?.local?.set?.({ [intent.key]: intent.value });
     await store.remove(PENDING_PERMISSION_KEY);
   }

@@ -155,6 +155,7 @@ function createOptionsEnv({
     getEl,
     events,
     docClasses,
+    chrome,
     storageLocal,
     storageSession,
     isClosed: () => closed,
@@ -204,7 +205,11 @@ test("outputAction saves preference before requesting downloads permission", asy
 
   const select = env.getEl("output-action");
   select.value = "both";
-  await select.fire("change");
+  // Firefox requires permissions.request to run inside the input handler.
+  const saving = select.fire("change");
+  const requestedDuringGesture = env.events.some(e => e.type === "permissions.request");
+  await saving;
+  assert.equal(requestedDuringGesture, true);
 
   const setIdx = env.events.findIndex((e) => e.type === "storage.local.set" && e.fields.outputAction === "both");
   const reqIdx = env.events.findIndex((e) => e.type === "permissions.request");
@@ -268,4 +273,53 @@ test("a blocked downloads prompt reports page fallback without losing the saved 
   assert.equal(env.storageLocal.outputAction, "download");
   assert.equal(select.value, "download");
   assert.match(env.getEl("output-action-status").textContent, /页面方式/);
+});
+
+test("a stale successful permission response cannot switch recording back on", async () => {
+  const env = createOptionsEnv();
+  await env.flush();
+  // Simulate revocation after the native dialog accepted, before the popup resumes.
+  env.chrome.permissions.request = async () => true;
+  const toggle = env.getEl("mp4-enabled");
+  toggle.checked = true;
+  await toggle.fire("change");
+  assert.equal(toggle.checked, false);
+  assert.notEqual(env.storageLocal.mp4Enabled, true);
+  assert.match(env.getEl("mp4-status").textContent, /权限/);
+});
+
+test("live storage updates must not claim recording is enabled without both grants", async () => {
+  const env = createOptionsEnv({ grantedPermissions: ["downloads"] });
+  await env.flush();
+  await env.chrome.storage.local.set({mp4Enabled: true});
+  await env.flush();
+  assert.equal(env.getEl("mp4-enabled").checked, false);
+  assert.match(env.getEl("mp4-status").textContent, /权限/);
+});
+
+test("a slow grant check in an open settings page cannot override a newer disabled preference", async () => {
+  const env = createOptionsEnv();
+  await env.flush();
+  let finish;
+  env.chrome.permissions.contains = () => new Promise(resolve => { finish = resolve; });
+  await env.chrome.storage.local.set({mp4Enabled: true});
+  assert.equal(typeof finish, "function");
+  await env.chrome.storage.local.set({mp4Enabled: false});
+  finish(true);
+  await env.flush();
+  assert.equal(env.getEl("mp4-enabled").checked, false);
+});
+
+test("a successful save without an onChanged event remains the rollback value", async () => {
+  const env = createOptionsEnv();
+  await env.flush();
+  const select = env.getEl("download-format");
+  env.chrome.storage.local.set = async fields => Object.assign(env.storageLocal, fields);
+  select.value = "webp";
+  await select.fire("change");
+  env.chrome.storage.local.set = async () => { throw new Error("write failed"); };
+  select.value = "jpeg";
+  await select.fire("change");
+  assert.equal(select.value, "webp");
+  assert.equal(env.storageLocal.downloadFormat, "webp");
 });

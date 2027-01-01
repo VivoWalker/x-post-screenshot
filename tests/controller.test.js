@@ -1977,6 +1977,24 @@ for (const browserName of ["chrome", "firefox"]) {
   });
 }
 
+test("revocation wins over in-flight grant checks for a dismissed popup", async () => {
+  const session = { xShotPendingPermissionSetting: {
+    key: "mp4Enabled", value: true, needed: ["downloads", "tabCapture"], expiresAt: Date.now() + 60000
+  } };
+  const settings = { mp4Enabled: false };
+  const f = fixture(settings, session);
+  const resolveChecks = [];
+  f.chrome.permissions.contains = () => new Promise(resolve => resolveChecks.push(resolve));
+  const applying = f.context.applyPendingPermissionSetting();
+  await new Promise(setImmediate);
+  assert.equal(resolveChecks.length, 2);
+  f.chrome.permissions.onRemoved.fire({ permissions: ["downloads"] });
+  for (const resolve of resolveChecks) resolve(true);
+  await applying;
+  assert.equal(settings.mp4Enabled, false);
+  assert.equal(session.xShotPendingPermissionSetting, undefined);
+});
+
 test("revoking a recording permission also clears the saved opt-in and pending request", async () => {
   for (const revoked of ["tabCapture", "downloads"]) {
     const pending = { key: "mp4Enabled", value: true, needed: ["tabCapture", "downloads"], expiresAt: Date.now() + 5_000 };

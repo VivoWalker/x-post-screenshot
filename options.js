@@ -155,9 +155,12 @@ async function hasGrants(needed) {
 }
 
 async function ensureOptionalPermissions(needed, pendingIntent = null) {
-  if (await hasGrants(needed)) return true;
-  if (typeof ext.permissions?.request !== "function") return false;
-  const missing = needed.filter(name => optionalPermissions.includes(name));
+  const optional = needed.filter(name => optionalPermissions.includes(name));
+  if (!optional.length) return true;
+  // Firefox requires a synchronous call from the user's change handler.
+  // Requesting an already granted download permission does not prompt again.
+  if (pendingIntent && await hasGrants(needed)) return true;
+  if (typeof ext.permissions?.request !== "function") return hasGrants(needed);
 
   const store = pendingIntent ? pendingStore() : null;
   if (pendingIntent && typeof store?.set === "function") {
@@ -165,7 +168,7 @@ async function ensureOptionalPermissions(needed, pendingIntent = null) {
       await store.set({
         [PENDING_PERMISSION_KEY]: {
           ...pendingIntent,
-          needed: missing,
+          needed: optional,
           expiresAt: Date.now() + 120_000
         }
       });
@@ -173,7 +176,8 @@ async function ensureOptionalPermissions(needed, pendingIntent = null) {
   }
 
   try {
-    return Boolean(await ext.permissions.request({ permissions: missing }));
+    const granted = await ext.permissions.request({ permissions: optional });
+    return Boolean(granted) && await hasGrants(needed);
   } catch {
     // Browser policy can reject the request without showing a prompt.
     return false;
@@ -183,7 +187,7 @@ async function ensureOptionalPermissions(needed, pendingIntent = null) {
 }
 
 async function setupSettingControl({
-  prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave, afterSave, requiredGrants
+  prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave, onSave, requiredGrants
 }) {
   if (!enabled) return;
   document.getElementById(`${prefix}-settings`).hidden = false;
@@ -191,23 +195,29 @@ async function setupSettingControl({
   const status = document.getElementById(`${prefix}-status`);
   const storage = ext.storage.local;
   let saved;
-  try {
-    saved = parse((await storage.get(key))[key]);
-    if (saved && requiredGrants && !(await hasGrants(requiredGrants))) {
-      saved = false;
-      status.textContent = "录制或下载权限不可用，当前仅截取静态图片。请重新开启录制以授权。";
+  let revision = 0;
+  async function applyStored(value) {
+    const current = ++revision;
+    const parsed = parse(value);
+    const blocked = parsed && requiredGrants && !(await hasGrants(requiredGrants));
+    if (revision !== current) return;
+    saved = blocked ? false : parsed;
+    if (requiredGrants) {
+      status.textContent = blocked ? "录制或下载权限不可用，当前仅截取静态图片。请重新开启录制以授权。" : "";
     }
+    writeControl(control, saved);
+  }
+  ext.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes[key]) void applyStored(changes[key].newValue);
+  });
+  try {
+    const stored = await storage.get(key);
+    if (!revision) await applyStored(stored[key]);
   } catch {
     status.textContent = "读取设置失败，请刷新页面后重试。";
     return;
   }
 
-  writeControl(control, saved);
-  ext.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || !changes[key]) return;
-    saved = parse(changes[key].newValue);
-    writeControl(control, saved);
-  });
   control.addEventListener("change", async () => {
     control.disabled = true;
     status.textContent = "";
@@ -222,12 +232,13 @@ async function setupSettingControl({
         }
         if (check?.message) status.textContent = check.message;
       }
-      await storage.set({ [key]: nextValue });
-      saved = nextValue;
-      if (afterSave) {
-        const note = await afterSave(nextValue);
-        if (note?.message) status.textContent = note.message;
-      }
+      // Start the write first so dismissing the popup cannot lose the preference.
+      // Do not await it before requesting the optional download permission.
+      const writing = revision;
+      const [, note] = await Promise.all([storage.set({ [key]: nextValue }), onSave?.(nextValue)]);
+      // An unchanged value can be saved without a storage.onChanged event.
+      if (revision === writing) await applyStored(nextValue);
+      if (note?.message) status.textContent = note.message;
     } catch {
       writeControl(control, saved);
       status.textContent = "保存设置失败，请重试。";
@@ -267,8 +278,7 @@ setupSettingControl({
   key: "outputAction",
   ...selectSetting(["copy", "both", "download"], "copy"),
   enabled: hasStorage,
-  // Persist download preference before requesting optional permission so popup dismissal cannot lose it.
-  afterSave: async (value) => {
+  onSave: async (value) => {
     if ((value === "download" || value === "both") && optionalPermissions.includes("downloads")) {
       const granted = await ensureOptionalPermissions(["downloads"]);
       if (!granted) return { message: "未授予扩展下载权限，将使用页面方式直接下载到默认下载目录。" };
