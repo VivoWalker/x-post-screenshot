@@ -74,7 +74,8 @@ class PostRenderSmoke(unittest.TestCase):
             route.fulfill(status=302, headers={"location": "https://outside.test/private",
                                               "Access-Control-Allow-Origin": ORIGIN})
         elif url == PHOTO + "?pending":
-            return
+            # Aborting the renderer's fetch doesn't finish Playwright's route.
+            self.addCleanup(route.abort)
         else:
             route.fulfill(status=404, headers={"Access-Control-Allow-Origin": ORIGIN})
 

@@ -73,6 +73,7 @@ class BrowserSmoke(unittest.TestCase):
 
     def setUp(self):
         self.ctx = self.browser.new_context()
+        self.addCleanup(self.ctx.close)
         self.page = self.ctx.new_page()
         self.page.route("https://x.com/**", lambda r: r.fulfill(content_type="text/html", body=PAGE))
         self.page.goto("https://x.com/b/status/2")
@@ -90,8 +91,9 @@ class BrowserSmoke(unittest.TestCase):
           window.request = (type, extra = {}) => respond({type, jobId: selection.jobId, ...extra});
         }""")
 
-    def tearDown(self):
-        self.ctx.close()
+    def stall_request(self, route):
+        # Keep the request pending for the test, then release it before ctx.close.
+        self.addCleanup(route.abort)
 
     def script(self, name):
         if name in ("content.js", "post-snapshot.js"):
@@ -236,7 +238,7 @@ class BrowserSmoke(unittest.TestCase):
         self.page.evaluate("Object.defineProperty(document, 'hidden', {value:true, configurable:true})")
         self.script("post-snapshot.js")
         self.script("content.js")
-        self.page.route("https://pbs.twimg.com/**", lambda route: None)
+        self.page.route("https://pbs.twimg.com/**", self.stall_request)
         self.page.evaluate("""() => {
           window.scrollTo(0, 420);
           reply.innerHTML = '<a href="/b/status/2"><time>today</time></a>' +
@@ -890,16 +892,13 @@ class BrowserSmoke(unittest.TestCase):
 
     def test_image_timeout_and_dom_replacement(self):
         self.select()
-        pending = []
-        self.page.route("https://images.example/**", lambda route: pending.append(route))
+        self.page.route("https://images.example/**", self.stall_request)
         self.page.evaluate("""() => {
           const replacement = reply.cloneNode(true); reply.replaceWith(replacement);
           const img=document.createElement('img'); img.src='https://images.example/pending'; replacement.append(img);
         }""")
         result = self.page.evaluate("request('X_SHOT_PREPARE',{selection:selection.selection})")
         self.assertIn("未完整加载", result["error"])
-        for route in pending:
-            route.abort()
         self.page.evaluate("request('X_SHOT_RESTORE')")
         self.assertFalse(self.page.evaluate("document.documentElement.classList.contains('x-shot-capturing')"))
 
