@@ -108,9 +108,9 @@ function waitForDownload(id, label = "PNG", signal) {
   const downloads = extensionApi.downloads;
   return new Promise((resolve, reject) => {
     let settled = false;
-    const timeout = setTimeout(() => {
-      cancel(new Error(`${label} 下载超时`));
-    }, 120000);
+    let timeout;
+    const changed = downloads?.onChanged;
+    const erased = downloads?.onErased;
     function cancel(error) {
       if (settled) return;
       finish(error);
@@ -122,7 +122,9 @@ function waitForDownload(id, label = "PNG", signal) {
       settled = true;
       clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);
-      downloads.onChanged.removeListener(onChanged);
+      // Revocation may invalidate the API while an event is being delivered.
+      try { changed?.removeListener(onChanged); } catch { /* permission lost */ }
+      try { erased?.removeListener(onErased); } catch { /* permission lost */ }
       if (error) reject(error); else resolve();
     }
     function onChanged(change) {
@@ -130,9 +132,19 @@ function waitForDownload(id, label = "PNG", signal) {
       if (change.state.current === "complete") finish();
       if (change.state.current === "interrupted") finish(new Error(`${label} 下载中断`));
     }
-    downloads.onChanged.addListener(onChanged);
-    signal?.addEventListener("abort", abort, { once: true });
+    function onErased(erasedId) {
+      if (erasedId === id) finish(new Error(`${label} 下载记录已移除，无法确认下载结果`));
+    }
     if (signal?.aborted) return abort();
+    if (!changed?.addListener) return finish(new Error("下载权限不可用，请检查浏览器下载记录"));
+    try {
+      changed.addListener(onChanged);
+      erased?.addListener(onErased);
+    } catch (error) {
+      return finish(error);
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    timeout = setTimeout(() => cancel(new Error(`${label} 下载超时`)), 120000);
     Promise.resolve().then(() => downloads.search({ id })).then(([item]) => {
       if (!item) return finish(new Error(`找不到 ${label} 下载任务`));
       if (item.state === "complete") finish();
@@ -177,6 +189,11 @@ function installCaptureController(run, cleanup, selectionOptions) {
   }
   extensionApi.action.onClicked.addListener(activate);
   extensionApi.commands.onCommand.addListener((command) => { if (command === "start-capture") activate(); });
+  extensionApi.permissions?.onRemoved?.addListener(({ permissions = [] }) => {
+    if (activeCapture?.downloading && permissions.includes("downloads")) {
+      activeCapture.controller.abort(new Error("下载权限已撤销，请检查浏览器下载记录"));
+    }
+  });
   extensionApi.permissions?.onAdded?.addListener(() => {
     void applyPendingPermissionSetting().catch(() => {});
   });

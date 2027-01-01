@@ -1795,6 +1795,67 @@ test("cancellation and synchronous search failure release download listeners", a
   assert.equal(changed.listeners.size, 0);
 });
 
+test("removing a tracked download ends only its wait and clears both listeners", async () => {
+  const f = fixture();
+  const onChanged = event();
+  const onErased = event();
+  f.chrome.downloads = { onChanged, onErased, search: async () => [{ state: "in_progress" }] };
+  const first = f.context.waitForDownload(41, "WebP");
+  const second = f.context.waitForDownload(42);
+  onErased.fire(41);
+  onChanged.fire({ id: 42, state: { current: "complete" } });
+  // A queued message for the old ID cannot turn an erased download into a success.
+  onChanged.fire({ id: 41, state: { current: "complete" } });
+  await assert.rejects(first, /WebP.*移除/);
+  await second;
+  assert.equal(onChanged.listeners.size, 0);
+  assert.equal(onErased.listeners.size, 0);
+});
+
+test("revoking downloads while saving releases the queue without claiming success", async () => {
+  const f = fixture();
+  const cancelled = [];
+  const changed = event();
+  let searches = 0;
+  f.chrome.downloads = {
+    onChanged: changed,
+    download: async () => 42,
+    search: async () => { searches++; return [{ state: "in_progress" }]; },
+    cancel: async id => cancelled.push(id)
+  };
+  f.context.fetch = async () => ({ blob: async () => new Blob(["fixture"], { type: "image/png" }) });
+  f.chrome.runtime.sendMessage = async msg => msg.type === "X_SHOT_RENDER_POSTS"
+    ? { ok: true, blobUrl: "blob:example", width: 50, height: 40 } : { ok: true };
+  const send = id => f.send("X_SHOT_SELECTION", id, {
+    selection: {outputAction: "download"}, snapshot: {posts: [{id: "42", text: "ready"}]}
+  });
+  const first = send("first");
+  await new Promise(setImmediate);
+  assert.equal(searches, 1);
+  const next = send("second");
+  f.chrome.permissions.onRemoved.fire({ permissions: ["downloads"] });
+  f.chrome.permissions.contains = async () => false;
+  f.context.blobToDataUrl = async () => "data:image/png;base64,YWJj";
+  changed.fire({ id: 42, state: {current:"complete"} });
+  const [interrupted, recovered] = await Promise.all([first, next]);
+  assert.match(interrupted.error || "", /下载权限/);
+  assert.equal(recovered.ok, true, recovered.error);
+  assert.deepEqual(cancelled, [42]);
+  assert.equal(changed.listeners.size, 0);
+  assert.equal(f.trace.filter(m => m.type === "X_SHOT_DOWNLOAD").length, 1);
+  assert.ok(!f.trace.some(m => m.type === "X_SHOT_NOTICE" && m.text?.includes("已保存")));
+});
+
+test("losing the download API during cleanup cannot strand the capture", async () => {
+  const f = fixture();
+  const changed = event();
+  f.chrome.downloads = { onChanged: changed, search: async () => [{ state: "in_progress" }] };
+  const waiting = f.context.waitForDownload(42);
+  changed.removeListener = () => { throw Error("permission lost"); };
+  changed.fire({ id: 42, state: {current:"interrupted"} });
+  await assert.rejects(waiting, /下载中断/);
+});
+
 test("download ID arriving after a start timeout is cancelled", async () => {
   const f = fixture();
   const cancelled = [];
