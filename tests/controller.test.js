@@ -17,12 +17,17 @@ function fixture(settings = {}, session = {}) {
     viewportWidth: 200, documentHeight: 240, scrollY: 0 };
   const trace = [];
   const chrome = {
+    permissions: { onRemoved: event() },
     windows: { onFocusChanged: event(), onRemoved: event(), get: async () => ({ focused: true }) },
     action: { onClicked: event() }, commands: { onCommand: event() },
     storage: {
-      local: { get: async (keys) => Object.fromEntries(
-        (Array.isArray(keys) ? keys : [keys]).filter((key) => Object.hasOwn(settings, key)).map((key) => [key, settings[key]])
-      ) },
+      local: {
+        set: async fields => Object.assign(settings, fields),
+        remove: async key => { delete settings[key]; },
+        get: async (keys) => Object.fromEntries(
+          (Array.isArray(keys) ? keys : [keys]).filter((key) => Object.hasOwn(settings, key)).map((key) => [key, settings[key]])
+        )
+      },
       session: {
         get: async () => ({ ...session }),
         set: async (fields) => { Object.assign(session, fields); },
@@ -537,26 +542,32 @@ test("worker restart removes recorded work tabs still on the expected X post", a
   assert.deepEqual(session, { elsewhere: true });
 });
 
-test("enabled MP4 encoder failure interrupts pending playback and restores the tab", async () => {
-  const f = fixture({ mp4Enabled: true });
-  const send = f.chrome.tabs.sendMessage;
-  f.chrome.tabCapture = { getMediaStreamId: async () => "stream" };
-  f.chrome.tabs.sendMessage = async (id, m) => {
-    const result = await send(id, m);
-    if (m.type === "X_SHOT_PREPARE") { result.hasVideo = true; result.capture.height = 90; }
-    if (m.type === "X_SHOT_VIDEO_WAIT") {
-      f.chrome.runtime.onMessage.fire({ type: "X_SHOT_RECORD_ERROR", jobId: m.jobId, error: "encoder failed" },
-        { url: f.chrome.runtime.getURL("offscreen.html") }, () => {});
-      return new Promise(() => {});
-    }
-    return result;
-  };
-  assert.equal((await f.start()).error, "encoder failed");
-  assert.equal(f.trace.find((message) => message.type === "X_SHOT_PREPARE").stillOnly, false);
-  assert.equal(f.trace.find((message) => message.type === "X_SHOT_FINISH").forVideo, true);
-  assert.equal(f.trace.at(-1).type, "X_SHOT_RESTORE");
-  assert.equal(f.chrome.offscreen.open, false);
-});
+for (const interruption of ["encoder failure", "permission revocation"]) {
+  test(`MP4 ${interruption} interrupts pending playback and restores the tab`, async () => {
+    const f = fixture({ mp4Enabled: true });
+    const send = f.chrome.tabs.sendMessage;
+    f.chrome.tabCapture = { getMediaStreamId: async () => "stream" };
+    f.chrome.tabs.sendMessage = async (id, m) => {
+      const result = await send(id, m);
+      if (m.type === "X_SHOT_PREPARE") { result.hasVideo = true; result.capture.height = 90; }
+      if (m.type === "X_SHOT_VIDEO_WAIT") {
+        if (interruption === "permission revocation") {
+          f.chrome.permissions.onRemoved.fire({ permissions: ["tabCapture"] });
+        } else {
+          f.chrome.runtime.onMessage.fire({ type: "X_SHOT_RECORD_ERROR", jobId: m.jobId, error: "encoder failed" },
+            { url: f.chrome.runtime.getURL("offscreen.html") }, () => {});
+        }
+        return new Promise(() => {});
+      }
+      return result;
+    };
+    assert.match((await f.start()).error, interruption === "permission revocation" ? /权限已撤销/ : /encoder failed/);
+    assert.equal(f.trace.find((message) => message.type === "X_SHOT_PREPARE").stillOnly, false);
+    assert.equal(f.trace.find((message) => message.type === "X_SHOT_FINISH").forVideo, true);
+    assert.equal(f.trace.at(-1).type, "X_SHOT_RESTORE");
+    assert.equal(f.chrome.offscreen.open, false);
+  });
+}
 
 test("download completion and interruption both remove listeners and use parameterized format label", async () => {
   const f = fixture();
@@ -1904,3 +1915,58 @@ for (const browserName of ["chrome", "firefox"]) {
     }
   });
 }
+
+test("revoking a recording permission also clears the saved opt-in and pending request", async () => {
+  for (const revoked of ["tabCapture", "downloads"]) {
+    const pending = { key: "mp4Enabled", value: true, needed: ["tabCapture", "downloads"], expiresAt: Date.now() + 5_000 };
+    const settings = { mp4Enabled: true, outputAction: "download", xShotPendingPermissionSetting: pending };
+    const session = { xShotPendingPermissionSetting: pending };
+    const f = fixture(settings, session);
+    f.chrome.permissions.onRemoved.fire({ origins: ["https://x.com/*"] });
+    await new Promise(setImmediate);
+    assert.equal(settings.mp4Enabled, true);
+    f.chrome.permissions.onRemoved.fire({ permissions: [revoked] });
+    await new Promise(setImmediate);
+    assert.equal(settings.mp4Enabled, false);
+    assert.equal(settings.outputAction, "download");
+    assert.equal(settings.xShotPendingPermissionSetting, undefined);
+    assert.equal(session.xShotPendingPermissionSetting, undefined);
+    // Granting downloads again to save a still image must not restart MP4 recording.
+    f.chrome.permissions.contains = async () => true;
+    await f.context.applyPendingPermissionSetting();
+    assert.equal((await f.context.chromeSelectionOptions()).recordMp4, false);
+  }
+});
+
+test("failed permission checks disable optional features without blocking selection", async () => {
+  const f = fixture({ mp4Enabled: true, outputAction: "both" });
+  f.chrome.permissions.contains = async () => { throw new Error("permissions unavailable"); };
+  const options = await f.context.chromeSelectionOptions();
+  assert.equal(options.recordMp4, false);
+  assert.equal(options.outputAction, "both");
+  assert.equal(await f.context.hasOptionalPermission("downloads"), false);
+});
+
+test("cancelling during a progress notice never opens another work tab", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  let opened = 0;
+  const job = { tabId: 3, windowId: 8, controller, step(fn) { controller.signal.throwIfAborted(); return fn(); } };
+  f.chrome.tabs.sendMessage = async () => { controller.abort(Error("cancelled")); };
+  f.chrome.tabs.create = async () => { opened++; return { id: 77 }; };
+  f.chrome.tabs.get = async () => null;
+  await assert.rejects(f.context.readPostInWorkTab(job, "42"), /cancelled/);
+  assert.equal(opened, 0);
+});
+
+test("recovery leaves a previously navigated tab alone even if a pending URL matches the work post", async () => {
+  const f = fixture({}, { "backgroundWorkTab:42": "12", "backgroundWorkTab:43": "12" });
+  const closed = [];
+  f.chrome.tabs.get = async id => ({
+    active: false, pendingUrl: "https://x.com/author/status/12",
+    url: id === 42 ? "https://x.com/home" : "about:blank"
+  });
+  f.chrome.tabs.remove = async id => closed.push(id);
+  await vm.runInContext("staleWorkTabCleanup", f.context);
+  assert.deepEqual(closed, [43]);
+});

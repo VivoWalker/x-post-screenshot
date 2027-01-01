@@ -15,6 +15,7 @@ const firefoxShortcuts = typeof ext.commands?.openShortcutSettings === "function
 const manifest = ext.runtime.getManifest();
 const permissions = manifest.permissions || [];
 const optionalPermissions = manifest.optional_permissions || [];
+const mp4Grants = ["tabCapture", "downloads"];
 const hasStorage = permissions.includes("storage") && Boolean(ext.storage?.local);
 const supportsMp4 = (permissions.includes("tabCapture") || optionalPermissions.includes("tabCapture")) && hasStorage;
 
@@ -143,15 +144,20 @@ async function clearPendingPermission() {
   } catch { /* ignore */ }
 }
 
-async function ensureOptionalPermissions(needed, pendingIntent = null) {
-  const missing = needed.filter((name) => !permissions.includes(name));
-  if (!missing.length) return true;
-  if (typeof ext.permissions?.contains === "function") {
-    try {
-      if (await ext.permissions.contains({ permissions: missing })) return true;
-    } catch { /* proceed to request */ }
+async function hasGrants(needed) {
+  const optional = needed.filter(name => optionalPermissions.includes(name));
+  if (!optional.length) return true;
+  try {
+    return Boolean(await ext.permissions?.contains?.({ permissions: optional }));
+  } catch {
+    return false;
   }
-  if (typeof ext.permissions?.request !== "function") return true;
+}
+
+async function ensureOptionalPermissions(needed, pendingIntent = null) {
+  if (await hasGrants(needed)) return true;
+  if (typeof ext.permissions?.request !== "function") return false;
+  const missing = needed.filter(name => optionalPermissions.includes(name));
 
   const store = pendingIntent ? pendingStore() : null;
   if (pendingIntent && typeof store?.set === "function") {
@@ -168,13 +174,16 @@ async function ensureOptionalPermissions(needed, pendingIntent = null) {
 
   try {
     return Boolean(await ext.permissions.request({ permissions: missing }));
+  } catch {
+    // Browser policy can reject the request without showing a prompt.
+    return false;
   } finally {
     if (pendingIntent) await clearPendingPermission();
   }
 }
 
 async function setupSettingControl({
-  prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave, afterSave
+  prefix, controlId, key, parse, readControl, writeControl, enabled, beforeSave, afterSave, requiredGrants
 }) {
   if (!enabled) return;
   document.getElementById(`${prefix}-settings`).hidden = false;
@@ -184,6 +193,10 @@ async function setupSettingControl({
   let saved;
   try {
     saved = parse((await storage.get(key))[key]);
+    if (saved && requiredGrants && !(await hasGrants(requiredGrants))) {
+      saved = false;
+      status.textContent = "录制或下载权限不可用，当前仅截取静态图片。请重新开启录制以授权。";
+    }
   } catch {
     status.textContent = "读取设置失败，请刷新页面后重试。";
     return;
@@ -315,9 +328,10 @@ setupSettingControl({
   parse: (v) => v === true,
   ...checkboxSetting,
   enabled: supportsMp4,
+  requiredGrants: mp4Grants,
   beforeSave: async (value) => {
     if (value === true) {
-      const granted = await ensureOptionalPermissions(["tabCapture", "downloads"], {
+      const granted = await ensureOptionalPermissions(mp4Grants, {
         key: "mp4Enabled",
         value: true
       });

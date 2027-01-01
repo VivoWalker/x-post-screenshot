@@ -8,6 +8,17 @@ const offscreenPool = {
   closing: null
 };
 
+chrome.permissions?.onRemoved?.addListener(({ permissions = [] }) => {
+  if (!permissions.includes("downloads") && !permissions.includes("tabCapture")) return;
+  // A later download grant for static images must not re-enable recording.
+  if (activeCapture?.usedMedia) cancelCapture("录制权限已撤销，视频录制已取消");
+  void Promise.allSettled([
+    chrome.storage.local.set({ mp4Enabled: false }),
+    chrome.storage.local.remove(PENDING_PERMISSION_KEY),
+    chrome.storage.session?.remove(PENDING_PERMISSION_KEY)
+  ]);
+});
+
 chrome.runtime.onMessage.addListener((message, sender) => {
   if (sender.url !== chrome.runtime.getURL("offscreen.html") || !activeCapture ||
       message?.jobId !== activeCapture.id) return;

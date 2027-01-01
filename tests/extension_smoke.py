@@ -133,6 +133,9 @@ class ExtensionSmoke(unittest.TestCase):
           return (await chromeSelectionOptions()).recordMp4;
         }""")
         self.assertFalse(allowed)
+        options.reload()
+        expect(options.locator("#mp4-enabled")).to_be_enabled()
+        expect(options.locator("#mp4-enabled")).not_to_be_checked()
         options.close()
 
     def check_capture(self, context):

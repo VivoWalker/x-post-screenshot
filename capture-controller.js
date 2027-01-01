@@ -48,9 +48,16 @@ function bounded(promise, ms, signal) {
 }
 
 async function hasOptionalPermission(name) {
-  if (typeof extensionApi.permissions?.contains !== "function") return true;
-  if (extensionApi.runtime?.getManifest?.()?.permissions?.includes(name)) return true;
-  return Boolean(await extensionApi.permissions.contains({ permissions: [name] }));
+  const manifest = extensionApi.runtime?.getManifest?.();
+  if (manifest?.permissions?.includes(name)) return true;
+  if (typeof extensionApi.permissions?.contains !== "function") {
+    return !manifest?.optional_permissions?.includes(name);
+  }
+  try {
+    return Boolean(await extensionApi.permissions.contains({ permissions: [name] }));
+  } catch {
+    return false;
+  }
 }
 
 async function readSelectionOptions(extraKeys = [], defaults = {}) {
@@ -445,13 +452,12 @@ async function applyPendingPermissionSetting() {
     const record = await store.get(PENDING_PERMISSION_KEY);
     const intent = record?.[PENDING_PERMISSION_KEY];
     if (intent === undefined) continue;
-    if (!intent || typeof intent !== "object" || typeof intent.key !== "string" ||
+    if (intent?.key !== "mp4Enabled" || intent.value !== true ||
         !Number.isFinite(intent.expiresAt) || Date.now() > intent.expiresAt) {
       await store.remove(PENDING_PERMISSION_KEY);
       continue;
     }
-    const needed = Array.isArray(intent.needed) ? intent.needed : [];
-    const checks = await Promise.all(needed.map((name) => hasOptionalPermission(name)));
+    const checks = await Promise.all(["tabCapture", "downloads"].map(hasOptionalPermission));
     if (!checks.every(Boolean)) continue;
     await extensionApi.storage?.local?.set?.({ [intent.key]: intent.value });
     await store.remove(PENDING_PERMISSION_KEY);
@@ -650,7 +656,8 @@ function workPostUrl(url, postId) {
 }
 
 function ownsWorkTab(tab, postId) {
-  return tab && !tab.active && workPostUrl(tab.pendingUrl || tab.url, postId);
+  return tab && !tab.active && workPostUrl(tab.pendingUrl || tab.url, postId) &&
+    (!tab.url || tab.url === "about:blank" || workPostUrl(tab.url, postId));
 }
 
 async function readPostInWorkTab(job, postId, includeParents = false, { hideMetrics, galleryLayout } = {}, source) {
@@ -668,6 +675,7 @@ async function readPostInWorkTab(job, postId, includeParents = false, { hideMetr
   rememberPhotos(source?.images);
   await job.step(() => staleWorkTabCleanup);
   await notify(job.tabId, "progress", "正在后台加载帖子内容…");
+  job.controller?.signal.throwIfAborted();
   const origin = isSupportedUrl(job.url) ? new URL(job.url).origin : "https://x.com";
   const tabs = extensionApi.tabs;
   let workId;

@@ -86,6 +86,7 @@ function createOptionsEnv({
       contains: async ({ permissions }) => permissions.every((p) => granted.has(p)),
       request: async ({ permissions }) => {
         events.push({ type: "permissions.request", permissions: [...permissions] });
+        if (requestResult instanceof Error) throw requestResult;
         if (requestResult) permissions.forEach((p) => granted.add(p));
         return requestResult;
       }
@@ -243,4 +244,28 @@ test("mp4Enabled skips permission prompt when already granted, and writes/clears
   assert.equal(denied.storageSession.xShotPendingPermissionSetting, undefined);
   assert.equal(deniedToggle.checked, false);
   assert.match(denied.getEl("mp4-status").textContent, /无法开启 MP4/);
+});
+
+test("stale recording opt-in shows a disabled setting until both grants are available", async () => {
+  const env = createOptionsEnv({ initialStorage: { mp4Enabled: true }, grantedPermissions: ["tabCapture"] });
+  await env.flush();
+  assert.equal(env.getEl("mp4-enabled").checked, false);
+  assert.match(env.getEl("mp4-status").textContent, /权限/);
+  assert.ok(!env.events.some(e => e.type === "permissions.request"));
+  const toggle = env.getEl("mp4-enabled");
+  toggle.checked = true;
+  await toggle.fire("change");
+  assert.ok(env.events.some(e => e.type === "permissions.request"));
+  assert.equal(toggle.checked, true);
+});
+
+test("a blocked downloads prompt reports page fallback without losing the saved output choice", async () => {
+  const env = createOptionsEnv({ requestResult: new Error("blocked") });
+  await env.flush();
+  const select = env.getEl("output-action");
+  select.value = "download";
+  await select.fire("change");
+  assert.equal(env.storageLocal.outputAction, "download");
+  assert.equal(select.value, "download");
+  assert.match(env.getEl("output-action-status").textContent, /页面方式/);
 });
