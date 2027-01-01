@@ -1870,7 +1870,7 @@
     const timer = setTimeout(() => controller.abort(), 2500);
     const images = {};
     let direct = 0;
-    const ready = Promise.allSettled(Array.from(candidates, async ([src, img]) => {
+    const reads = Array.from(candidates, async ([src, img]) => {
       // Only CORS-readable pixels can be exported. Avoid scaling, lossy
       // recompression, and synchronous encoding of large bitmaps on the page.
       // Responsive images expose density-corrected CSS dimensions. Reuse
@@ -1930,8 +1930,27 @@
       } finally {
         signal.removeEventListener("abort", abort);
       }
-    })).then(() => ({ images, direct })).finally(() => clearTimeout(timer));
-    return { controller, ready };
+    });
+    // Do not let stream cleanup hold up a click or the next queued capture.
+    const ready = new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve({ images, direct });
+      };
+      signal.addEventListener("abort", finish, { once: true });
+      Promise.allSettled(reads).then(finish);
+    });
+    return {
+      controller,
+      ready,
+      take() {
+        // On click allow a short cache hit. The renderer still has every
+        // source URL and can fetch the rest without waiting on this page.
+        const deadline = setTimeout(() => controller.abort(), 200);
+        return ready.finally(() => clearTimeout(deadline));
+      }
+    };
   }
 
   // Share UA style probes and stylesheet scans only within one synchronous selection.

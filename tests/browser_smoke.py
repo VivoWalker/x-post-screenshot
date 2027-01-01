@@ -429,6 +429,36 @@ class BrowserSmoke(unittest.TestCase):
         self.assertEqual(self.page.evaluate("selection.selection.ids"), ["1"])
         self.assertEqual(self.page.evaluate("readCount"), 0)
 
+    def test_stalled_optional_image_does_not_delay_capture_or_discard_ready_images(self):
+        self.page.route("https://pbs.twimg.com/media/**", lambda route: route.fulfill(
+            content_type="image/svg+xml", headers={"Access-Control-Allow-Origin": "*"},
+            body='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>'))
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""async () => {
+          document.getElementById("parent").insertAdjacentHTML("beforeend",
+            '<img crossorigin="anonymous" src="https://pbs.twimg.com/media/ready">' +
+            '<img src="https://pbs.twimg.com/media/slow">');
+          await Promise.all([...document.images].map(img => img.decode()));
+          window.fetch = (src, {signal}) => new Promise((_, reject) => {
+            window.readURL = src;
+            const start = performance.now();
+            signal.addEventListener("abort", () => {
+              window.readMs = performance.now() - start;
+              reject(signal.reason);
+            });
+          });
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'download'})")
+        self.page.locator("#parent").click()
+        self.page.wait_for_function("window.selection")
+        self.assertEqual(self.page.evaluate("readURL"), "https://pbs.twimg.com/media/slow")
+        self.assertLess(self.page.evaluate("readMs"), 1200)
+        self.assertEqual(self.page.evaluate("Object.keys(selection.snapshot.pageImages)"),
+                         ["https://pbs.twimg.com/media/ready"])
+        self.assertIn("https://pbs.twimg.com/media/slow", str(self.page.evaluate("selection.snapshot.posts")))
+        self.page.evaluate("complete({ok:true})")
+
     def test_background_queue_waits_for_page_images_and_respects_escape(self):
         self.script("post-snapshot.js")
         self.script("content.js")
@@ -445,7 +475,7 @@ class BrowserSmoke(unittest.TestCase):
               controller.signal.addEventListener("abort", finishImages);
             });
             window.readSignal = controller.signal;
-            return {ready, controller};
+            return {take: () => ready, controller};
           };
         }""")
         for cancel in (True, False):

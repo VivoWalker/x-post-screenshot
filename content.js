@@ -810,9 +810,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       const snapshotMs = roundMs(nowMs() - snapshotStart);
       const pageStart = nowMs();
       if (pageRead) {
-        state.pendingPageRead = pageRead.ready;
+        state.pendingPageRead = pageRead.take();
         try {
-          const { images, direct } = await pageRead.ready;
+          const { images, direct } = await state.pendingPageRead;
           snapshot.pageImages = images;
           job.directImages = direct;
         } finally {
