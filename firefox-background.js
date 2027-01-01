@@ -197,15 +197,16 @@ installCaptureController(async (job, selection, snapshot) => {
         { mimeType: primarySpec.mimeType, quality: primarySpec.quality, extraFormat: extraSpec }
       )
       : stitcher.finish(primarySpec.mimeType, primarySpec.quality, extraSpec);
+    let copyResult;
     if (wantsCopy) {
       if (result.blob) {
         const copied = await copyBlob(job, result.blob);
         if (!copied) {
           await ensureSelectedTab(job);
-          await job.page("X_SHOT_COPY", { dataUrl: await job.step(() => blobToDataUrl(result.blob)) });
+          copyResult = await job.page("X_SHOT_COPY", { dataUrl: await job.step(() => blobToDataUrl(result.blob)) });
         }
       } else {
-        await copyPng(job, result.dataUrl);
+        copyResult = await copyPng(job, result.dataUrl);
       }
     }
     let download = {};
@@ -221,10 +222,12 @@ installCaptureController(async (job, selection, snapshot) => {
         formatMeta
       });
     }
+    if (copyResult?.deferredCopy && !wantsDownload) return;
     if (prepared.hasVideo && wantsCopy && !wantsDownload) {
       await notify(job.tabId, "success", "视频帖已复制静态截图（Firefox 版暂不录制视频）");
     } else if (typeof notifyPngReady === "function") {
       await notifyPngReady(job.tabId, result, {
+        ...(copyResult?.deferredCopy ? { deferredJobId: job.id } : {}),
         wantsCopy,
         wantsDownload,
         ...download,
@@ -278,5 +281,5 @@ async function copyPng(job, dataUrl) {
     if (copied) return;
   }
   await ensureSelectedTab(job);
-  await job.page("X_SHOT_COPY", { dataUrl });
+  return job.page("X_SHOT_COPY", { dataUrl });
 }

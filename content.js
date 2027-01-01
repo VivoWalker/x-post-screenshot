@@ -171,7 +171,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
           case "X_SHOT_PREPARE": return prepareCapture(message.selection, Boolean(message.stillOnly), signal);
           case "X_SHOT_SCROLL": return scrollAndSettle(message.y, signal);
           case "X_SHOT_VERIFY": return verifyPosition(message.position);
-          case "X_SHOT_COPY": return copyImageToClipboard(message.dataUrl, signal);
+          case "X_SHOT_COPY": return copyImageToClipboard(message.dataUrl, job);
           case "X_SHOT_VIDEO_POSITION": return positionVideo(message.capture, signal);
           case "X_SHOT_VIDEO_PLAY": return playVideo(signal);
           case "X_SHOT_VIDEO_MARKERS": return readCalibrationMarkers();
@@ -668,11 +668,16 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       finally { clearTimeout(deadline); job.checking = false; }
     }, 5000);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    const failed = (reason) => {
+      if (job.cancelled) return;
+      if (state.pendingClipboard?.jobId === job.id) showPendingCopy(`下载失败：${reason}`);
+      else showToast(`截图失败：${reason}`, "error");
+    };
     runtime.sendMessage({ type: "X_SHOT_SELECTION", jobId: job.id, selection: configuredSelection })
       .then((result) => {
-        if (!result?.ok) showToast(`截图失败：${result?.error || "后台没有返回结果"}`, "error");
+        if (!result?.ok) failed(result?.error || "后台没有返回结果");
       })
-      .catch((error) => showToast(`截图失败：${error?.message || String(error)}`, "error"))
+      .catch((error) => failed(error?.message || String(error)))
       .finally(() => restorePage(job));
   }
 
@@ -730,6 +735,7 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
       job.cancelled = true;
       job.pageRead?.abort();
       job.clipboard?.reject?.(new Error("已取消"));
+      if (state.pendingClipboard?.jobId === job.id) clearPendingClipboard();
     }
     if (activeIds.length) {
       runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: activeIds[0], cancelQueued: true }).catch(() => {});
@@ -866,8 +872,12 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     }
   }
 
+  function canCopyPng() {
+    return typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function";
+  }
+
   function prepareBackgroundClipboard() {
-    if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") return null;
+    if (!canCopyPng()) return { parts: [] };
     let resolve;
     let reject;
     const png = new Promise((ready, cancel) => {
@@ -876,9 +886,15 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     });
     png.catch(() => {});
     // Start while the clicked tab has focus. Chromium accepts the PNG later.
-    const written = navigator.clipboard.write([new ClipboardItem({ "image/png": png })])
-      .then(() => ({ ok: true }), (error) => ({ ok: false, error: error.message }));
-    return { parts: [], resolve, reject, written };
+    try {
+      const written = navigator.clipboard.write([new ClipboardItem({ "image/png": png })])
+        .then(() => true, () => false);
+      return { parts: [], resolve, reject, written };
+    } catch (error) {
+      // Some browsers refuse promise-valued ClipboardItems synchronously.
+      reject(error);
+      return { parts: [] };
+    }
   }
 
   function clearPendingClipboard() {
@@ -902,29 +918,31 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     timer?.unref?.();
     state.pendingClipboard = { blob, timer, jobId };
     window.addEventListener("pagehide", clearPendingClipboard, { once: true });
-    showPendingCopy("截图已生成，请点击复制到剪贴板");
+    showPendingCopy(canCopyPng() ? "截图已生成，请点击复制到剪贴板" : "无法使用剪贴板，可手动下载截图");
   }
 
   function showPendingCopy(text) {
-    const jobId = state.pendingClipboard.jobId;
+    const { jobId, manualCopyFailed } = state.pendingClipboard;
+    const save = manualCopyFailed || !canCopyPng();
     showToast(text, "info", {
       copyJob: jobId,
       persist: true,
       action: {
-        label: "点此复制",
+        label: save ? "下载 PNG" : "点此复制",
         onClick: async () => {
           const pending = state.pendingClipboard;
           if (pending?.jobId !== jobId) return;
           try {
-            if (typeof navigator.clipboard?.write !== "function" || typeof ClipboardItem !== "function") {
-              throw new Error("当前浏览器不支持写入 PNG 剪贴板");
-            }
-            await navigator.clipboard.write([new ClipboardItem({ "image/png": pending.blob })]);
+            if (save) downloadPageBlob(pending.blob, "x-post.png");
+            else await navigator.clipboard.write([new ClipboardItem({ "image/png": pending.blob })]);
             if (state.pendingClipboard !== pending) return;
             clearPendingClipboard();
-            showToast("已复制到剪贴板", "success");
+            if (save) showToast("已发起 PNG 下载", "info");
+            else showToast("已复制到剪贴板", "success");
           } catch (error) {
-            if (state.pendingClipboard === pending) showPendingCopy(`复制失败：${error?.message || String(error)}`);
+            if (state.pendingClipboard !== pending) return;
+            if (!save) pending.manualCopyFailed = true;
+            showPendingCopy(save ? `下载失败：${error?.message || String(error)}` : "仍无法复制，可手动下载截图");
           }
         }
       }
@@ -948,31 +966,46 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     const blob = new Blob(clipboard.parts, { type: "image/png" });
     clipboard.parts.length = 0;
 
-    let writeResult = { ok: false };
     if (typeof clipboard.resolve === "function") {
       clipboard.resolve(blob);
-      writeResult = (await clipboard.written) || { ok: false };
-      if (writeResult.ok) return { ok: true };
+      if (await clipboard.written) return { ok: true };
     }
+    return copyOrDeferPng(job, blob);
+  }
 
+  function requireOutputJob(jobId) {
+    const job = state.backgroundJobs.get(jobId) || state.job;
+    if (!job || job.id !== jobId || job.cancelled) throw new Error("截图任务已结束");
+    return job;
+  }
+
+  async function copyOrDeferPng(job, blob) {
+    // A user may have pressed Esc while a previous clipboard write was pending.
+    requireOutputJob(job.id);
+    if (!blob.size) throw new Error("截图为空，请重试");
     const hasFocus = typeof document.hasFocus !== "function" || document.hasFocus();
-    if (hasFocus && typeof navigator.clipboard?.write === "function" && typeof ClipboardItem === "function") {
+    if (hasFocus && canCopyPng()) {
       try {
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
         return { ok: true };
-      } catch (error) {
-        writeResult = { ok: false, error: error?.message || String(error) };
+      } catch {
+        requireOutputJob(job.id);
       }
     }
-
-    if (job.cancelled || state.backgroundJobs.get(job.id) !== job) throw new Error("截图已取消");
     offerDeferredClipboardCopy(blob, job.id);
-    return { ok: true, deferredCopy: true, error: writeResult.error };
+    return { ok: true, deferredCopy: true };
   }
 
-  async function triggerPageDownload({ dataUrl, filename = "x-post.png" }) {
+  async function triggerPageDownload({ jobId, dataUrl, filename = "x-post.png" }) {
+    requireOutputJob(jobId);
     const response = await fetch(dataUrl);
     const blob = await response.blob();
+    requireOutputJob(jobId);
+    return downloadPageBlob(blob, filename);
+  }
+
+  function downloadPageBlob(blob, filename) {
+    if (!blob.size) throw new Error("下载图片为空，请重试");
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -1061,6 +1094,8 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
   function cancelPageJob() {
     const job = state.job;
     if (!job) return;
+    job.cancelled = true;
+    if (state.pendingClipboard?.jobId === job.id) clearPendingClipboard();
     restorePage(job);
     runtime.sendMessage({ type: "X_SHOT_CANCEL", jobId: job.id }).catch(() => {});
   }
@@ -1215,19 +1250,9 @@ function xShotRestoreVideo({ video, muted, volume, time, paused, loop }) {
     };
   }
 
-  async function copyImageToClipboard(dataUrl, signal) {
-    try {
-      if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
-        throw new Error("当前浏览器不支持写入 PNG 剪贴板，请更新浏览器");
-      }
-      const blob = await fetch(dataUrl).then((response) => response.blob());
-      signal.throwIfAborted();
-      if (!document.hasFocus()) throw new Error("X 标签页当前没有获得焦点");
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: error?.message || String(error) };
-    }
+  async function copyImageToClipboard(dataUrl, job) {
+    const response = await fetch(dataUrl, { signal: job.controller.signal });
+    return copyOrDeferPng(job, await response.blob());
   }
 
   function restorePage(job) {

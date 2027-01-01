@@ -218,22 +218,19 @@ async function deliverPngOutput(job, {
     return ensureDataUrl();
   };
 
-  let deferredCopy = false;
+  let copyResult;
   if (wantsCopy) {
     if (blobUrl || resolvedBlob) {
       const copyBlob = await ensureBlob();
       if (!(await tryWorkerClipboard(job, copyBlob))) {
         if (!job.independent) await ensureSelectedTab(job);
-        if (job.copyInPage) {
-          const copyResult = await copyPngThroughPage(job, copyBlob);
-          deferredCopy = Boolean(copyResult?.deferredCopy);
-        } else {
-          await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
-        }
+        copyResult = job.copyInPage
+          ? await copyPngThroughPage(job, copyBlob)
+          : await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
       }
     } else {
       await ensureSelectedTab(job);
-      await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
+      copyResult = await job.page("X_SHOT_COPY", { dataUrl: await ensureDataUrl() });
     }
   }
 
@@ -261,9 +258,9 @@ async function deliverPngOutput(job, {
     }
   }
 
-  if (deferredCopy && !wantsDownload) return;
+  if (copyResult?.deferredCopy && !wantsDownload) return;
   await notifyPngReady(job.tabId, result, {
-    ...(deferredCopy ? { deferredJobId: job.id } : {}),
+    ...(copyResult?.deferredCopy ? { deferredJobId: job.id } : {}),
     wantsCopy,
     wantsDownload,
     filename: savedPath,

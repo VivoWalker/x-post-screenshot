@@ -302,6 +302,118 @@ class BrowserSmoke(unittest.TestCase):
         self.assertTrue(self.page.evaluate("typeof selection === 'undefined'"))
         self.assertFalse(self.page.evaluate("document.documentElement.classList.contains('x-shot-selecting')"))
 
+    def test_cancel_stops_pending_page_download_and_rejects_old_job(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.downloads = [];
+          HTMLAnchorElement.prototype.click = function () { downloads.push(this.download); };
+        }""")
+        for background in (True, False):
+            with self.subTest(background=background):
+                self.page.evaluate("""backgroundPng => respond({
+                  type:'X_SHOT_ENTER', backgroundPng, outputAction:'download'
+                })""", background)
+                self.page.locator("#parent").click()
+                self.page.evaluate("""() => {
+                  window.fetch = () => new Promise(resolve => {
+                    window.release = () => resolve(new Response(new Blob(["photo"], {type:"image/png"})));
+                  });
+                  window.delivery = request("X_SHOT_DOWNLOAD", {dataUrl:"data:image/png;base64,AQID"});
+                }""")
+                self.page.keyboard.press("Escape")
+                result = self.page.evaluate("() => { release(); return delivery; }")
+                self.page.evaluate("complete({ok:false, error:'截图已取消'})")
+                self.assertFalse(result["ok"])
+                self.assertEqual(self.page.evaluate("downloads"), [])
+                expect(self.page.locator("#x-shot-toast")).to_have_text("已取消")
+                stale = self.page.evaluate("""async () => {
+                  window.fetch = async () => new Response("old");
+                  return request("X_SHOT_DOWNLOAD", {dataUrl:"data:image/png;base64,AQID"});
+                }""")
+                self.assertFalse(stale["ok"])
+                self.assertEqual(self.page.evaluate("downloads"), [])
+
+    def test_escape_during_clipboard_write_never_starts_a_second_write(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          window.copies = 0;
+          navigator.clipboard.write = () => {
+            if (++copies > 1) return Promise.resolve();
+            return new Promise((_, reject) => { window.deny = () => reject(Error("denied")); });
+          };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#parent").click()
+        self.page.evaluate("""() => {
+          window.delivery = request("X_SHOT_BACKGROUND_PNG_PART", {data:"AQID",last:true});
+        }""")
+        self.page.keyboard.press("Escape")
+        result = self.page.evaluate("() => { deny(); return delivery; }")
+        self.assertEqual(self.page.evaluate("copies"), 1)
+        self.assertFalse(result["ok"])
+        expect(self.page.locator("#x-shot-toast")).to_have_text("已取消")
+
+    def test_missing_clipboard_allows_explicit_png_save_without_auto_download(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          Object.defineProperty(navigator, "clipboard", {value:undefined});
+          window.downloads = [];
+          HTMLAnchorElement.prototype.click = function () {
+            downloads.push({name:this.download, bytes:fetch(this.href).then(r => r.arrayBuffer())});
+          };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true})")
+        self.page.locator("#parent").click()
+        self.assertTrue(self.page.evaluate("selection.copyInPage"))
+        result = self.page.evaluate("""() => {
+          const data = document.createElement("canvas").toDataURL().split(",")[1];
+          return request("X_SHOT_BACKGROUND_PNG_PART", {data,last:true});
+        }""")
+        self.assertTrue(result["deferredCopy"])
+        self.page.evaluate("complete({ok:true})")
+        self.assertEqual(self.page.evaluate("downloads.length"), 0)
+        self.page.get_by_role("button", name="下载 PNG").click(timeout=2000)
+        self.assertEqual(self.page.evaluate("downloads.length"), 1)
+        self.assertTrue(self.page.evaluate("downloads[0].name.endsWith('.png')"))
+        self.assertEqual(self.page.evaluate("async () => [...new Uint8Array(await downloads[0].bytes,0,8)]"),
+                         [137, 80, 78, 71, 13, 10, 26, 10])
+
+    def test_clipboard_sync_denial_does_not_block_background_snapshot(self):
+        self.script("post-snapshot.js")
+        self.script("content.js")
+        self.page.evaluate("""() => {
+          navigator.clipboard.write = () => { throw new DOMException("denied","NotAllowedError"); };
+        }""")
+        self.page.evaluate("respond({type:'X_SHOT_ENTER',backgroundPng:true,outputAction:'both'})")
+        self.page.locator("#parent").click()
+        self.assertTrue(self.page.evaluate("!!window.selection?.snapshot"))
+        result = self.page.evaluate("request('X_SHOT_BACKGROUND_PNG_PART',{data:'AQID', last:true})")
+        self.assertTrue(result["deferredCopy"])
+        self.page.get_by_role("button", name="点此复制").click()
+        expect(self.page.locator("#x-shot-toast")).to_contain_text("下载 PNG")
+        self.page.evaluate("""respond({type:"X_SHOT_NOTICE",kind:"info",text:"已发起下载",
+                                      deferredJobId:selection.jobId})""")
+        expect(self.page.locator("#x-shot-toast")).to_contain_text("下载 PNG")
+
+    def test_original_clipboard_denial_can_recover_after_restore(self):
+        self.page.evaluate("""() => {
+          navigator.clipboard.write = async () => { throw Error("denied"); };
+        }""")
+        self.select()
+        result = self.page.evaluate("""() => request('X_SHOT_COPY',{
+          dataUrl:document.createElement('canvas').toDataURL()
+        })""")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["deferredCopy"])
+        self.page.evaluate("request('X_SHOT_RESTORE')")
+        self.page.evaluate("complete({ok:true})")
+        self.page.evaluate("navigator.clipboard.write = async () => {}")
+        self.page.get_by_role("button", name="点此复制").click(timeout=2000)
+        expect(self.page.locator("#x-shot-toast")).to_have_text("已复制到剪贴板")
+
     def test_background_queue_waits_for_page_images_and_respects_escape(self):
         self.script("post-snapshot.js")
         self.script("content.js")

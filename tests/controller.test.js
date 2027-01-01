@@ -1867,3 +1867,40 @@ test("background PNG selection returns staged timings and tracks cold vs warm of
   assert.equal(warm.timings.offscreenCold, false);
   assert.equal(warm.timings.render.fontCached, 1);
 });
+
+for (const browserName of ["chrome", "firefox"]) {
+  test(`${browserName} viewport capture still downloads when clipboard needs a user gesture`, async () => {
+    for (const action of ["copy", "both"]) {
+      const f = fixture();
+      const output = { dataUrl: "data:image/png;base64,AQID" };
+      const job = {
+        id: "await-copy", tabId: 3, controller: new AbortController(), step: fn => fn(),
+        page: async (type) => {
+          f.trace.push({ type });
+          if (type === "X_SHOT_PREPARE") return { capture: {}, hasVideo: true };
+          return { ok: true, deferredCopy: type === "X_SHOT_COPY" };
+        }
+      };
+      const selection = { outputAction: action, ids: ["2"] };
+      if (browserName === "chrome") {
+        await f.context.deliverPngOutput(job, { ...output, result: {}, selection });
+      } else {
+        Object.assign(f.context, {
+          browser: {}, captureFrames: async () => {},
+          XShotPngStitcher: class { begin() {} finish() { return output; } abort() {} },
+          installCaptureController: run => { f.context.run = run; }
+        });
+        vm.runInContext(source("firefox-background.js"), f.context);
+        await f.context.run(job, selection);
+      }
+      assert.ok(f.trace.some(m => m.type === "X_SHOT_COPY"));
+      assert.equal(f.trace.some(m => m.type === "X_SHOT_DOWNLOAD"), action === "both");
+      const notices = f.trace.filter(m => m.type === "X_SHOT_NOTICE");
+      assert.equal(notices.length, action === "both" ? 1 : 0);
+      if (action === "both") {
+        assert.equal(notices[0].deferredJobId, job.id);
+        assert.doesNotMatch(notices[0].text, /已复制/);
+      }
+    }
+  });
+}
