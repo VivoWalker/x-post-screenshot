@@ -410,6 +410,55 @@ class PostRenderSmoke(unittest.TestCase):
                 }""", {"post": post(), "mime": mime})
                 self.assertEqual(outputs, [["image/png", True, True], [mime, True, True]])
 
+    @unittest.skipUnless((ROOT / "firefox-background.js").is_file(), "Requires the Firefox controller")
+    def test_firefox_background_fallback_keeps_png_copy_and_webp_download_separate(self):
+        self.page.route(ORIGIN + "/png-encode-worker.js", lambda route: route.fulfill(
+            path=ROOT / "png-encode-worker.js", content_type="text/javascript"))
+        self.page.evaluate("""() => {
+          window.notices = [];
+          window.browser = {
+            clipboard: {setImageData() { throw Error("Clipboard denied"); }},
+            tabs: {sendMessage: async (_, message) => { notices.push(message); return {ok:true}; }}
+          };
+        }""")
+        self.page.add_script_tag(path=ROOT / "capture-controller.js")
+        self.page.evaluate("window.installCaptureController = run => { window.runCapture = run; }")
+        self.page.add_script_tag(path=ROOT / "firefox-background.js")
+        result = self.page.evaluate("""async post => {
+          const parts = [];
+          let download;
+          const job = {
+            id:"ff", tabId:1, independent:true, copyInPage:true,
+            controller:new AbortController(), step:fn => fn(),
+            page: async (type, fields) => {
+              if (type === "X_SHOT_BACKGROUND_PNG_PART") {
+                parts.push(Uint8Array.from(atob(fields.data), c => c.charCodeAt(0)));
+                return {ok:true, deferredCopy:fields.last};
+              }
+              if (type === "X_SHOT_DOWNLOAD") download = fields;
+              return {ok:true};
+            }
+          };
+          await runCapture(job, {outputAction:"both", downloadFormat:"webp"}, {posts:[post]});
+          const png = new Blob(parts);
+          const webp = await fetch(download.dataUrl).then(response => response.blob());
+          const sizes = [];
+          for (const blob of [png, webp]) {
+            const image = await createImageBitmap(blob);
+            sizes.push([image.width, image.height]);
+            image.close();
+          }
+          const header = Array.from(new Uint8Array(await png.slice(0, 8).arrayBuffer()));
+          return {header, sizes, type:webp.type, filename:download.filename, notices};
+        }""", post())
+        self.assertEqual(bytes(result["header"]), bytes.fromhex("89504e470d0a1a0a"))
+        self.assertEqual(result["type"], "image/webp")
+        self.assertTrue(result["filename"].endswith(".webp"))
+        self.assertEqual(result["sizes"][0], result["sizes"][1])
+        self.assertEqual(len(result["notices"]), 1)
+        self.assertEqual(result["notices"][0]["deferredJobId"], "ff")
+        self.assertNotIn("已复制", result["notices"][0]["text"])
+
     def test_rejects_silent_png_fallback_for_non_png_download(self):
         for both in (False, True):
             with self.subTest(both=both):

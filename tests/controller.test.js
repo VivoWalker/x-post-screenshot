@@ -587,18 +587,20 @@ test("download completion and interruption both remove listeners and use paramet
   }
 });
 
-for (const mode of ["native", "unavailable", "rejected"]) {
+for (const mode of ["native", "unavailable", "rejected", "sync-error"]) {
   test("Firefox static video PNG clipboard path: " + mode, async () => {
     const messages = [];
     const files = [];
     const success = [];
     const ctx = vm.createContext({
       browser: mode === "unavailable" ? {} : { clipboard: {
-        async setImageData(buffer, format) {
+        setImageData(buffer, format) {
           assert.equal(format, "png");
           assert.equal(buffer.byteLength, 1);
-          if (mode === "rejected") throw Error("unavailable");
+          if (mode === "sync-error") throw Error("policy blocked");
+          if (mode === "rejected") return Promise.reject(Error("unavailable"));
           files.push(format);
+          return Promise.resolve();
         }
       } },
       fetch, XShotPngStitcher: class {
@@ -1036,6 +1038,40 @@ test("Firefox background PNG path completes snapshot, copies via browser.clipboa
   assert.deepEqual(pageMessages, [{ type: "X_SHOT_DOWNLOAD", dataUrl: "data:image/png;base64,AQIDBA==", filename: "X-Post-Screenshot/x-ff-12.png" }]);
   // Page download fallback reports basename (no fake X-Post-Screenshot/ subfolder).
   assert.deepEqual(notices.map((m) => ({ ...m })), [{ wantsCopy: true, wantsDownload: true, filename: "x-ff-12.png", downloadConfirmed: false, formatLabel: "PNG" }]);
+});
+
+test("Firefox clipboard failure keeps the pending copy and delivers the requested file", async () => {
+  for (const copyInPage of [false, true]) {
+    const notices = [];
+    const messages = [];
+    const context = vm.createContext({
+      browser: { clipboard: { setImageData() { throw Error("clipboard blocked"); } } },
+      completePostSnapshot: async (_job, _selection, snapshot) => snapshot,
+      xShotRenderPostSnapshot: async () => ({ ok: true, blob: new Blob(["pixels"], {type: "image/png"}) }),
+      blobToDataUrl: async () => "data:image/png;base64,AQID",
+      buildPngFilename: () => "x-post.png",
+      ensureSelectedTab: async () => {},
+      copyPngThroughPage: async () => {
+        messages.push("X_SHOT_BACKGROUND_PNG_PART");
+        return {ok: true, deferredCopy: true};
+      },
+      notifyPngReady: (_id, _result, meta) => notices.push(meta),
+      installCaptureController: run => { context.run = run; }
+    });
+    vm.runInContext(source("firefox-background.js"), context);
+    await context.run({
+      id: "deferred", tabId: 7, independent: true, copyInPage,
+      controller: new AbortController(), step: fn => fn(),
+      async page(type) {
+        messages.push(type);
+        return {ok: true, deferredCopy: type === "X_SHOT_COPY"};
+      }
+    }, {outputAction: "both"}, {posts: [{id: "42", text: "published"}]});
+    assert.deepEqual(messages, [copyInPage ? "X_SHOT_BACKGROUND_PNG_PART" : "X_SHOT_COPY", "X_SHOT_DOWNLOAD"]);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].deferredJobId, "deferred");
+    assert.equal(notices[0].downloadConfirmed, false);
+  }
 });
 
 test("Chrome optional permissions gate MP4 and native downloads.download cleanly", async () => {

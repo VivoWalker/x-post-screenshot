@@ -135,19 +135,16 @@ installCaptureController(async (job, selection, snapshot) => {
     const deliverStart = getNow();
     let dataUrl = null;
     const getDataUrl = async () => dataUrl ||= await job.step(() => blobToDataUrl(result.blob));
-    let deferredCopy = false;
-    if (wantsCopy) {
-      const copied = await copyBlob(job, result.blob);
-      if (!copied) {
-        if (job.copyInPage) {
-          const copyResult = await copyPngThroughPage(job, result.blob);
-          deferredCopy = Boolean(copyResult?.deferredCopy);
-        } else {
-          await ensureSelectedTab(job);
-          await job.page("X_SHOT_COPY", { dataUrl: await getDataUrl() });
-        }
+    let copyResult;
+    if (wantsCopy && !(await copyBlob(job, result.blob))) {
+      if (job.copyInPage) {
+        copyResult = await copyPngThroughPage(job, result.blob);
+      } else {
+        await ensureSelectedTab(job);
+        copyResult = await job.page("X_SHOT_COPY", { dataUrl: await getDataUrl() });
       }
     }
+    const deferredCopy = Boolean(copyResult?.deferredCopy);
     let download = {};
     if (wantsDownload) {
       const filename = buildPngFilename(selection, complete);
@@ -264,12 +261,24 @@ async function firefoxSelectionOptions() {
   };
 }
 
+function writeClipboardBytes(job, clipboard, bytes) {
+  // Only handle errors from the native API. Job cancellation must still propagate.
+  return job.step(async () => {
+    try {
+      await clipboard.setImageData(bytes, "png");
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 async function copyBlob(job, blob) {
   const clipboard = globalThis.browser?.clipboard;
   if (!clipboard?.setImageData) return false;
   const bytes = await job.step(() => blob.arrayBuffer());
   if (!job.independent) await ensureSelectedTab(job);
-  return job.step(() => clipboard.setImageData(bytes, "png").then(() => true, () => false));
+  return writeClipboardBytes(job, clipboard, bytes);
 }
 
 async function copyPng(job, dataUrl) {
@@ -277,7 +286,7 @@ async function copyPng(job, dataUrl) {
   if (clipboard?.setImageData) {
     const bytes = await job.step(async () => (await fetch(dataUrl)).arrayBuffer());
     await ensureSelectedTab(job);
-    const copied = await job.step(() => clipboard.setImageData(bytes, "png").then(() => true, () => false));
+    const copied = await writeClipboardBytes(job, clipboard, bytes);
     if (copied) return;
   }
   await ensureSelectedTab(job);
