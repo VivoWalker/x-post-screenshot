@@ -58,7 +58,14 @@ def sample(browser, revision, config, samples):
         page.route("**/*", lambda r: r.fulfill(content_type="text/html", body="<body></body>")
                    if r.request.is_navigation_request() else r.abort())
         page.goto("https://x.com/home")
-        for file in ("post-snapshot.js", "post-render.js"):
+        # Older tags had no shared module. Newer snapshots must use the
+        # exact helpers shipped with that revision, as in the extension.
+        has_shared = bool(subprocess.check_output(
+            ["git", "ls-tree", "--name-only", "--end-of-options", revision, "--", "dom-shared.js"],
+            cwd=ROOT)) if revision else (ROOT / "dom-shared.js").is_file()
+        for file in ("dom-shared.js", "post-snapshot.js", "post-render.js"):
+            if file == "dom-shared.js" and not has_shared:
+                continue
             source = subprocess.check_output(["git", "show", "--end-of-options", f"{revision}:{file}"],
                                              cwd=ROOT, encoding="utf-8") if revision else (ROOT / file).read_text("utf-8")
             page.add_script_tag(content=source)

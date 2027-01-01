@@ -22,8 +22,8 @@ test("an explicitly named signing key must already exist even in check mode", t 
 });
 
 test("a signing key in a build directory is never erased or packed", t => {
-  const dir = scratch(t);
   for (const name of ["chrome", "firefox"]) {
+    const dir = scratch(t);
     const keyPath = path.join(dir, name, "signing.pem");
     fs.mkdirSync(path.dirname(keyPath), { recursive: true });
     fs.writeFileSync(keyPath, "preserve this file");

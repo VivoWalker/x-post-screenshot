@@ -80,17 +80,27 @@ FIXTURE = """({posts, picks, moved, missing, early, samples}) => {
 }"""
 
 
-def read_base(base):
+def read_sources(base):
     path = Path(base)
-    if path.is_file():
-        return path.read_text(encoding="utf-8")
-    return subprocess.check_output(
-        ["git", "-c", f"safe.directory={ROOT.as_posix()}", "show", "--end-of-options", f"{base}:content.js"],
-        cwd=ROOT, encoding="utf-8",
-    )
+
+    def read(name):
+        if path.is_file():
+            target = path if name == "content.js" else path.with_name(name)
+            if name == "content.css" and not target.is_file():
+                target = ROOT / name
+            return target.read_text(encoding="utf-8")
+        return subprocess.check_output(
+            ["git", "-c", f"safe.directory={ROOT.as_posix()}", "show", "--end-of-options", f"{base}:{name}"],
+            cwd=ROOT, encoding="utf-8",
+        )
+
+    source = read("content.js")
+    shared = None if "function getStatusId(" in source else read("dom-shared.js")
+    return source, shared, read("content.css")
 
 
-def run_fixture(browser, source, config):
+def run_fixture(browser, sources, config):
+    source, shared, styles = sources
     marker = "  function refreshPicks() {"
     if source.count(marker) != 1:
         raise ValueError("Expected one refreshPicks function in content.js")
@@ -99,10 +109,10 @@ def run_fixture(browser, source, config):
     try:
         page.route("https://x.com/**", lambda route: route.fulfill(content_type="text/html", body=PAGE))
         page.goto("https://x.com/home")
-        page.add_style_tag(path=ROOT / "content.css")
+        page.add_style_tag(content=styles)
         page.evaluate(FIXTURE, config)
-        if "function getStatusId(" not in source and (ROOT / "dom-shared.js").is_file():
-            page.add_script_tag(path=ROOT / "dom-shared.js")
+        if shared:
+            page.add_script_tag(content=shared)
         page.add_script_tag(content=source.replace(marker, hook + marker, 1))
         result = page.evaluate("benchRun()")
         return median(result["times"]), result["reads"]
@@ -117,8 +127,8 @@ def main():
     args = parser.parse_args()
     if args.samples < 3:
         parser.error("--samples must be at least 3")
-    base = read_base(args.base)
-    current = (ROOT / "content.js").read_text(encoding="utf-8")
+    base = read_sources(args.base)
+    current = read_sources(ROOT / "content.js")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM") or shutil.which("chromium"))
         try:
