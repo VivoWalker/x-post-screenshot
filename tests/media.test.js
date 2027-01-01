@@ -369,6 +369,30 @@ test("XShotPngStitcher.finishBlob returns PNG blob and frees canvas on success a
   assert.equal(ctx.badCanvas.width, 0);
 });
 
+test("a canvas PNG fallback is not saved with a WebP or JPEG extension", async () => {
+  const ctx = context();
+  const stitcher = new ctx.XShotPngStitcher();
+  for (const extra of [false, true]) {
+    for (const asBlob of [false, true]) {
+      stitcher.begin({ width: 40, height: 40 });
+      const canvas = stitcher.job.canvas = {
+        width: 40, height: 40,
+        toDataURL: () => "data:image/png;base64,abcd",
+        toBlob: cb => cb(new Blob(["png"], { type: "image/png" }))
+      };
+      const mimeType = extra ? "image/png" : "image/jpeg";
+      const extraFormat = extra ? { mimeType: "image/webp" } : null;
+      if (asBlob) {
+        await assert.rejects(stitcher.finishBlob(null, { mimeType, extraFormat }), /格式/);
+      } else {
+        assert.throws(() => stitcher.finish(mimeType, undefined, extraFormat), /格式/);
+      }
+      assert.equal(stitcher.job, null);
+      assert.equal(canvas.width, 0);
+    }
+  }
+});
+
 test("XShotPngStitcher cardPadding wraps canvas in padded rounded frame", () => {
   const fills = [];
   const framedCtx = vm.createContext({

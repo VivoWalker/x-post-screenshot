@@ -1,4 +1,5 @@
 """Load the actual Chrome distribution in a disposable Playwright profile."""
+import base64
 import os
 from pathlib import Path
 import subprocess
@@ -157,7 +158,10 @@ class ExtensionSmoke(unittest.TestCase):
             download_expected = not clipboard or index in (0, 11)
             action = ("both" if download_expected else "copy") if clipboard else "download"
             print(f"capture {index+1}/12, action={action}", flush=True)
-            worker.evaluate("action => chrome.storage.local.set({outputAction:action, exportScale:'1'})", action)
+            download_format = "webp" if index == 11 else "png"
+            worker.evaluate("opts => chrome.storage.local.set(opts)", {
+                "outputAction": action, "exportScale": "1", "downloadFormat": download_format,
+            })
             width = 400 + index  # detect stale clipboard contents
             page.locator("article").evaluate("(el,w) => el.style.width = w + 'px'", width)
             if index == 6:
@@ -174,9 +178,19 @@ class ExtensionSmoke(unittest.TestCase):
                     body.click()
                     expect(toast).to_contain_text("已发起下载")
                 image = download.value.path().read_bytes()
-                self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
-                self.assertEqual(int.from_bytes(image[16:20], "big"), width)
-                height = int.from_bytes(image[20:24], "big")
+                self.assertTrue(download.value.suggested_filename.endswith("." + download_format))
+                if download_format == "webp":
+                    self.assertEqual(image[:4] + image[8:12], b"RIFFWEBP")
+                else:
+                    self.assertEqual(image[:8], bytes.fromhex("89504e470d0a1a0a"))
+                file_width, height = page.evaluate("""async encoded => {
+                  const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+                  const image = await createImageBitmap(new Blob([bytes]));
+                  const size = [image.width, image.height];
+                  image.close();
+                  return size;
+                }""", base64.b64encode(image).decode("ascii"))
+                self.assertEqual(file_width, width)
                 self.assertTrue(140 < height < 300, height)
             else:
                 body.click()

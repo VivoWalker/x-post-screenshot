@@ -1668,7 +1668,10 @@ class BrowserSmoke(unittest.TestCase):
                 result = self.page.evaluate("""async mode => {
                   const toBlob = HTMLCanvasElement.prototype.toBlob;
                   HTMLCanvasElement.prototype.toBlob = () => { throw new Error("Document PNG encoder called"); };
-                  const send = (type, fields) => handleMessage({type, jobId:"png", ...fields});
+                  const downloadFormat = mode === "stitch" ? "jpeg" : "webp";
+                  const send = (type, fields) => handleMessage({
+                    type, jobId:"png", outputAction:"both", downloadFormat, ...fields
+                  });
                   try {
                     let result;
                     if (mode === "stitch") {
@@ -1691,8 +1694,12 @@ class BrowserSmoke(unittest.TestCase):
                     const ctx = new OffscreenCanvas(image.width, image.height).getContext("2d");
                     ctx.drawImage(image, 0, 0);
                     const center = Array.from(ctx.getImageData(image.width >> 1, image.height >> 1, 1, 1).data);
+                    const download = await fetch(result.downloadBlobUrl).then(response => response.blob());
+                    const file = await createImageBitmap(download);
                     const output = {type:blob.type, size:[image.width,image.height],
+                      downloadType:download.type, downloadSize:[file.width,file.height],
                       declared:[result.width,result.height], center};
+                    file.close();
                     image.close();
                     return output;
                   } finally {
@@ -1702,6 +1709,8 @@ class BrowserSmoke(unittest.TestCase):
                 }""", mode)
                 self.assertEqual(result["type"], "image/png")
                 self.assertEqual(result["size"], result["declared"])
+                self.assertEqual(result["downloadType"], "image/jpeg" if mode == "stitch" else "image/webp")
+                self.assertEqual(result["downloadSize"], result["declared"])
                 if mode == "stitch":
                     self.assertEqual(result["size"], [88, 72])
                     self.assertEqual(result["center"], [51, 119, 187, 255])

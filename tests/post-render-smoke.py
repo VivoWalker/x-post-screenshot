@@ -393,6 +393,37 @@ class PostRenderSmoke(unittest.TestCase):
           } finally { window.fetch = original; }
         }"""), [{"images": {}, "direct": 0}, True])
 
+    def test_download_formats_decode_and_keep_clipboard_png(self):
+        for mime in ("image/webp", "image/jpeg"):
+            with self.subTest(mime=mime):
+                outputs = self.page.evaluate("""async ({post, mime}) => {
+                  const format = {mimeType:mime, quality:0.92};
+                  const {blob, downloadBlob, width, height} = await xShotRenderPostSnapshot(
+                    {posts:[post]}, null, null, {extraFormat:format});
+                  const outputs = [];
+                  for (const output of [blob, downloadBlob]) {
+                    const bitmap = await createImageBitmap(output);
+                    outputs.push([output.type, bitmap.width === width, bitmap.height === height]);
+                    bitmap.close();
+                  }
+                  return outputs;
+                }""", {"post": post(), "mime": mime})
+                self.assertEqual(outputs, [["image/png", True, True], [mime, True, True]])
+
+    def test_rejects_silent_png_fallback_for_non_png_download(self):
+        for both in (False, True):
+            with self.subTest(both=both):
+                error = self.page.evaluate("""async ({post, both}) => {
+                  const format = {mimeType:"image/webp",quality:0.92};
+                  const fallback = canvas => new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+                  try {
+                    await xShotRenderPostSnapshot(
+                      {posts:[post]}, null, fallback, both ? {extraFormat:format} : format);
+                    return "";
+                  } catch (e) { return e.message; }
+                }""", {"post": post(), "both": both})
+                self.assertIn("格式", error)
+
     def test_inline_png_avoids_fetch_and_spoofed_data_is_rejected(self):
         color = (43, 112, 189)
         self.page.evaluate("""() => {

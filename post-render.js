@@ -1175,19 +1175,20 @@ globalThis.xShotRenderPostSnapshot = (() => {
       const encodeStart = now();
       const mimeType = formatOptions.mimeType || "image/png";
       const quality = formatOptions.quality;
-      const encode = (type, q) => encodeImage
-        ? encodeImage(canvas, work.signal, { mimeType: type, quality: q })
-        : new Promise((resolve) => canvas.toBlob(resolve, type, q));
-      const blob = await encode(mimeType, quality);
-      work.signal.throwIfAborted();
-      if (!blob?.size) throw new Error("PNG 编码失败");
-      let downloadBlob;
-      const extraFormat = formatOptions.extraFormat;
-      if (extraFormat?.mimeType && extraFormat.mimeType !== mimeType) {
-        downloadBlob = await encode(extraFormat.mimeType, extraFormat.quality);
+      const encode = async (type, q) => {
+        const blob = await (encodeImage
+          ? encodeImage(canvas, work.signal, { mimeType: type, quality: q })
+          : new Promise((resolve) => canvas.toBlob(resolve, type, q)));
         work.signal.throwIfAborted();
-        if (!downloadBlob?.size) throw new Error("图片编码失败");
-      }
+        if (!blob?.size) throw new Error(type === "image/png" ? "PNG 编码失败" : "图片编码失败");
+        // Canvas may silently substitute PNG for an unsupported output type.
+        if (blob.type !== type) throw new Error("浏览器不支持所选图片格式，请改用 PNG");
+        return blob;
+      };
+      const blob = await encode(mimeType, quality);
+      const extraFormat = formatOptions.extraFormat;
+      const downloadBlob = extraFormat?.mimeType && extraFormat.mimeType !== mimeType
+        ? await encode(extraFormat.mimeType, extraFormat.quality) : null;
       const encodeMs = roundMs(now() - encodeStart);
       const timings = {
         ...stageTimings,
